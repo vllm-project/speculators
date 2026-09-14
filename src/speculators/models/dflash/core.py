@@ -1,4 +1,5 @@
 import logging
+from copy import deepcopy
 from typing import ClassVar
 
 import torch
@@ -12,11 +13,12 @@ from speculators.models.attention import create_float_mask
 from speculators.models.components import BackboneInputs, BackboneOutput, BlockLayout
 from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
-from speculators.models.dflash.backbone import DFlashBackbone
-from speculators.models.dflash.metrics import (
-    compute_metrics,
-    compute_metrics_from_hidden,
+from speculators.models.dflash.glm5 import (
+    Glm5DFlashDecoderLayer,
+    is_glm5_mla_config,
 )
+from speculators.models.dflash.metrics import compute_metrics
+from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
 from speculators.models.dflash.utils import (
     get_base_indices_for_anchored_blocks,
     rename_checkpoint_key,
@@ -44,8 +46,8 @@ _compiled_create_block_mask = torch.compile(create_block_mask)
 class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     aux_outputs: ClassVar[tuple[str, ...]] = ()
     config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig  # type: ignore[misc]
-    supports_gradient_checkpointing = True  # noqa: D003  # Qwen3DFlashDecoderLayer inherits GradientCheckpointingLayer
-    _no_split_modules = ["Qwen3DFlashDecoderLayer"]
+    supports_gradient_checkpointing = True  # noqa: D003  # Qwen3 / Glm5 DFlash layers inherit GradientCheckpointingLayer
+    _no_split_modules = ["Qwen3DFlashDecoderLayer", "Glm5DFlashDecoderLayer"]
     _keys_to_ignore_on_load_missing: ClassVar[list[str]] = [  # type: ignore[misc]
         "embed_tokens.weight",
         "verifier_norm.weight",
@@ -65,10 +67,20 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     t2d: torch.Tensor | None
     d2t: torch.Tensor | None
 
-    def _make_backbone(self, config: DFlashSpeculatorConfig) -> DFlashBackbone:
-        return DFlashBackbone(
-            config.transformer_layer_config, len(self.target_layer_ids)
+    def _make_decoder_layer(
+        self, config: DFlashSpeculatorConfig, layer_idx: int
+    ) -> nn.Module:
+        """Build one draft decoder layer.
+
+        DFlash-family variants override this factory when they wrap the shared
+        attention and MLP with additional modules.
+        """
+        decoder_layer_class = (
+            Glm5DFlashDecoderLayer
+            if is_glm5_mla_config(config.transformer_layer_config)
+            else Qwen3DFlashDecoderLayer
         )
+        return decoder_layer_class(config.transformer_layer_config, layer_idx)  # type: ignore[arg-type]
 
     def __init__(
         self,
@@ -97,6 +109,49 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         self.uses_sliding_window_attn = bool(sliding_layers)
         self.uses_full_attn = len(sliding_layers) < len(self.layers)
 
+        # Number of draft layers is encoded in transformer_layer_config
+        num_draft_layers = tl_config.num_hidden_layers
+        self.layers = nn.ModuleList(
+            [
+                self._make_decoder_layer(config, layer_idx)
+                for layer_idx in range(num_draft_layers)
+            ]
+        )
+        self.sliding_window = tl_config.sliding_window
+        self.sliding_window_indices = [
+            i
+            for i, layer_type in enumerate(tl_config.layer_types)
+            if layer_type == "sliding_attention"
+        ]
+        self.uses_sliding_window_attn = bool(self.sliding_window_indices)
+        self.uses_full_attn = bool(num_draft_layers - len(self.sliding_window_indices))
+        self.sliding_window_non_causal = config.sliding_window_non_causal
+
+        self.norm = Qwen3RMSNorm(
+            config.transformer_layer_config.hidden_size,
+            eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
+        )
+        # GLM-5 MLA RoPE only covers qk_rope_head_dim (interleaved pairs); Qwen3
+        # GQA RoPE covers the full head_dim. Build the cache at the active width
+        # without mutating transformer_layer_config.head_dim.
+        rotary_config = flatten_rope_parameters(config.transformer_layer_config)
+        if is_glm5_mla_config(tl_config):
+            rotary_config = deepcopy(rotary_config)
+            rotary_config.head_dim = tl_config.qk_rope_head_dim
+        self.rotary_emb = Qwen3RotaryEmbedding(rotary_config)  # type: ignore[arg-type]
+
+        context_in = (
+            len(self.target_layer_ids) * config.transformer_layer_config.hidden_size
+        )
+        context_out = config.transformer_layer_config.hidden_size
+        context_eps = config.transformer_layer_config.rms_norm_eps
+        if is_glm5_mla_config(tl_config):
+            # K3 / vLLM-Ascend export contract: context_proj + context_norm.
+            self.context_proj = nn.Linear(context_in, context_out, bias=False)
+            self.context_norm = Qwen3RMSNorm(context_out, eps=context_eps)  # type: ignore[arg-type]
+        else:
+            self.fc = nn.Linear(context_in, context_out, bias=False)
+            self.hidden_norm = Qwen3RMSNorm(context_out, eps=context_eps)  # type: ignore[arg-type]
         self.verifier_norm = resolve_verifier_norm_class(config)(
             config.transformer_layer_config.hidden_size,
             eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
@@ -414,44 +469,17 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
         return full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid
 
-    def _build_targets(
-        self,
-        verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
-        block_positions: torch.Tensor,  # [num_blocks * block_size]
-        project: bool = True,
-    ) -> torch.Tensor:  # [1, num_blocks * block_size, draft_vocab_size]
-        """Build verifier-logit targets for the selected draft block positions.
+    def _project_context(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project concatenated target aux hiddens into draft width.
 
-        With ``project=False`` the verifier head is not applied: the result is
-        the gathered post-norm verifier hidden states ``[1, N, H]``, which the
-        fused_linear loss projects per chunk.
+        GLM-5 MLA drafts export K3 names (``context_proj`` / ``context_norm``);
+        Qwen3 GQA drafts keep ``fc`` / ``hidden_norm``.
         """
-        total_seq_len = verifier_last_hidden_states.shape[1]
+        if is_glm5_mla_config(self.config.transformer_layer_config):
+            return self.context_norm(self.context_proj(hidden_states))
+        return self.hidden_norm(self.fc(hidden_states))
 
-        with torch.no_grad():
-            # Gathering the rows first is the same as the full-sequence branch
-            # below: RMSNorm and the head are per-row, and
-            # roll(x, 1)[i] == x[(i - 1) % T]. Without the head, or with fewer
-            # block positions than base positions, gather first.
-            if not project or block_positions.numel() < total_seq_len:
-                target_indices = (
-                    block_positions
-                    if self.config.sample_from_anchor
-                    else (block_positions - 1) % total_seq_len
-                )
-                hidden = self.verifier_norm(
-                    verifier_last_hidden_states[:, target_indices]
-                )
-                return self.verifier_lm_head(hidden) if project else hidden
-
-            verifier_logits = self.verifier_lm_head(
-                self.verifier_norm(verifier_last_hidden_states)
-            )
-            if not self.config.sample_from_anchor:
-                verifier_logits = torch.roll(verifier_logits, 1, dims=1)
-            return verifier_logits[:, block_positions]
-
-    def prepare_backbone_inputs(
+    def _backbone_forward(
         self,
         hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
         input_ids: torch.Tensor,  # [1, total_seq_len]
@@ -484,6 +512,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         mask_token_ids[:, :: self.block_size] = input_ids[:, anchor_positions]
         noise_embedding = self.embed_tokens(mask_token_ids)
         # shape: [1, num_anchors*block_size, hidden_size]
+
+        fc_output = self._project_context(hidden_states)
+        # shape: [1, total_seq_len, hidden_size]
 
         mask_position_ids = get_base_indices_for_anchored_blocks(
             position_ids[0, anchor_positions], self.block_size
