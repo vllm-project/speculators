@@ -76,6 +76,13 @@ def make_contract_model(recipe, sample_from_anchor):
         ),
         **extra,
     )
+    # transformers 5.x silently drops the `_attn_implementation` constructor
+    # kwarg above, so the backbone would default to simple_flex_attention.
+    # FlexAttention rejects backward on CPU, and this contract records
+    # gradients from a CPU forward; pin eager attention explicitly so the
+    # grad-enabled forward runs on CPU. Assigning the attribute after
+    # construction is the only form transformers 5.x honors.
+    config.transformer_layer_config._attn_implementation = "eager"
     model = model_class(config).float()
     # Depend on tensor identity, not construction order or RNG consumption.
     with torch.no_grad():
