@@ -16,6 +16,7 @@ class DatasetRecord:
     seq_len: int
     storage_index: int
     messages: list[dict[str, Any]] | None = None
+    render_params: dict | None = None
 
     @classmethod
     def from_arrow_row(
@@ -28,6 +29,7 @@ class DatasetRecord:
             seq_len=int(row["seq_len"]),
             storage_index=storage_index,
             messages=row.get("messages"),
+            render_params=row.get("render_params"),
         )
 
 
