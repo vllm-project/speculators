@@ -12,8 +12,11 @@ from speculators.models.attention import create_float_mask
 from speculators.models.components import BackboneInputs, BackboneOutput, BlockLayout
 from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
-from speculators.models.dflash.metrics import compute_metrics
-from speculators.models.dflash.model_definitions import dflash_model_classes
+from speculators.models.dflash.backbone import DFlashBackbone
+from speculators.models.dflash.metrics import (
+    compute_metrics,
+    compute_metrics_from_hidden,
+)
 from speculators.models.dflash.utils import (
     get_base_indices_for_anchored_blocks,
     rename_checkpoint_key,
@@ -62,16 +65,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     t2d: torch.Tensor | None
     d2t: torch.Tensor | None
 
-    def _make_decoder_layer(
-        self, config: DFlashSpeculatorConfig, layer_idx: int
-    ) -> nn.Module:
-        """Build one draft decoder layer.
-
-        DFlash-family variants override this factory when they wrap the shared
-        attention and MLP with additional modules.
-        """
-        return self._model_definitions.decoder_layer_class(
-            config.transformer_layer_config, layer_idx
+    def _make_backbone(self, config: DFlashSpeculatorConfig) -> DFlashBackbone:
+        return DFlashBackbone(
+            config.transformer_layer_config, len(self.target_layer_ids)
         )
 
     def __init__(
@@ -94,50 +90,13 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         super().__init__(config=config)
         self._init_vocab(config)
 
-        # Unknown decoder types keep the historical Qwen3 GQA backbone.
-        self._model_definitions = dflash_model_classes.get(
-            config.transformer_layer_config.model_type, dflash_model_classes["qwen3"]
-        )
+        tl_config = config.transformer_layer_config
+        self.backbone = self._make_backbone(config)
+        self.sliding_window = getattr(tl_config, "sliding_window", None)
+        sliding_layers = self.backbone.sliding_window_indices
+        self.uses_sliding_window_attn = bool(sliding_layers)
+        self.uses_full_attn = len(sliding_layers) < len(self.layers)
 
-        # Number of draft layers is encoded in transformer_layer_config
-        num_draft_layers = config.transformer_layer_config.num_hidden_layers
-        self.layers = nn.ModuleList(
-            [
-                self._make_decoder_layer(config, layer_idx)
-                for layer_idx in range(num_draft_layers)
-            ]
-        )
-        # Both are optional: declared only for alternating/sliding attention.
-        self.sliding_window = getattr(
-            config.transformer_layer_config, "sliding_window", None
-        )
-        self.sliding_window_indices = [
-            i
-            for i, layer_type in enumerate(
-                getattr(config.transformer_layer_config, "layer_types", None) or []
-            )
-            if layer_type == "sliding_attention"
-        ]
-        self.uses_sliding_window_attn = bool(self.sliding_window_indices)
-        self.uses_full_attn = bool(num_draft_layers - len(self.sliding_window_indices))
-        self.sliding_window_non_causal = config.sliding_window_non_causal
-
-        self.norm = Qwen3RMSNorm(
-            config.transformer_layer_config.hidden_size,
-            eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
-        )
-        rotary_config = flatten_rope_parameters(config.transformer_layer_config)
-        self.rotary_emb = Qwen3RotaryEmbedding(rotary_config)  # type: ignore[arg-type]
-
-        self.fc = nn.Linear(
-            len(self.target_layer_ids) * config.transformer_layer_config.hidden_size,
-            config.transformer_layer_config.hidden_size,
-            bias=False,
-        )
-        self.hidden_norm = Qwen3RMSNorm(
-            config.transformer_layer_config.hidden_size,
-            eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
-        )
         self.verifier_norm = resolve_verifier_norm_class(config)(
             config.transformer_layer_config.hidden_size,
             eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
@@ -455,7 +414,44 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
         return full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid
 
-    def _backbone_forward(
+    def _build_targets(
+        self,
+        verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
+        block_positions: torch.Tensor,  # [num_blocks * block_size]
+        project: bool = True,
+    ) -> torch.Tensor:  # [1, num_blocks * block_size, draft_vocab_size]
+        """Build verifier-logit targets for the selected draft block positions.
+
+        With ``project=False`` the verifier head is not applied: the result is
+        the gathered post-norm verifier hidden states ``[1, N, H]``, which the
+        fused_linear loss projects per chunk.
+        """
+        total_seq_len = verifier_last_hidden_states.shape[1]
+
+        with torch.no_grad():
+            # Gathering the rows first is the same as the full-sequence branch
+            # below: RMSNorm and the head are per-row, and
+            # roll(x, 1)[i] == x[(i - 1) % T]. Without the head, or with fewer
+            # block positions than base positions, gather first.
+            if not project or block_positions.numel() < total_seq_len:
+                target_indices = (
+                    block_positions
+                    if self.config.sample_from_anchor
+                    else (block_positions - 1) % total_seq_len
+                )
+                hidden = self.verifier_norm(
+                    verifier_last_hidden_states[:, target_indices]
+                )
+                return self.verifier_lm_head(hidden) if project else hidden
+
+            verifier_logits = self.verifier_lm_head(
+                self.verifier_norm(verifier_last_hidden_states)
+            )
+            if not self.config.sample_from_anchor:
+                verifier_logits = torch.roll(verifier_logits, 1, dims=1)
+            return verifier_logits[:, block_positions]
+
+    def prepare_backbone_inputs(
         self,
         hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
         input_ids: torch.Tensor,  # [1, total_seq_len]
@@ -488,10 +484,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         mask_token_ids[:, :: self.block_size] = input_ids[:, anchor_positions]
         noise_embedding = self.embed_tokens(mask_token_ids)
         # shape: [1, num_anchors*block_size, hidden_size]
-
-        fc_output = self.fc(hidden_states)
-        fc_output = self.hidden_norm(fc_output)
-        # shape: [1, total_seq_len, hidden_size]
 
         mask_position_ids = get_base_indices_for_anchored_blocks(
             position_ids[0, anchor_positions], self.block_size

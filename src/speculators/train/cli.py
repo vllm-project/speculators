@@ -216,8 +216,8 @@ def create_transformer_layer_config(  # noqa: C901
     if (
         not is_mla
         and head_dim
-        and verifier_config.hidden_size % num_attention_heads != 0
-        and verifier_config.hidden_size % head_dim == 0
+        and resolved_hidden_size % num_attention_heads != 0
+        and resolved_hidden_size % head_dim == 0
     ):
         num_attention_heads = resolved_hidden_size // head_dim
         if num_attention_heads % num_key_value_heads != 0:
@@ -228,7 +228,7 @@ def create_transformer_layer_config(  # noqa: C901
         num_key_value_heads = num_attention_heads
         qk_rope = getattr(verifier_config, "qk_rope_head_dim", None)
         resolved_head_dim = (
-            qk_rope or head_dim or verifier_config.hidden_size // num_attention_heads
+            qk_rope or head_dim or resolved_hidden_size // num_attention_heads
         )
     else:
         resolved_head_dim = head_dim or resolved_hidden_size // num_attention_heads
@@ -259,7 +259,7 @@ def create_transformer_layer_config(  # noqa: C901
 
     config_kwargs: dict = {
         "vocab_size": verifier_config.vocab_size,
-        "hidden_size": verifier_config.hidden_size,
+        "hidden_size": resolved_hidden_size,
         "intermediate_size": resolve_draft_intermediate_size(verifier_config),
         "num_hidden_layers": num_layers,
         "num_attention_heads": num_attention_heads,
