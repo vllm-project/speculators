@@ -527,3 +527,48 @@ def test_analytical_acceptance_ignores_empty_batches_when_normalized():
         "accept_rate": 0.5,
         "accept_len": 1.75,
     }
+
+
+@pytest.mark.parametrize("mask", [[True, False, True], [False, False, False]])
+def test_masked_loss_reporting_stats(mask):
+    logits = torch.tensor([[2.0, 100.0, 6.0]], requires_grad=True)
+    mask = torch.tensor([mask])
+    positions = torch.arange(3).unsqueeze(0)
+
+    def per_token_loss(logits, targets):
+        return logits
+
+    def decay(pos_idx, **kwargs):
+        return pos_idx + 1
+
+    result = losses.compound_loss(
+        logits, logits, mask, positions, {"test": (per_token_loss, 1.0)}, decay
+    )
+    expected_sum = 20.0 if mask.any() else 0.0
+    assert result.token_count.dtype == torch.int64
+    assert result.token_count.item() == mask.sum().item()
+    assert result.loss_sum.item() == expected_sum
+    assert not result.loss_sum.requires_grad
+    assert result.loss.item() == pytest.approx(
+        expected_sum / (mask.sum().item() + 1e-5)
+    )
+    result.loss.backward()
+    torch.testing.assert_close(
+        logits.grad, mask * (positions + 1) / (mask.sum() + 1e-5)
+    )
+
+    compound = losses.compound_loss(
+        logits,
+        logits,
+        mask,
+        positions,
+        {"first": (per_token_loss, 0.5), "second": (per_token_loss, 2.0)},
+        decay,
+    )
+    assert compound.token_count.item() == result.token_count.item()
+    assert compound.loss_sum.item() == 2.5 * expected_sum
+    assert not compound.loss_sum.requires_grad
+    assert {k: v.item() for k, v in compound.term_loss_sums.items()} == {
+        "first_loss": expected_sum,
+        "second_loss": expected_sum,
+    }

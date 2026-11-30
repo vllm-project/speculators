@@ -473,7 +473,8 @@ def test_selector_loss_alpha_zero_preserves_unary_objective():
     )
 
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(metrics["unary_loss_sum"], expected.detach())
+    torch.testing.assert_close(metrics["unary_loss_sum"], unary_metrics["loss_sum"])
+    torch.testing.assert_close(metrics["unary_loss_total"], unary_metrics["loss_total"])
     assert metrics["selector_loss_sum"] > 0
     # One selected draft token plus the verifier's bonus token.
     assert metrics["eal_sum"].item() == 2.0

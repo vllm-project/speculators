@@ -128,7 +128,7 @@ def test_compound_loss_ids_fall_back_for_eager():
     torch.testing.assert_close(
         out.metric_terms["tv"], eager.tv_loss(logits, targets), rtol=0, atol=0
     )
-    assert sorted(out.term_losses) == ["kl_div_loss", "tv_loss"]
+    assert sorted(out.term_loss_sums) == ["kl_div_loss", "tv_loss"]
 
 
 @requires_accelerator
