@@ -160,6 +160,51 @@ def test_causal_head_starts_as_a_dspark_head():
     torch.testing.assert_close(head(prev, torch.randn(1, 3, 6), base), want)
 
 
+def test_causal_head_reads_target_predecessors_and_writes_draft_logits():
+    """A pruned draft vocabulary: predecessors are target-vocabulary ids (some
+    past the draft vocabulary), logits are in draft-vocabulary order."""
+    torch.manual_seed(0)
+    head = DNeoCausalHead(
+        verifier_vocab_size=20, draft_vocab_size=8, hidden_size=6, rank=4, block_size=3
+    )
+    with torch.no_grad():
+        head.context_scale.fill_(0.5)
+    prev = torch.tensor([[17, 19, 3]])  # 17 and 19 are past the draft vocabulary
+    hidden, base = torch.randn(1, 3, 6), torch.randn(1, 3, 8)
+    got = head(prev, hidden, base)
+    assert got.shape == (1, 3, 8)
+    want = 1.5 * base + head.markov_w2(head.latent(prev, hidden))
+    torch.testing.assert_close(got, want)
+    # the predecessor tables are indexed by target id, not draft id
+    torch.testing.assert_close(
+        head.latent(prev, hidden)[0, 0],
+        head.latent(torch.tensor([[17]]), hidden[:, :1])[0, 0],
+    )
+
+
+def test_cpu_forward_backward_with_a_pruned_draft_vocabulary():
+    torch.manual_seed(0)
+    model = _fake_verifier_weights(DNeoDraftModel(_tiny_config(draft_vocab_size=16)))
+    # a non-identity mapping: draft id j is target id 4 * j + 1
+    targets = torch.arange(16) * 4 + 1
+    t2d = torch.zeros(64, dtype=torch.bool)
+    t2d[targets] = True
+    model.load_vocab_mappings(t2d, targets - torch.arange(16))
+    inputs = _inputs(model, "cpu", torch.float32)
+    # predecessors past the draft vocabulary
+    assert (inputs["input_ids"] >= 16).any()
+    _, loss, _ = model(
+        **inputs, max_anchors=8, loss_config=resolve_loss_config("kl_div", "eager")
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert model.causal_head.markov_w2.weight.shape[0] == 16
+    seen = inputs["input_ids"].unique()
+    seen = seen[seen >= 16]
+    grads = model.causal_head.markov_w1.weight.grad[seen]
+    assert torch.count_nonzero(grads)
+
+
 def _transformer_config(hidden_size=16, head_dim=8) -> Qwen3Config:
     return Qwen3Config(
         hidden_size=hidden_size,
@@ -361,7 +406,52 @@ def test_tiny_gpu_forward_backward_with_flex_attention():
     _assert_new_parameters_train(model)
 
 
-def test_load_verifier_weights_reads_each_target_layers_input_norm(monkeypatch):
+@pytest.mark.parametrize(
+    ("ids", "want"),
+    [
+        # id 4 of a 4-layer verifier is the final hidden state: the final norm
+        ([0, 2, 4], [2.0, 3.0, 5.0]),
+        # id 3 is the last layer's input
+        ([0, 2, 3], [2.0, 3.0, 3.5]),
+    ],
+)
+def test_load_verifier_weights_reads_each_target_layers_input_norm(
+    monkeypatch, ids, want
+):
+    import speculators.models.dneo.core as dneo_core  # noqa: PLC0415
+    from speculators.models.dflash.core import DFlashDraftModel  # noqa: PLC0415
+
+    config = _tiny_config(
+        aux_hidden_state_layer_ids=ids,
+        speculators_config=SpeculatorsConfig(
+            algorithm="dneo",
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(
+                name_or_path="verifier", architectures=["Qwen3ForCausalLM"]
+            ),
+        ),
+    )
+    model = DNeoDraftModel(config)
+    # a 4-layer verifier
+    verifier = {
+        **{
+            f"layers.{i}.input_layernorm.weight": torch.full((16,), 2.0 + i / 2)
+            for i in range(4)
+        },
+        "model.norm.weight": torch.full((16,), 5.0),
+    }
+
+    def fake_load(names, path):
+        return {n: verifier[n] for n in names if n in verifier}
+
+    monkeypatch.setattr(DFlashDraftModel, "load_verifier_weights", lambda self: None)
+    monkeypatch.setattr(dneo_core, "load_model_layers", fake_load)
+    model.load_verifier_weights()
+    torch.testing.assert_close(model.fc.input_norm_weight[:, 0], torch.tensor(want))
+
+
+def test_load_verifier_weights_rejects_missing_norms(monkeypatch):
     import speculators.models.dneo.core as dneo_core  # noqa: PLC0415
     from speculators.models.dflash.core import DFlashDraftModel  # noqa: PLC0415
 
@@ -377,27 +467,12 @@ def test_load_verifier_weights_reads_each_target_layers_input_norm(monkeypatch):
         ),
     )
     model = DNeoDraftModel(config)
-    gains = {
-        "layers.0.input_layernorm.weight": torch.full((16,), 2.0),
-        "layers.2.input_layernorm.weight": torch.full((16,), 3.0),
-        # id 4 of a 4-layer verifier is the final hidden state: the final norm
-        "model.norm.weight": torch.full((16,), 4.0),
-    }
-    requested = []
-
-    def fake_load(names, path):
-        requested.extend(names)
-        return {n: gains[n] for n in names if n in gains}
-
+    present = {"layers.0.input_layernorm.weight", "model.norm.weight"}
     monkeypatch.setattr(DFlashDraftModel, "load_verifier_weights", lambda self: None)
-    monkeypatch.setattr(dneo_core, "load_model_layers", fake_load)
     monkeypatch.setattr(
         dneo_core,
-        "get_verifier_config",
-        lambda *a, **k: Qwen3Config(num_hidden_layers=4),
+        "load_model_layers",
+        lambda names, path: {n: torch.ones(16) for n in names if n in present},
     )
-    model.load_verifier_weights()
-    assert requested == list(gains)
-    torch.testing.assert_close(
-        model.fc.input_norm_weight[:, 0], torch.tensor([2.0, 3.0, 4.0])
-    )
+    with pytest.raises(ValueError, match=r"layers\.2\.input_layernorm"):
+        model.load_verifier_weights()
