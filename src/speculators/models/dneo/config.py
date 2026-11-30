@@ -26,21 +26,12 @@ class DNeoSpeculatorConfig(DFlashSpeculatorConfig):
         description="Model architectures that can load these weights",
     )
 
-    feature_encoder: Literal["mofa", "diagonal"] = Field(
-        default="mofa",
-        description=(
-            "How target hidden states are fused into the drafter's context features. "
-            "'mofa': one softmax weight per target layer (Mixture-of-Features "
-            "Attention). 'diagonal': one weight per target layer and hidden "
-            "coordinate (the paper's restricted encoder). Neither mixes coordinates."
-        ),
-    )
     prefix_only_attention: bool = Field(
         default=True,
         description=(
-            "Draft positions attend only to the context features, not to each other; "
-            "the local convolutions and the causal head carry the in-block "
-            "dependencies."
+            "Draft positions attend only to the context features and their block's "
+            "anchor slot, not to each other; the local convolutions and the causal "
+            "head carry the in-block dependencies."
         ),
     )
     conv_kernel_size: int = Field(
