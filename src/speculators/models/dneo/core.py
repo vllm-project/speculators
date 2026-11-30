@@ -7,6 +7,7 @@ from transformers import PretrainedConfig
 
 from speculators.losses import LossConfig
 from speculators.model import SpeculatorModel
+from speculators.models.dflash.config import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dflash.metrics import compute_metrics
 from speculators.models.dneo.config import DNeoSpeculatorConfig
@@ -58,8 +59,9 @@ class DNeoDraftModel(DFlashDraftModel):
     _no_split_modules = ["Qwen3DNeoDecoderLayer"]
 
     def _make_decoder_layer(
-        self, config: DNeoSpeculatorConfig, layer_idx: int
+        self, config: DFlashSpeculatorConfig, layer_idx: int
     ) -> nn.Module:
+        assert isinstance(config, DNeoSpeculatorConfig)  # noqa: S101
         return Qwen3DNeoDecoderLayer(
             config.transformer_layer_config,  # type: ignore[arg-type]
             layer_idx,
@@ -80,7 +82,7 @@ class DNeoDraftModel(DFlashDraftModel):
         # post_init re-randomized the convolutions' kernel projections: start them,
         # as DFlash2 does, as identity transforms.
         for layer in self.layers:
-            layer.reset_convolutions()
+            layer.reset_convolutions()  # type: ignore[operator]
         # Replace DFlash's dense encoder; its inputs are already normalized.
         self.fc = FeatureEncoder(  # type: ignore[assignment]
             len(self.target_layer_ids),
@@ -100,21 +102,21 @@ class DNeoDraftModel(DFlashDraftModel):
 
     def load_verifier_weights(self):
         """DFlash's verifier weights, plus the attention-input norm gains of the
-        target layers the encoder reads (the final norm for the last hidden
-        state)."""
+        target layers the encoder reads: id ``i`` is layer ``i``'s input, so its
+        ``input_layernorm``; the last id may be the final hidden state (one past
+        the target's last layer), read through the final norm."""
         super().load_verifier_weights()
         verifier = self.config.speculators_config
         if verifier is None or verifier.verifier.name_or_path is None:
             return
-        path = verifier.verifier.name_or_path
-        num_layers = get_verifier_config(path).num_hidden_layers
-        names = [
-            "model.norm.weight"
-            if i == num_layers
-            else f"layers.{i}.input_layernorm.weight"  # any language-model prefix
-            for i in self.target_layer_ids
-        ]
-        weights = load_model_layers(names, path)
+        final_norm = "model.norm.weight"
+        # any language-model prefix
+        names = [f"layers.{i}.input_layernorm.weight" for i in self.target_layer_ids]
+        weights = load_model_layers(
+            [*names, final_norm], verifier.verifier.name_or_path
+        )
+        if names[-1] not in weights and final_norm in weights:
+            names[-1] = final_norm  # no such layer: the final hidden state
         missing = [n for n in names if n not in weights]
         if missing:
             raise ValueError(f"verifier has no norm weights {missing}")
