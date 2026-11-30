@@ -36,19 +36,19 @@ def compute_greedy_block_metrics(
 
 
 def compute_base_metrics(
-    loss: torch.Tensor,
-    term_losses: dict[str, torch.Tensor],
+    loss_sum: torch.Tensor,
+    term_loss_sums: dict[str, torch.Tensor],
+    token_count: torch.Tensor,
     correct: torch.Tensor,
     loss_mask: torch.Tensor,
     block_size: int,
     sample_from_anchor: bool,
 ) -> dict[str, torch.Tensor]:
     """Record the final training loss, its distillation terms, and greedy metrics."""
-    one = torch.ones((), device=loss.device)
-    metrics = {"loss_sum": loss.detach().clone(), "loss_total": one}
-    for name, term_loss in term_losses.items():
-        metrics[f"{name}_sum"] = term_loss
-        metrics[f"{name}_total"] = one.clone()
+    metrics = {"loss_sum": loss_sum, "loss_total": token_count}
+    for name, term_sum in term_loss_sums.items():
+        metrics[f"{name}_sum"] = term_sum
+        metrics[f"{name}_total"] = token_count
     metrics.update(
         compute_greedy_block_metrics(correct, loss_mask, block_size, sample_from_anchor)
     )
