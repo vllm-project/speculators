@@ -28,21 +28,28 @@ DEFAULT_LOCK_TIMEOUT = 120.0
 def wait_for_lock(
     lock_path: str,
     timeout: float = DEFAULT_LOCK_TIMEOUT,
-    poll_interval: float = 0.1,
+    poll_interval: float = 0.001,
 ):
     fd = os.open(lock_path, os.O_RDWR)
     try:
         deadline = time.monotonic() + timeout
+        # The writer holds this lock only for the duration of the hidden-state
+        # file write, which is typically well under a millisecond. Start with a
+        # short spin and back off towards ``poll_interval`` so a released lock is
+        # noticed promptly instead of after a full sleep quantum.
+        delay = min(poll_interval, 0.00005)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise TimeoutError(
                         f"Timed out after {timeout}s waiting for lock: {lock_path}"
                     ) from None
-                time.sleep(poll_interval)
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 1.5, poll_interval)
     except BaseException:
         os.close(fd)
         raise
