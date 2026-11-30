@@ -1,6 +1,8 @@
 import contextlib
 import json
 import logging
+import queue
+import threading
 import time
 import warnings
 from collections.abc import Callable
@@ -174,6 +176,69 @@ class _StepTimer:
         if self._memory:
             result["memory_mb"] = dict(self._memory)
         return result
+
+
+class _PrefetchedBatches:
+    """Fetch the next batches on a background thread.
+
+    With ``num_workers=0`` the DataLoader fetches on the training thread, so an
+    online hidden-state round trip blocks the accelerator. Pulling one batch
+    ahead overlaps I/O with the previous step's forward/backward without
+    changing batch order or contents.
+    """
+
+    _SENTINEL = object()
+
+    def __init__(self, batches, depth: int = 2):
+        self._batches = batches
+        self._queue: queue.Queue = queue.Queue(maxsize=depth)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._produce,
+            name="speculators-batch-prefetch",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _put(self, item) -> None:
+        while True:
+            try:
+                self._queue.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                if self._stop.is_set():
+                    return
+
+    def _produce(self) -> None:
+        try:
+            for batch in self._batches:
+                if self._stop.is_set():
+                    return
+                self._put((True, batch))
+        except BaseException as exc:  # noqa: BLE001 - re-raised on consumer
+            self._put((False, exc))
+        finally:
+            self._put((True, self._SENTINEL))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        ok, item = self._queue.get()
+        if item is self._SENTINEL:
+            raise StopIteration
+        if not ok:
+            raise item
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            while True:
+                self._queue.get_nowait()
+        except queue.Empty:
+            pass
+        self._thread.join(timeout=1.0)
 
 
 warnings.filterwarnings("ignore", category=TqdmExperimentalWarning)
@@ -719,6 +784,10 @@ class Trainer:
                 train_loader, batches_to_discard, batches_to_discard + remaining_steps
             )
         )
+        prefetcher = None
+        if isinstance(train_loader, DataLoader) and train_loader.num_workers == 0:
+            prefetcher = _PrefetchedBatches(batches)
+            batches = prefetcher
         for local_step_rel in range(1, remaining_steps + 1):
             # local_step is 1-based index into the *full* epoch (not the slice).
             local_step = local_step_rel + skip_steps
@@ -835,6 +904,8 @@ class Trainer:
                 step_interval,
             )
 
+        if prefetcher is not None:
+            prefetcher.close()
         progress.close()
 
     def _maybe_val_sync(self, batch_index: int) -> None:
