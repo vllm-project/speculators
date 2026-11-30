@@ -389,6 +389,16 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         anchor_positions, anchor_valid = select_anchors(
             loss_mask, max_anchors, self.block_size
         )
+        # select_anchors pads up to max_anchors with invalid blocks. The number
+        # of usable anchors is bounded by the sequence length, independent of
+        # the data, so cap the slot count there. This keeps compiled shapes
+        # static while avoiding attention, MLP, and logits work over up to
+        # max_anchors * block_size dead tokens. Trimming padded slots is
+        # numerically equivalent: their loss mask is identically zero.
+        max_possible = max(loss_mask.shape[1] - self.block_size, 1)
+        slots = min(anchor_positions.numel(), max_possible)
+        anchor_positions = anchor_positions[:slots].contiguous()
+        anchor_valid = anchor_valid[:slots].contiguous()
 
         full_attn_mask = None
         if self.uses_full_attn:
@@ -462,7 +472,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             self._build_attention_mask(loss_mask, max_anchors, document_ids, device)
         )
 
-        mask_tokens_size = max_anchors * self.block_size
+        mask_tokens_size = anchor_positions.numel() * self.block_size
 
         mask_token_ids = torch.full(
             (1, mask_tokens_size),
