@@ -22,43 +22,38 @@ from speculators.train.config.schema import TrainConfig
 from speculators.train.optimizers import split_named_params_for_muon
 
 
-@pytest.mark.parametrize("mode", ["mofa", "diagonal"])
-def test_feature_encoder_matches_its_dense_matrix(mode):
-    torch.manual_seed(0)
-    encoder = FeatureEncoder(3, 8, mode=mode)
-    with torch.no_grad():
-        for p in encoder.parameters():
-            p.normal_()
-    x = torch.randn(5, 3 * 8)
-    torch.testing.assert_close(encoder(x), x @ encoder.to_dense().T)
-
-
 def test_mofa_weights_are_a_distribution_over_layers():
-    encoder = FeatureEncoder(4, 8, mode="mofa")
+    encoder = FeatureEncoder(4, 8)
     x = torch.randn(2, 4, 8)
+    x = x / x.pow(2).mean(-1, keepdim=True).sqrt()  # unit RMS: the norms are no-ops
     # equal logits: the mean of the layers
-    torch.testing.assert_close(encoder(x.view(2, 32)), x.mean(1))
+    torch.testing.assert_close(encoder(x.view(2, 32)), x.mean(1), atol=1e-5, rtol=0)
 
 
-def test_from_dense_keeps_only_within_layer_diagonals():
+def test_encoder_normalizes_each_layer_with_its_own_gain():
     torch.manual_seed(0)
-    dense = torch.nn.Linear(3 * 8, 8, bias=False)
-    encoder = FeatureEncoder.from_dense(dense)
-    for i in range(3):
-        torch.testing.assert_close(
-            encoder.layer_weights[i], dense.weight[:, i * 8 : (i + 1) * 8].diagonal()
-        )
-    restricted = dense.weight.detach() * (encoder.to_dense() != 0)
-    torch.testing.assert_close(encoder.to_dense(), restricted)
+    encoder = FeatureEncoder(3, 8, eps=1e-6)
+    with torch.no_grad():
+        encoder.input_norm_weight.normal_()
+        encoder.layer_logits.normal_()
+    x = torch.randn(5, 3, 8) * 50.0  # residual-stream scale
+    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+    weights = encoder.layer_logits.softmax(-1)[:, None]
+    want = (normed * encoder.input_norm_weight * weights).sum(1)
+    torch.testing.assert_close(encoder(x.view(5, 24)), want)
+    # frozen verifier weights: a buffer, saved but never trained
+    assert "input_norm_weight" in encoder.state_dict()
+    assert all(n != "input_norm_weight" for n, _ in encoder.named_parameters())
 
 
 def test_dneo_protocol_ids():
-    # 36 layers: the first layer, then ids 19..36 (0-based layers 18..35)
-    assert dneo_target_layer_ids(36, 6) == [1, 19, 23, 28, 32, 36]
+    # the reference release's Qwen3-4B layers: the inputs of layers 0, 17..35
+    assert dneo_target_layer_ids(36, 7) == [0, 17, 21, 24, 28, 31, 35]
+    assert dneo_target_layer_ids(36, 6) == [0, 17, 22, 26, 30, 35]
     ids = dneo_target_layer_ids(93, 6)
-    assert ids[0] == 1
-    assert ids[1] == 47
-    assert ids[-1] == 93
+    assert ids[0] == 0
+    assert ids[1] == 45
+    assert ids[-1] == 92
     assert len(ids) == 6
     assert ids == sorted(set(ids))
     with pytest.raises(ValueError, match="second half"):
@@ -67,17 +62,20 @@ def test_dneo_protocol_ids():
         dneo_target_layer_ids(36, 1)
 
 
-def test_prefix_only_mask_sees_only_context_before_the_anchor():
+def test_prefix_only_mask_sees_context_before_the_anchor_and_its_slot():
     document_ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1])
     anchors = torch.tensor([2, 6])
     mask_mod, q_len, kv_len = create_prefix_only_mask_mod(
         document_ids, 8, anchors, block_size=2
     )
-    assert (q_len, kv_len) == (4, 8)
+    # keys: 8 context positions, then one anchor slot per block
+    assert (q_len, kv_len) == (4, 10)
     allowed = mask_mod(0, 0, torch.arange(q_len)[:, None], torch.arange(kv_len)[None])
-    expected = torch.zeros(4, 8, dtype=torch.bool)
+    expected = torch.zeros(4, 10, dtype=torch.bool)
     expected[0:2, 0:2] = True  # anchor 2, document 0: positions 0 and 1
     expected[2:4, 4:6] = True  # anchor 6, document 1: positions 4 and 5
+    expected[0:2, 8] = True  # block 0's anchor slot
+    expected[2:4, 9] = True  # block 1's anchor slot
     assert torch.equal(allowed, expected)
 
 
@@ -90,16 +88,17 @@ def test_prefix_only_mask_has_no_empty_rows():
     )
     allowed = mask_mod(0, 0, torch.arange(q_len)[:, None], torch.arange(kv_len)[None])
     assert allowed.any(-1).all()
-    assert allowed[0].nonzero().flatten().tolist() == [0]
-    assert allowed[2].nonzero().flatten().tolist() == [4]
-    assert allowed[4].nonzero().flatten().tolist() == [4, 5]
+    assert allowed[0].nonzero().flatten().tolist() == [8]
+    assert allowed[2].nonzero().flatten().tolist() == [9]
+    assert allowed[4].nonzero().flatten().tolist() == [4, 5, 10]
 
 
-def test_prefix_only_attention_equals_dflash_attention_without_draft_keys():
+def test_prefix_only_attention_equals_dflash_attention_seeing_only_anchor_slots():
     torch.manual_seed(0)
     config = _transformer_config()
     dflash = Qwen3DFlashAttention(config, layer_idx=0)
     dneo = Qwen3DNeoAttention(config, layer_idx=0)
+    dneo.block_size = 2
     dneo.load_state_dict(dflash.state_dict())
     ctx_len, q_len, head_dim = 6, 4, config.head_dim
     context = torch.randn(1, ctx_len, config.hidden_size)
@@ -107,34 +106,58 @@ def test_prefix_only_attention_equals_dflash_attention_without_draft_keys():
     positions = torch.randn(1, ctx_len + q_len, head_dim)
     embeddings = (positions.cos(), positions.sin())
     visible = torch.rand(q_len, ctx_len) > 0.3
-    visible[:, 0] = True
-    dneo_mask = torch.zeros(1, 1, q_len, ctx_len).masked_fill(~visible, float("-inf"))
-    dflash_mask = torch.cat(
-        [dneo_mask, torch.full((1, 1, q_len, q_len), float("-inf"))], dim=-1
+    # DFlash sees every draft key; allow only each block's first slot
+    draft_visible = torch.zeros(q_len, q_len, dtype=torch.bool)
+    draft_visible[0:2, 0] = draft_visible[2:4, 2] = True
+    anchor_visible = draft_visible[:, ::2]
+
+    def additive(allowed):
+        return torch.zeros(1, 1, *allowed.shape).masked_fill(~allowed, float("-inf"))
+
+    want, _ = dflash(
+        draft, context, embeddings, additive(torch.cat([visible, draft_visible], -1))
     )
-    want, _ = dflash(draft, context, embeddings, dflash_mask)
-    got, _ = dneo(draft, context, embeddings, dneo_mask)
+    got, _ = dneo(
+        draft, context, embeddings, additive(torch.cat([visible, anchor_visible], -1))
+    )
     torch.testing.assert_close(got, want)
 
 
-def test_causal_head_latent_fuses_both_terms():
+def test_causal_head_folds_both_terms_and_scales_the_base():
     torch.manual_seed(0)
+    head = DNeoCausalHead(
+        verifier_vocab_size=10,
+        draft_vocab_size=10,
+        hidden_size=6,
+        rank=4,
+        block_size=3,
+    )
+    a, b = torch.tensor([1.0, 2.0, 0.5]), torch.tensor([0.0, 1.0, 3.0])
+    with torch.no_grad():
+        head.markov_scale.copy_(a)
+        head.context_scale.copy_(b)
+    prev = torch.tensor([[1, 2, 3]])
+    hidden = torch.randn(1, 3, 6)
+    base = torch.randn(1, 3, 10)
+    dspark = head.markov_w1(prev)
+    df2 = head.latent_projection(
+        head.predecessor_codebook(prev) * head.hidden_projection(hidden)
+    )
+    latent = a[:, None] * dspark + b[:, None] * df2
+    torch.testing.assert_close(head.latent(prev, hidden), latent)
+    want = (a + b)[:, None] * base + head.markov_w2(latent)
+    torch.testing.assert_close(head(prev, hidden, base), want)
+
+
+def test_causal_head_starts_as_a_dspark_head():
     head = DNeoCausalHead(
         verifier_vocab_size=10, draft_vocab_size=10, hidden_size=6, rank=4, block_size=3
     )
-    with torch.no_grad():
-        head.markov_scale.copy_(torch.tensor([1.0, 2.0, 0.5]))
-        head.context_scale.copy_(torch.tensor([0.0, 1.0, 3.0]))
-    prev = torch.tensor([[1, 2, 3]])
-    hidden = torch.randn(1, 3, 6)
-    markov = head.markov_w1(prev)
-    context = head.predecessor_codebook(prev) * head.hidden_projection(hidden)
-    want = (
-        torch.tensor([1.0, 2.0, 0.5])[:, None] * markov
-        + torch.tensor([0.0, 1.0, 3.0])[:, None] * context
-    )
-    torch.testing.assert_close(head.latent(prev, hidden), want)
-    assert head(prev, hidden).shape == (1, 3, 10)
+    assert torch.equal(head.markov_scale, torch.ones(3))
+    assert torch.equal(head.context_scale, torch.zeros(3))
+    prev, base = torch.tensor([[1, 2, 3]]), torch.randn(1, 3, 10)
+    want = base + head.markov_w2(head.markov_w1(prev))
+    torch.testing.assert_close(head(prev, torch.randn(1, 3, 6), base), want)
 
 
 def _transformer_config(hidden_size=16, head_dim=8) -> Qwen3Config:
@@ -167,7 +190,6 @@ def _tiny_config(hidden_size=16, head_dim=8, **overrides) -> DNeoSpeculatorConfi
 
 def test_checkpoint_keys_and_config_round_trip(tmp_path):
     config = _tiny_config(
-        feature_encoder="diagonal",
         speculators_config=SpeculatorsConfig(
             algorithm="dneo",
             proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
@@ -180,17 +202,20 @@ def test_checkpoint_keys_and_config_round_trip(tmp_path):
     state = DNeoDraftModel(config).state_dict()
     # not DFlash's dense fc.weight key: a DFlash loader must not take it
     assert "fc.weight" not in state
-    assert state["fc.layer_weights"].shape == (3, 16)
+    # one shared gate over the target layers (3)
+    assert state["fc.layer_logits"].shape == (3,)
+    assert state["fc.input_norm_weight"].shape == (3, 16)
+    # the encoder's inputs are normalized: no norm after it
+    assert not any(k.startswith("hidden_norm.") for k in state)
+    assert "causal_head.latent_projection.weight" in state
     assert "layers.0.attention_conv.base_kernel" in state
     assert "causal_head.markov_w2.weight" in state
     assert "causal_head.markov_scale" in state
-    assert "fc.layer_logits" in DNeoDraftModel(_tiny_config()).state_dict()
 
     config.save_pretrained(tmp_path)
     loaded = SpeculatorModelConfig.from_pretrained(tmp_path)
     assert isinstance(loaded, DNeoSpeculatorConfig)
     assert loaded.architectures == ["DNeoDraftModel"]
-    assert loaded.feature_encoder == "diagonal"
     assert loaded.prefix_only_attention
     assert loaded.causal_head_rank == 8
 
@@ -205,9 +230,8 @@ def test_convolutions_start_as_identity():
             assert torch.count_nonzero(conv.base_kernel[:, 1:]) == 0
 
 
-@pytest.mark.parametrize("feature_encoder", ["mofa", "diagonal"])
-def test_muon_takes_only_linear_maps(feature_encoder):
-    model = DNeoDraftModel(_tiny_config(feature_encoder=feature_encoder))
+def test_muon_takes_only_linear_maps():
+    model = DNeoDraftModel(_tiny_config())
     muon, adamw = split_named_params_for_muon(model)
     muon_names = {n for n, _ in muon}
     adamw_names = {n for n, _ in adamw}
@@ -218,6 +242,7 @@ def test_muon_takes_only_linear_maps(feature_encoder):
     ):
         assert name in adamw_names
     assert "causal_head.hidden_projection.weight" in muon_names
+    assert "causal_head.latent_projection.weight" in muon_names
     assert not any(n.startswith("fc.") for n in muon_names)
 
 
@@ -226,7 +251,7 @@ def test_previous_token_ids(sample_from_anchor):
     model = DNeoDraftModel(_tiny_config(sample_from_anchor=sample_from_anchor))
     input_ids = torch.arange(100, 116).unsqueeze(0)
     indices = torch.tensor([2, 3, 4, 5, 8, 9, 10, 11])  # anchors 2 and 8, block 4
-    prev = model._previous_token_ids(input_ids, indices)  # noqa: SLF001
+    prev = model._previous_token_ids(input_ids, indices)
     if sample_from_anchor:
         # slot k predicts token p+k+1, after token p+k
         assert prev.tolist() == [[102, 103, 104, 105], [108, 109, 110, 111]]
@@ -237,9 +262,9 @@ def test_previous_token_ids(sample_from_anchor):
 
 def test_train_config_registers_dneo():
     flat = TrainConfig(speculator_type="dneo").flatten()
-    assert flat["feature_encoder"] == "mofa"
     assert flat["prefix_only_attention"] is True
     assert flat["causal_head_rank"] == 256
+    assert flat["num_target_layers"] == 7
     assert flat["dneo_conv_kernel_size"] == 2
     assert flat["dneo_conv_group_size"] == 16
     assert flat["num_layers"] == 5
@@ -298,16 +323,11 @@ def _assert_new_parameters_train(model):
     assert torch.count_nonzero(model.causal_head.context_scale.grad)
 
 
-@pytest.mark.parametrize("feature_encoder", ["mofa", "diagonal"])
 @pytest.mark.parametrize("prefix_only", [True, False])
-def test_cpu_forward_backward(feature_encoder, prefix_only):
+def test_cpu_forward_backward(prefix_only):
     torch.manual_seed(0)
     model = _fake_verifier_weights(
-        DNeoDraftModel(
-            _tiny_config(
-                feature_encoder=feature_encoder, prefix_only_attention=prefix_only
-            )
-        )
+        DNeoDraftModel(_tiny_config(prefix_only_attention=prefix_only))
     )
     # every position a candidate anchor (document starts included) and more anchor
     # slots than positions to fill (padding anchors)
@@ -327,7 +347,7 @@ def test_tiny_gpu_forward_backward_with_flex_attention():
     # flex attention needs a head dimension of at least 16
     config = _tiny_config(hidden_size=32, head_dim=16)
     layer_config = config.transformer_layer_config
-    layer_config._attn_implementation = "simple_flex_attention"  # noqa: SLF001
+    layer_config._attn_implementation = "simple_flex_attention"
     model = _fake_verifier_weights(DNeoDraftModel(config)).to(
         device="cuda", dtype=torch.bfloat16
     )
@@ -339,3 +359,45 @@ def test_tiny_gpu_forward_backward_with_flex_attention():
     assert torch.isfinite(loss)
     loss.backward()
     _assert_new_parameters_train(model)
+
+
+def test_load_verifier_weights_reads_each_target_layers_input_norm(monkeypatch):
+    import speculators.models.dneo.core as dneo_core  # noqa: PLC0415
+    from speculators.models.dflash.core import DFlashDraftModel  # noqa: PLC0415
+
+    config = _tiny_config(
+        aux_hidden_state_layer_ids=[0, 2, 4],
+        speculators_config=SpeculatorsConfig(
+            algorithm="dneo",
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(
+                name_or_path="verifier", architectures=["Qwen3ForCausalLM"]
+            ),
+        ),
+    )
+    model = DNeoDraftModel(config)
+    gains = {
+        "layers.0.input_layernorm.weight": torch.full((16,), 2.0),
+        "layers.2.input_layernorm.weight": torch.full((16,), 3.0),
+        # id 4 of a 4-layer verifier is the final hidden state: the final norm
+        "model.norm.weight": torch.full((16,), 4.0),
+    }
+    requested = []
+
+    def fake_load(names, path):
+        requested.extend(names)
+        return {n: gains[n] for n in names if n in gains}
+
+    monkeypatch.setattr(DFlashDraftModel, "load_verifier_weights", lambda self: None)
+    monkeypatch.setattr(dneo_core, "load_model_layers", fake_load)
+    monkeypatch.setattr(
+        dneo_core,
+        "get_verifier_config",
+        lambda *a, **k: Qwen3Config(num_hidden_layers=4),
+    )
+    model.load_verifier_weights()
+    assert requested == list(gains)
+    torch.testing.assert_close(
+        model.fc.input_norm_weight[:, 0], torch.tensor([2.0, 3.0, 4.0])
+    )

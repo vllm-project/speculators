@@ -1,6 +1,6 @@
 """Building blocks of the DNeo parallel drafter (arXiv:2611.21925)."""
 
-from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -19,6 +19,9 @@ from speculators.models.dflash.model_definitions import (
 )
 from speculators.models.dflash2.model_definitions import Qwen3DFlash2DecoderLayer
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 __all__ = [
     "DNeoCausalHead",
     "FeatureEncoder",
@@ -30,87 +33,59 @@ __all__ = [
 
 
 def dneo_target_layer_ids(num_layers: int, num_features: int) -> list[int]:
-    """The DNeo layer-selection protocol: the first target layer, then
-    ``num_features - 1`` layers spaced evenly over the second half of the target
-    (the last one included), where the hidden states most useful for drafting are.
+    """The DNeo layer-selection protocol, as the reference release applies it:
+    the first target layer's input (the embeddings), then ``num_features - 1``
+    layer inputs spaced evenly from the middle of the target to its last layer,
+    where the hidden states most useful for drafting are.
 
     Ids follow speculators' convention for ``aux_hidden_state_layer_ids``: id ``i``
-    is the hidden state after ``i`` decoder layers (``num_layers`` is the last). So
-    the first layer is id 1 and the second half, layers ``num_layers // 2`` to
-    ``num_layers - 1`` counted from 0, is ids ``num_layers // 2 + 1`` to
-    ``num_layers``.
+    is the hidden state after ``i`` decoder layers, i.e. the input of layer ``i``
+    counted from 0. For Qwen3-4B (36 layers) and 7 features this gives the
+    release's ``[0, 17, 21, 24, 28, 31, 35]``.
     """
     if num_features < 2:  # noqa: PLR2004
         raise ValueError(f"num_features must be >= 2, got {num_features}")
-    start, end = num_layers // 2 + 1, num_layers
-    if end - start + 1 < num_features - 1:
+    start, end = num_layers // 2 - 1, num_layers - 1
+    if start < 1 or end - start + 1 < num_features - 1:
         raise ValueError(
             f"a {num_layers}-layer target has too few layers in its second half "
             f"for {num_features} features"
         )
     later = torch.linspace(start, end, num_features - 1).round().long().tolist()
-    return [1, *later]
+    return [0, *later]
 
 
 class FeatureEncoder(nn.Module):
-    """Fuse the selected target hidden states into one context feature without
-    mixing hidden coordinates (no "residual mixing").
+    """Mixture-of-Features Attention: fuse the selected target layers' normalized
+    attention inputs into one context feature with one softmax weight per layer
+    (``layer_logits``), without mixing hidden coordinates.
 
-    ``mofa``: Mixture-of-Features Attention, one softmax weight per target layer
-    (``layer_logits``). ``diagonal``: one weight per target layer and coordinate
-    (``layer_weights``, ``[num_layers, hidden]``; the restricted encoder). Both
-    are special cases of a dense encoder whose ``[hidden, num_layers * hidden]``
-    matrix is diagonal within each layer block;
-    ``to_dense`` returns that matrix, which runtimes serving DFlash's dense
-    ``fc`` load unchanged.
+    Each layer's hidden state is first normalized with that layer's own frozen
+    attention-input RMSNorm gain (``input_norm_weight``, loaded from the verifier
+    as the effective gain, so ``1 + w`` for Gemma-style norms), so the encoder
+    fuses the inputs the target's attention layers consume and needs no norm
+    after it.
     """
 
-    def __init__(self, num_layers: int, hidden_size: int, mode: str = "mofa"):
-        super().__init__()
-        if mode not in ("mofa", "diagonal"):
-            raise ValueError(f"unknown feature encoder {mode!r}")
-        self.mode, self.num_layers, self.hidden_size = mode, num_layers, hidden_size
-        if mode == "mofa":
-            self.layer_logits = nn.Parameter(torch.zeros(num_layers))
-        else:
-            self.layer_weights = nn.Parameter(
-                torch.full((num_layers, hidden_size), 1.0 / num_layers)
-            )
+    input_norm_weight: torch.Tensor
 
-    def weights(self) -> torch.Tensor:
-        """``[num_layers, hidden]`` weights (MoFA's softmax broadcast over hidden)."""
-        if self.mode == "mofa":
-            return self.layer_logits.softmax(-1)[:, None].expand(-1, self.hidden_size)
-        return self.layer_weights
+    def __init__(self, num_layers: int, hidden_size: int, eps: float = 1e-6):
+        super().__init__()
+        self.num_layers, self.hidden_size, self.eps = num_layers, hidden_size, eps
+        self.layer_logits = nn.Parameter(torch.zeros(num_layers))
+        self.register_buffer("input_norm_weight", torch.ones(num_layers, hidden_size))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         x = hidden_states.view(
             *hidden_states.shape[:-1], self.num_layers, self.hidden_size
         )
-        return (x * self.weights().to(x.dtype)).sum(-2)
-
-    @torch.no_grad()
-    def to_dense(self) -> torch.Tensor:
-        """The equivalent dense ``[hidden, num_layers * hidden]`` encoder matrix."""
-        weights = self.weights().detach()
-        dense = weights.new_zeros(self.hidden_size, self.num_layers, self.hidden_size)
-        dense.diagonal(dim1=0, dim2=2).copy_(weights)
-        return dense.view(self.hidden_size, self.num_layers * self.hidden_size)
-
-    @classmethod
-    def from_dense(cls, dense: nn.Linear) -> "FeatureEncoder":
-        """A diagonal encoder holding a dense encoder's within-layer diagonals."""
-        hidden = dense.out_features
-        num_layers = dense.in_features // hidden
-        if num_layers * hidden != dense.in_features:
-            raise ValueError("the dense encoder's input is not whole target layers")
-        encoder = cls(num_layers, hidden, mode="diagonal")
-        with torch.no_grad():
-            diag = dense.weight.view(hidden, num_layers, hidden).diagonal(
-                dim1=0, dim2=2
-            )
-            encoder.layer_weights.copy_(diag)
-        return encoder
+        xf = x.float()
+        # each layer's RMSNorm, rounded to the input dtype as the target does
+        normed = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(
+            x.dtype
+        ) * self.input_norm_weight.to(x.dtype)
+        weights = self.layer_logits.softmax(-1).to(x.dtype)
+        return (normed * weights[:, None]).sum(-2)
 
 
 def create_prefix_only_mask_mod(
@@ -123,14 +98,13 @@ def create_prefix_only_mask_mod(
     """Flex-attention mask mod for prefix-only attention.
 
     Query block ``j`` (``block_size`` draft positions for ``anchor_positions[j]``)
-    attends only to context positions of its document before the anchor, within
-    ``sliding_window`` if given; never to draft positions. KV holds only the
-    context, so ``kv_len == total_seq_len``.
+    attends to the context positions of its document before the anchor, within
+    ``sliding_window`` if given, and to its own block's first slot (the anchor
+    token), as the reference release does; never to the other draft positions.
 
-    A query with no such position (an anchor at its document's first token, or a
-    padding anchor slot, which ``select_anchors`` puts at position 0) attends to
-    the anchor's own context position instead: a row with no key at all would make
-    eager and SDPA attention NaN. Those rows carry no loss.
+    KV holds ``[context | one anchor slot per block]``, so
+    ``kv_len == total_seq_len + num_anchors``. Every row sees at least its anchor
+    slot, so none is empty.
 
     Returns:
         mask_mod, q_len, kv_len
@@ -142,29 +116,32 @@ def create_prefix_only_mask_mod(
         raise ValueError(
             f"anchor_positions must be 1D, got shape {tuple(anchor_positions.shape)}"
         )
-    q_len = anchor_positions.numel() * block_size
+    num_anchors = anchor_positions.numel()
+    q_len = num_anchors * block_size
     query_anchor_positions = torch.repeat_interleave(anchor_positions, block_size)
-
-    previous_doc = torch.cat([document_ids.new_full((1,), -2), document_ids[:-1]])
-    has_context = (document_ids == previous_doc) & (document_ids != -1)
 
     def prefix_mod(_b, _h, q_idx, kv_idx):
         q_anchor = query_anchor_positions[q_idx]
+        is_context = kv_idx < total_seq_len
+        context_idx = torch.where(is_context, kv_idx, 0)
         q_doc = document_ids[q_anchor]
-        same_doc = (q_doc == document_ids[kv_idx]) & (q_doc != -1)
-        visible = same_doc & (kv_idx < q_anchor)
+        same_doc = (q_doc == document_ids[context_idx]) & (q_doc != -1)
+        visible = is_context & same_doc & (kv_idx < q_anchor)
         if sliding_window is not None:
             query_position = q_anchor + q_idx % block_size
             visible = visible & (kv_idx > query_position - sliding_window)
-        no_context = ~has_context[q_anchor]
-        return visible | (no_context & (kv_idx == q_anchor))
+        own_anchor = kv_idx - total_seq_len == q_idx // block_size
+        return visible | own_anchor
 
-    return prefix_mod, q_len, total_seq_len
+    return prefix_mod, q_len, total_seq_len + num_anchors
 
 
 class Qwen3DNeoAttention(Qwen3DFlashAttention):
     """DFlash attention with prefix-only keys: draft positions query the context
-    features alone, so no key or value is computed over the draft block."""
+    features and their block's anchor slot, so keys and values are computed only
+    for the context and the first slot of each ``block_size`` block."""
+
+    block_size: int
 
     def forward(
         self,
@@ -173,7 +150,7 @@ class Qwen3DNeoAttention(Qwen3DFlashAttention):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
-        cache_position: torch.LongTensor | None = None,
+        cache_position: torch.LongTensor | None = None,  # noqa: ARG002
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if past_key_values is not None:
@@ -182,15 +159,27 @@ class Qwen3DNeoAttention(Qwen3DFlashAttention):
         ctx_len = target_hidden.shape[1]
         q = self.q_proj(hidden_states).view(bsz, q_len, -1, self.head_dim)
         q = self.q_norm(q).transpose(1, 2)
-        k = self.k_proj(target_hidden).view(bsz, ctx_len, -1, self.head_dim)
+        # keys and values over [context | each block's anchor slot]
+        kv_states = torch.cat(
+            [target_hidden, hidden_states[:, :: self.block_size]], dim=1
+        )
+        kv_len = kv_states.shape[1]
+        k = self.k_proj(kv_states).view(bsz, kv_len, -1, self.head_dim)
         k = self.k_norm(k).transpose(1, 2)
-        v = self.v_proj(target_hidden).view(bsz, ctx_len, -1, self.head_dim)
+        v = self.v_proj(kv_states).view(bsz, kv_len, -1, self.head_dim)
         v = v.transpose(1, 2)
         # position_embeddings cover [context | draft block]: the queries take the
-        # draft positions, the keys the context positions.
+        # draft positions, the keys the context and anchor-slot positions.
         cos, sin = (t.unsqueeze(1) for t in position_embeddings)
-        q = q * cos[..., -q_len:, :] + _rotate_half(q) * sin[..., -q_len:, :]
-        k = k * cos[..., :ctx_len, :] + _rotate_half(k) * sin[..., :ctx_len, :]
+        q_cos, q_sin = cos[..., -q_len:, :], sin[..., -q_len:, :]
+        k_cos = torch.cat(
+            [cos[..., :ctx_len, :], q_cos[..., :: self.block_size, :]], -2
+        )
+        k_sin = torch.cat(
+            [sin[..., :ctx_len, :], q_sin[..., :: self.block_size, :]], -2
+        )
+        q = q * q_cos + _rotate_half(q) * q_sin
+        k = k * k_cos + _rotate_half(k) * k_sin
         attn_fn: Callable = eager_attention_forward
         if (
             self.config._attn_implementation is not None  # noqa: SLF001
@@ -237,19 +226,24 @@ class Qwen3DNeoDecoderLayer(Qwen3DFlash2DecoderLayer):
         )
         if prefix_only_attention:
             self.self_attn = Qwen3DNeoAttention(config=config, layer_idx=layer_idx)
+            self.self_attn.block_size = block_size
 
 
 class DNeoCausalHead(nn.Module):
-    """The fused DNeo causal head: a low-rank logit correction for each draft
-    position, conditioned on the previous token.
+    """The fused DNeo causal head, as the reference release folds it: a
+    previous-token-conditioned correction for each draft position.
 
-    Two latent terms of rank ``r`` are combined with position-dependent weights
-    before one up-projection to the vocabulary:
+    Two terms are combined with position-dependent scales ``a`` (DSpark) and ``b``
+    (DFlash-2) in a shared rank-``rank`` latent space:
 
-    - DSpark's term, an embedding of the previous token;
-    - DFlash-2's context-aware term, the previous token's code times a
-      projection of the position's hidden state. Projected through the shared
-      vocabulary embedding, it scores the whole vocabulary rather than a top-k.
+    - DSpark's term, an embedding of the previous token (``markov_w1``);
+    - DFlash-2's context-aware term, the previous token's code times
+      a projection of the position's hidden state, mapped into the latent space
+      (``latent_projection``). Projected through the shared output factor it
+      scores the whole vocabulary rather than a top-k.
+
+    The corrected logits are ``(a + b) * base + markov_w2(latent)``. ``a`` starts
+    at 1 and ``b`` at 0, so training starts from a pure DSpark head.
     """
 
     def __init__(
@@ -270,29 +264,43 @@ class DNeoCausalHead(nn.Module):
         self.markov_w1 = nn.Embedding(verifier_vocab_size, rank)
         self.predecessor_codebook = nn.Embedding(verifier_vocab_size, rank)
         self.hidden_projection = nn.Linear(hidden_size, rank, bias=False)
+        self.latent_projection = nn.Linear(rank, rank, bias=False)
         self.markov_w2 = nn.Linear(rank, draft_vocab_size, bias=False)
         self.markov_scale = nn.Parameter(torch.ones(block_size))
-        self.context_scale = nn.Parameter(torch.ones(block_size))
+        self.context_scale = nn.Parameter(torch.zeros(block_size))
         nn.init.normal_(self.markov_w1.weight, std=0.01)
         nn.init.normal_(self.predecessor_codebook.weight, std=initializer_range)
         nn.init.normal_(self.hidden_projection.weight, std=initializer_range)
+        nn.init.normal_(self.latent_projection.weight, std=initializer_range)
+
+    def _scales(self, block: int, dtype: torch.dtype):
+        a = self.markov_scale[:block].to(dtype)[:, None]
+        b = self.context_scale[:block].to(dtype)[:, None]
+        return a, b
 
     def latent(
         self, prev_token_ids: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        """``[N, block, r]`` fused latent code for previous tokens ``[N, block]`` and
-        hidden states ``[N, block, hidden]``."""
+        """``[N, block, rank]`` fused latent code for previous tokens
+        ``[N, block]`` and hidden states ``[N, block, hidden]``."""
         prev = self.markov_w1(prev_token_ids.long())
         projected = self.hidden_projection(hidden_states).to(prev.dtype)
-        context = self.predecessor_codebook(prev_token_ids.long()) * projected
-        block = prev_token_ids.shape[-1]
-        a = self.markov_scale[:block].to(prev.dtype)[:, None]
-        b = self.context_scale[:block].to(prev.dtype)[:, None]
-        return a * prev + b * context
+        interaction = self.predecessor_codebook(prev_token_ids.long()) * projected
+        context = self.latent_projection(
+            interaction.to(self.latent_projection.weight.dtype)
+        )
+        a, b = self._scales(prev_token_ids.shape[-1], prev.dtype)
+        return a * prev + b * context.to(prev.dtype)
 
     def forward(
-        self, prev_token_ids: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        prev_token_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        base_logits: torch.Tensor,
     ) -> torch.Tensor:
-        """``[N, block, draft_vocab]`` logit bias."""
+        """``[N, block, draft_vocab]`` corrected logits for the backbone's
+        ``base_logits`` of the same shape."""
         latent = self.latent(prev_token_ids, hidden_states)
-        return self.markov_w2(latent.to(self.markov_w2.weight.dtype))
+        correction = self.markov_w2(latent.to(self.markov_w2.weight.dtype))
+        a, b = self._scales(prev_token_ids.shape[-1], base_logits.dtype)
+        return (a + b) * base_logits + correction.to(base_logits.dtype)

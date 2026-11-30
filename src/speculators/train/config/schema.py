@@ -619,16 +619,10 @@ class XPressArgs(_Group):
 class DNeoArgs(_Group):
     """DNeo-exclusive knobs (arXiv:2611.21925)."""
 
-    feature_encoder: Literal["mofa", "diagonal"] = Field(
-        default="mofa",
-        description="DNeo: target feature encoder. 'mofa': one softmax weight per "
-        "target layer; 'diagonal': one weight per target layer and coordinate. "
-        "Needs the draft hidden size to equal the target's.",
-    )
     prefix_only_attention: bool = Field(
         default=True,
-        description="DNeo: draft positions attend to the context features only, "
-        "not to each other.",
+        description="DNeo: draft positions attend to the context features and "
+        "their block's anchor slot only, not to each other.",
     )
     causal_head_rank: int = Field(
         default=256,
@@ -641,10 +635,10 @@ class DNeoArgs(_Group):
         default=16, description="DNeo: channel group size for local convolution."
     )
     num_target_layers: int = Field(
-        default=6,
+        default=7,
         description="DNeo: number of target layers the DNeo protocol selects when "
-        "--target-layer-ids is unset (the first layer plus the rest from the "
-        "second half of the target).",
+        "--target-layer-ids is unset (the first layer's input plus the rest from "
+        "the second half of the target).",
     )
 
 
