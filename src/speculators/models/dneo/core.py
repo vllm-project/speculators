@@ -17,7 +17,12 @@ from speculators.models.dneo.model_definitions import (
     create_prefix_only_mask_mod,
     dneo_target_layer_ids,
 )
-from speculators.models.utils import conditional_torch_compile, get_verifier_config
+from speculators.models.utils import (
+    conditional_torch_compile,
+    get_verifier_config,
+    uses_gemma_style_final_norm,
+)
+from speculators.utils.loading import load_model_layers
 
 logger = logging.getLogger(__name__)
 
@@ -30,14 +35,19 @@ __all__ = [
 class DNeoDraftModel(DFlashDraftModel):
     """DNeo parallel drafter (arXiv:2611.21925) on the DFlash backbone.
 
-    Differences from DFlash, each switchable in the config:
+    Differences from DFlash:
 
-    - ``fc`` is a :class:`FeatureEncoder` (MoFA or diagonal) that fuses target
-      layers coordinate-wise instead of projecting their concatenation;
-    - prefix-only attention: draft positions attend to the context features only;
+    - ``fc`` is a MoFA :class:`FeatureEncoder` that fuses the target layers'
+      normalized attention inputs coordinate-wise instead of projecting their
+      concatenation, with no norm after it;
+    - prefix-only attention (switchable): draft positions attend to the context
+      features and their block's anchor slot only;
     - DFlash-2's 2-tap dynamic convolutions around attention and MLP;
-    - the fused DNeo causal head adds a previous-token-conditioned logit bias,
-      teacher-forced on the block's ground-truth tokens during training.
+    - the folded DNeo causal head (``causal_head_rank`` > 0) corrects each draft
+      position's logits given the previous token, teacher-forced on the block's
+      ground-truth tokens during training.
+
+    Checkpoints load in vLLM's ``dneo`` speculative method unchanged.
 
     Rejection memory (cross-attention to the verifier's features at the previous
     round's rejected positions) is not implemented: it needs on-policy rollouts
@@ -71,10 +81,13 @@ class DNeoDraftModel(DFlashDraftModel):
         # as DFlash2 does, as identity transforms.
         for layer in self.layers:
             layer.reset_convolutions()
-        # Replace DFlash's dense encoder; hidden_norm still follows it.
+        # Replace DFlash's dense encoder; its inputs are already normalized.
         self.fc = FeatureEncoder(  # type: ignore[assignment]
-            len(self.target_layer_ids), hidden_size, mode=config.feature_encoder
+            len(self.target_layer_ids),
+            hidden_size,
+            eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
         )
+        self.hidden_norm = nn.Identity()  # type: ignore[assignment]
         self.causal_head: DNeoCausalHead | None = None
         if config.causal_head_rank > 0:
             self.causal_head = DNeoCausalHead(
@@ -84,6 +97,32 @@ class DNeoDraftModel(DFlashDraftModel):
                 rank=config.causal_head_rank,
                 block_size=config.block_size,
             )
+
+    def load_verifier_weights(self):
+        """DFlash's verifier weights, plus the attention-input norm gains of the
+        target layers the encoder reads (the final norm for the last hidden
+        state)."""
+        super().load_verifier_weights()
+        verifier = self.config.speculators_config
+        if verifier is None or verifier.verifier.name_or_path is None:
+            return
+        path = verifier.verifier.name_or_path
+        num_layers = get_verifier_config(path).num_hidden_layers
+        names = [
+            "model.norm.weight"
+            if i == num_layers
+            else f"layers.{i}.input_layernorm.weight"  # any language-model prefix
+            for i in self.target_layer_ids
+        ]
+        weights = load_model_layers(names, path)
+        missing = [n for n in names if n not in weights]
+        if missing:
+            raise ValueError(f"verifier has no norm weights {missing}")
+        gains = torch.stack([weights[n].float() for n in names])
+        if uses_gemma_style_final_norm(self.config):
+            gains = 1.0 + gains
+        with torch.no_grad():
+            self.fc.input_norm_weight.copy_(gains)  # type: ignore[union-attr]
 
     @classmethod
     def from_training_args(
@@ -96,7 +135,7 @@ class DNeoDraftModel(DFlashDraftModel):
         """Create a DNeo model from training arguments.
 
         Without ``target_layer_ids`` the DNeo protocol picks them: the first
-        target layer plus ``num_target_layers - 1`` from its second half.
+        target layer's input plus ``num_target_layers - 1`` from its second half.
         """
         if kwargs.get("target_layer_ids") is None:
             num_layers = get_verifier_config(
@@ -104,7 +143,7 @@ class DNeoDraftModel(DFlashDraftModel):
                 trust_remote_code=kwargs.get("trust_remote_code", False),
             ).num_hidden_layers
             kwargs["target_layer_ids"] = dneo_target_layer_ids(
-                num_layers, kwargs.get("num_target_layers") or 6
+                num_layers, kwargs.get("num_target_layers") or 7
             )
             logger.warning(
                 "DNeo protocol target layers %s: capture the training data with "
@@ -114,7 +153,6 @@ class DNeoDraftModel(DFlashDraftModel):
             )
         config = DNeoSpeculatorConfig(
             **cls._build_base_config_kwargs("dneo", verifier_config, **kwargs),
-            feature_encoder=kwargs.get("feature_encoder", "mofa"),
             prefix_only_attention=kwargs.get("prefix_only_attention", True),
             conv_kernel_size=kwargs.get("dneo_conv_kernel_size", 2),
             conv_group_size=kwargs.get("dneo_conv_group_size", 16),
@@ -207,11 +245,11 @@ class DNeoDraftModel(DFlashDraftModel):
         )
         if self.causal_head is not None:
             num_blocks = anchored_block_indices.numel() // self.block_size
-            bias = self.causal_head(
+            logits = self.causal_head(
                 self._previous_token_ids(input_ids, anchored_block_indices),
                 hidden.view(num_blocks, self.block_size, -1),
-            )
-            logits = logits + bias.view_as(logits).to(logits.dtype)
+                logits.view(num_blocks, self.block_size, -1),
+            ).view_as(logits)
         loss, metrics = compute_metrics(
             logits,
             targets,
