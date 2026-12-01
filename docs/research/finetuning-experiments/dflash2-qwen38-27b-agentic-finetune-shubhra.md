@@ -14,22 +14,20 @@ tags:
 
 ## At a glance
 
-| | |
-|---|---|
-| **Tuned model** | Local finetune of [RedHatAI/Qwen3.8-27B-speculator.dflash2](https://huggingface.co/RedHatAI/Qwen3.8-27B-speculator.dflash2). The tuned weights were not uploaded. |
-| **Verifier** | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) |
-| **Training dataset** | [Unpublished] agentic traces rendered for Qwen3.8-27B. Per-trace: about 9,875 rows, already cut at 16,384 tokens. Per-response: 130,806 rows, same cap. Token totals were not counted. |
-| **Evaluation dataset** | speedbench qualitative, acceptance length, temperature 0, thinking on. This is the setting behind the published card's speedbench acceptance table. |
-| **What varied** | Fine-tune learning rate, per-trace vs per-response rows, epoch count, warmup, and a final 0.6/0.4 weight average with the published checkpoint. |
+|                        |                                                                                                                                                                                        |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Tuned model**        | Local finetune of [RedHatAI/Qwen3.8-27B-speculator.dflash2](https://huggingface.co/RedHatAI/Qwen3.8-27B-speculator.dflash2). The tuned weights were not uploaded.                      |
+| **Verifier**           | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)                                                                                                                            |
+| **Training dataset**   | [Unpublished] agentic traces rendered for Qwen3.8-27B. Per-trace: about 9,875 rows, already cut at 16,384 tokens. Per-response: 130,806 rows, same cap. Token totals were not counted. |
+| **Evaluation dataset** | speedbench qualitative, acceptance length, temperature 0, thinking on. This is the setting behind the published card's speedbench acceptance table.                                    |
+| **What varied**        | Fine-tune learning rate, per-trace vs per-response rows, epoch count, warmup, and a final 0.6/0.4 weight average with the published checkpoint.                                        |
 
-| Evaluation dataset | Acceptance length before | After | Change |
-|--------------------|--------------------------|-------|--------|
-| speedbench qualitative, unweighted mean of 11 subsets | 4.15 (published card, 2 d.p.) | 4.01 after the best finetune (AdamW 3.75e-5 / Muon 1.875e-4, epoch 1/2, ckpt 0) | −3.4% |
-| same, 0.6 published + 0.4 that checkpoint | 4.15 | 4.11 | −1.1% |
+| Evaluation dataset                                    | Acceptance length before      | After                                                                           | Change |
+| ----------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------- | ------ |
+| speedbench qualitative, unweighted mean of 11 subsets | 4.15 (published card, 2 d.p.) | 4.01 after the best finetune (AdamW 3.75e-5 / Muon 1.875e-4, epoch 1/2, ckpt 0) | −3.4%  |
+| same, 0.6 published + 0.4 that checkpoint             | 4.15                          | 4.11                                                                            | −1.1%  |
 
-Acceptance length = `1 + accepted speculative tokens / draft iterations`; the
-verifier bonus token is included. "Before" is the published card, not a
-re-measurement in this run.
+Acceptance length = `1 + accepted speculative tokens / draft iterations`; the verifier bonus token is included. "Before" is the published card, not a re-measurement in this run.
 
 ## Reproduction
 
@@ -94,38 +92,38 @@ A pure agentic finetune did not beat the published draft on speedbench. The clos
 
 Unweighted mean of the 11 speedbench qualitative subsets. Per-trace unless noted. "Before" is the published card (4.15).
 
-| Arm | Steps | Acceptance length | Change vs. before |
-|-----|-------|-------------------|-------------------|
-| before (published card) | — | 4.15 | — |
-| AdamW 7.5e-5, Muon 3.75e-4, epoch 1/2, ckpt 0 | ~1508 | 3.57 | −0.58 |
-| AdamW 7.5e-5, Muon 3.75e-4, epoch 2/2, ckpt 1 | ~3016 | 3.60 | −0.55 |
-| AdamW 3.75e-5, Muon 1.875e-4, epoch 1/2, ckpt 0 | 1508 | 4.01 | −0.14 |
-| AdamW 3.75e-5, Muon 1.875e-4, epoch 2/2, ckpt 1 | 3012 | 3.97 | −0.18 |
-| AdamW 3.75e-5, Muon 1.88e-4, warmup 0.05, epoch 1/2 | 1508 | 3.57 | −0.58 |
-| AdamW 3.75e-5, Muon 1.88e-4, warmup 0.05, epoch 2/2 | ~3016 | 3.61 | −0.54 |
-| AdamW 7.5e-5, Muon 3.75e-4, warmup 0.05, epoch 1/2 | 1508 | 3.49 | −0.66 |
-| AdamW 7.5e-5, Muon 3.75e-4, warmup 0.05, epoch 2/2 | ~3016 | 3.61 | −0.54 |
-| AdamW 3.75e-5, Muon 1.88e-4, warmup 0.20, epoch 2/2, ckpt 1 | ~3016 | 3.97 | −0.18 |
-| AdamW 1.87e-5, Muon **9.37e-4** (10× the intended 9.375e-5), 1 epoch | 1508 | 2.93 | −1.22 |
-| per-response, seq 8192, AdamW 7.5e-5, Muon 3.75e-4, epoch 2/2 | ~33k | 2.65 | −1.50 |
-| per-response, seq 16384, AdamW 7.5e-5, Muon 3.75e-4, 1 epoch | 14159 | 2.91 | −1.24 |
-| 0.6 published + 0.4 of the 3.75e-5 epoch-1/2 checkpoint | — | 4.11 | −0.04 |
+| Arm                                                                  | Steps | Acceptance length | Change vs. before |
+| -------------------------------------------------------------------- | ----- | ----------------- | ----------------- |
+| before (published card)                                              | —     | 4.15              | —                 |
+| AdamW 7.5e-5, Muon 3.75e-4, epoch 1/2, ckpt 0                        | ~1508 | 3.57              | −0.58             |
+| AdamW 7.5e-5, Muon 3.75e-4, epoch 2/2, ckpt 1                        | ~3016 | 3.60              | −0.55             |
+| AdamW 3.75e-5, Muon 1.875e-4, epoch 1/2, ckpt 0                      | 1508  | 4.01              | −0.14             |
+| AdamW 3.75e-5, Muon 1.875e-4, epoch 2/2, ckpt 1                      | 3012  | 3.97              | −0.18             |
+| AdamW 3.75e-5, Muon 1.88e-4, warmup 0.05, epoch 1/2                  | 1508  | 3.57              | −0.58             |
+| AdamW 3.75e-5, Muon 1.88e-4, warmup 0.05, epoch 2/2                  | ~3016 | 3.61              | −0.54             |
+| AdamW 7.5e-5, Muon 3.75e-4, warmup 0.05, epoch 1/2                   | 1508  | 3.49              | −0.66             |
+| AdamW 7.5e-5, Muon 3.75e-4, warmup 0.05, epoch 2/2                   | ~3016 | 3.61              | −0.54             |
+| AdamW 3.75e-5, Muon 1.88e-4, warmup 0.20, epoch 2/2, ckpt 1          | ~3016 | 3.97              | −0.18             |
+| AdamW 1.87e-5, Muon **9.37e-4** (10× the intended 9.375e-5), 1 epoch | 1508  | 2.93              | −1.22             |
+| per-response, seq 8192, AdamW 7.5e-5, Muon 3.75e-4, epoch 2/2        | ~33k  | 2.65              | −1.50             |
+| per-response, seq 16384, AdamW 7.5e-5, Muon 3.75e-4, 1 epoch         | 14159 | 2.91              | −1.24             |
+| 0.6 published + 0.4 of the 3.75e-5 epoch-1/2 checkpoint              | —     | 4.11              | −0.04             |
 
 Per subset for the published card, the best finetune, and the average:
 
-| Subset | Published | Finetune epoch 1/2, ckpt 0 | 0.6 / 0.4 average |
-|--------|-----------|----------------------------|-------------------|
-| Coding | 4.08 | 3.93 | 4.06 |
-| Humanities | 4.19 | 4.09 | 4.20 |
-| Math | 3.78 | 3.62 | 3.75 |
-| Multilingual | 4.30 | 4.12 | 4.27 |
-| QA | 4.47 | 4.21 | 4.20 |
-| RAG | 4.73 | 4.61 | 4.84 |
-| Reasoning | 4.14 | 4.04 | 4.08 |
-| Roleplay | 3.85 | 3.78 | 3.83 |
-| STEM | 3.92 | 3.78 | 3.88 |
-| Summarization | 4.51 | 4.37 | 4.43 |
-| Writing | 3.71 | 3.61 | 3.64 |
+| Subset        | Published | Finetune epoch 1/2, ckpt 0 | 0.6 / 0.4 average |
+| ------------- | --------- | -------------------------- | ----------------- |
+| Coding        | 4.08      | 3.93                       | 4.06              |
+| Humanities    | 4.19      | 4.09                       | 4.20              |
+| Math          | 3.78      | 3.62                       | 3.75              |
+| Multilingual  | 4.30      | 4.12                       | 4.27              |
+| QA            | 4.47      | 4.21                       | 4.20              |
+| RAG           | 4.73      | 4.61                       | 4.84              |
+| Reasoning     | 4.14      | 4.04                       | 4.08              |
+| Roleplay      | 3.85      | 3.78                       | 3.83              |
+| STEM          | 3.92      | 3.78                       | 3.88              |
+| Summarization | 4.51      | 4.37                       | 4.43              |
+| Writing       | 3.71      | 3.61                       | 3.64              |
 
 The average is the measured acceptance of the mixed weights, not the arithmetic mean of the two acceptance lengths. It sits above both parents on RAG (4.84 vs 4.73 and 4.61) and humanities (4.20 vs 4.19 and 4.09), and just under the finetune on QA (4.20 vs 4.21).
 
@@ -136,29 +134,29 @@ Not part of the sweep above. This case fine-tuned a Qwen3.8-27B DFlash2 draft at
 In this case the speedbench baseline was measured at temperature 1, top-p 0.95, top-k 20, with thinking on. The tables above use temperature 0, also with thinking on. The same published checkpoint scores about 4.15 at temperature 0 and 3.024 at temperature 1, so the two baselines are not a matched comparison.
 
 | Speedbench category | Original AL | Fine-tuned AL | Change |
-|---------------------|-------------|---------------|--------|
-| Coding | 3.269 | 3.273 | +0.12% |
-| Humanities | 2.843 | 2.847 | +0.12% |
-| Math | 3.014 | 3.022 | +0.26% |
-| QA | 2.982 | 3.017 | +1.18% |
-| RAG | 3.714 | 3.854 | +3.77% |
-| Reasoning | 3.154 | 3.171 | +0.54% |
-| STEM | 2.861 | 2.881 | +0.71% |
-| Writing | 2.865 | 2.887 | +0.77% |
-| Multilingual | 3.436 | 3.463 | +0.77% |
-| Summarization | 3.875 | 3.817 | −1.49% |
-| Roleplay | 2.718 | 2.707 | −0.40% |
-| Overall | 3.024 | 3.041 | +0.55% |
+| ------------------- | ----------- | ------------- | ------ |
+| Coding              | 3.269       | 3.273         | +0.12% |
+| Humanities          | 2.843       | 2.847         | +0.12% |
+| Math                | 3.014       | 3.022         | +0.26% |
+| QA                  | 2.982       | 3.017         | +1.18% |
+| RAG                 | 3.714       | 3.854         | +3.77% |
+| Reasoning           | 3.154       | 3.171         | +0.54% |
+| STEM                | 2.861       | 2.881         | +0.71% |
+| Writing             | 2.865       | 2.887         | +0.77% |
+| Multilingual        | 3.436       | 3.463         | +0.77% |
+| Summarization       | 3.875       | 3.817         | −1.49% |
+| Roleplay            | 2.718       | 2.707         | −0.40% |
+| Overall             | 3.024       | 3.041         | +0.55% |
 
-| Draft position | Original | Fine-tuned | Change |
-|----------------|----------|------------|--------|
-| 1 | 71.22% | 71.44% | +0.22 pp |
-| 2 | 50.99% | 51.77% | +0.79 pp |
-| 3 | 37.34% | 38.55% | +1.21 pp |
-| 4 | 27.96% | 29.42% | +1.46 pp |
-| 5 | 21.41% | 22.99% | +1.58 pp |
-| 6 | 16.69% | 18.26% | +1.57 pp |
-| 7 | 13.12% | 14.67% | +1.54 pp |
+| Draft position | Original | Fine-tuned | Change   |
+| -------------- | -------- | ---------- | -------- |
+| 1              | 71.22%   | 71.44%     | +0.22 pp |
+| 2              | 50.99%   | 51.77%     | +0.79 pp |
+| 3              | 37.34%   | 38.55%     | +1.21 pp |
+| 4              | 27.96%   | 29.42%     | +1.46 pp |
+| 5              | 21.41%   | 22.99%     | +1.58 pp |
+| 6              | 16.69%   | 18.26%     | +1.57 pp |
+| 7              | 13.12%   | 14.67%     | +1.54 pp |
 
 ## Observations
 
