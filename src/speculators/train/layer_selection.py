@@ -260,6 +260,131 @@ def generate_single_layer_sweep(
     return [(layer_id,) for layer_id in ids]
 
 
+def _sample_until_free(
+    weights: Sequence[int],
+    *,
+    num_layer_ids: int,
+    minimum_gap: int,
+    rng: random.Random,
+    max_attempts: int,
+    seen: set[tuple[int, ...]],
+    owner: dict[tuple[int, ...], int],
+    excluded_owners: set[int],
+) -> tuple[tuple[int, ...] | None, list[tuple[int, ...]]]:
+    """Sample until finding an unseen candidate, recording distinct-owner collisions."""
+    collided: list[tuple[int, ...]] = []
+    collided_owners: set[int] = set()
+    for _ in range(max_attempts):
+        draw = _sample_weighted_candidate(weights, num_layer_ids, minimum_gap, rng)
+        if draw not in seen:
+            return draw, collided
+        draw_owner = owner[draw]
+        if draw_owner not in excluded_owners and draw_owner not in collided_owners:
+            collided_owners.add(draw_owner)
+            collided.append(draw)
+    return None, collided
+
+
+def _try_release_candidate(
+    candidate: tuple[int, ...],
+    *,
+    weights_list: Sequence[list[int]],
+    num_layer_ids: int,
+    minimum_gap: int,
+    rng: random.Random,
+    max_attempts: int,
+    slots_by_bias: list[list[tuple[int, ...]]],
+    owner: dict[tuple[int, ...], int],
+    seen: set[tuple[int, ...]],
+    visited_owners: set[int],
+) -> bool:
+    """Vacate ``candidate`` by reassigning its owner bias to another valid draw."""
+    owner_idx = owner[candidate]
+    if owner_idx in visited_owners:
+        return False
+    visited_owners.add(owner_idx)
+
+    replacement, collided = _sample_until_free(
+        weights_list[owner_idx],
+        num_layer_ids=num_layer_ids,
+        minimum_gap=minimum_gap,
+        rng=rng,
+        max_attempts=max_attempts,
+        seen=seen,
+        owner=owner,
+        excluded_owners=visited_owners,
+    )
+    if replacement is None:
+        for alt in collided:
+            if _try_release_candidate(
+                alt,
+                weights_list=weights_list,
+                num_layer_ids=num_layer_ids,
+                minimum_gap=minimum_gap,
+                rng=rng,
+                max_attempts=max_attempts,
+                slots_by_bias=slots_by_bias,
+                owner=owner,
+                seen=seen,
+                visited_owners=visited_owners,
+            ):
+                replacement = alt
+                break
+    if replacement is None:
+        return False
+
+    slot_pos = slots_by_bias[owner_idx].index(candidate)
+    slots_by_bias[owner_idx][slot_pos] = replacement
+    del owner[candidate]
+    seen.remove(candidate)
+    owner[replacement] = owner_idx
+    seen.add(replacement)
+    return True
+
+
+def _acquire_candidate_for_bias(
+    bias_idx: int,
+    *,
+    weights_list: Sequence[list[int]],
+    num_layer_ids: int,
+    minimum_gap: int,
+    rng: random.Random,
+    max_attempts: int,
+    slots_by_bias: list[list[tuple[int, ...]]],
+    owner: dict[tuple[int, ...], int],
+    seen: set[tuple[int, ...]],
+) -> tuple[int, ...] | None:
+    """Draw a free candidate for ``bias_idx``, backtracking to earlier biases."""
+    chosen, collided = _sample_until_free(
+        weights_list[bias_idx],
+        num_layer_ids=num_layer_ids,
+        minimum_gap=minimum_gap,
+        rng=rng,
+        max_attempts=max_attempts,
+        seen=seen,
+        owner=owner,
+        excluded_owners={bias_idx},
+    )
+    if chosen is not None:
+        return chosen
+    visited_owners = {bias_idx}
+    for candidate in collided:
+        if _try_release_candidate(
+            candidate,
+            weights_list=weights_list,
+            num_layer_ids=num_layer_ids,
+            minimum_gap=minimum_gap,
+            rng=rng,
+            max_attempts=max_attempts,
+            slots_by_bias=slots_by_bias,
+            owner=owner,
+            seen=seen,
+            visited_owners=visited_owners,
+        ):
+            return candidate
+    return None
+
+
 def generate_depth_stratified_candidates(
     num_hidden_layers: int,
     num_layer_ids: int,
@@ -292,7 +417,8 @@ def generate_depth_stratified_candidates(
             f"from {num_hidden_layers} layers satisfy |a - b| > {minimum_gap}"
         )
 
-    weights_by_bias: dict[DepthBias, list[int]] = {}
+    ordered_biases: list[DepthBias] = []
+    weights_list: list[list[int]] = []
     for bias_type in dict.fromkeys(bias_types):
         weights = bias_type_weights(bias_type, num_hidden_layers)
         positive_ids = [i for i, weight in enumerate(weights) if weight > 0]
@@ -302,32 +428,37 @@ def generate_depth_stratified_candidates(
                 f"{num_layer_ids} with minimum_gap={minimum_gap} at "
                 f"num_hidden_layers={num_hidden_layers}"
             )
-        weights_by_bias[bias_type] = weights
+        ordered_biases.append(bias_type)
+        weights_list.append(weights)
 
     rng = random.Random(seed)
-    candidates: list[tuple[int, ...]] = []
+    slots_by_bias: list[list[tuple[int, ...]]] = [[] for _ in ordered_biases]
+    owner: dict[tuple[int, ...], int] = {}
     seen: set[tuple[int, ...]] = set()
-    for bias_type, weights in weights_by_bias.items():
-        drawn = 0
-        attempts = 0
-        max_attempts = num_candidates_per_bias * max_attempts_per_candidate
-        while drawn < num_candidates_per_bias:
-            if attempts >= max_attempts:
+    for bias_idx, bias_type in enumerate(ordered_biases):
+        for drawn in range(num_candidates_per_bias):
+            chosen = _acquire_candidate_for_bias(
+                bias_idx,
+                weights_list=weights_list,
+                num_layer_ids=num_layer_ids,
+                minimum_gap=minimum_gap,
+                rng=rng,
+                max_attempts=max_attempts_per_candidate,
+                slots_by_bias=slots_by_bias,
+                owner=owner,
+                seen=seen,
+            )
+            if chosen is None:
                 raise ValueError(
                     f"Could only sample {drawn}/{num_candidates_per_bias} distinct "
-                    f"candidates for bias_type={bias_type!r} after {max_attempts} "
-                    "attempts; reduce num_candidates_per_bias or minimum_gap."
+                    f"candidates for bias_type={bias_type!r} after "
+                    f"{max_attempts_per_candidate} attempts; reduce "
+                    "num_candidates_per_bias or minimum_gap."
                 )
-            attempts += 1
-            candidate = _sample_weighted_candidate(
-                weights, num_layer_ids, minimum_gap, rng
-            )
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            candidates.append(candidate)
-            drawn += 1
-    return candidates
+            slots_by_bias[bias_idx].append(chosen)
+            owner[chosen] = bias_idx
+            seen.add(chosen)
+    return [candidate for group in slots_by_bias for candidate in group]
 
 
 def parse_candidate_lines(lines: Iterable[str]) -> list[tuple[int, ...]]:
@@ -488,6 +619,13 @@ class TrialResult(BaseModel):
     error: str | None = Field(default=None)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
+    @field_validator("metric", mode="before")
+    @classmethod
+    def _reject_bool_metric(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Trial metric must be a float, not a boolean")
+        return value
+
     @classmethod
     def from_spec(
         cls,
@@ -574,6 +712,82 @@ class FunnelState(BaseModel):
     stage_summaries: list[StageSummary] = Field(default_factory=list)
     winning_layer_ids: tuple[int, ...] | None = Field(default=None)
 
+    def _validate_trial_entry(
+        self,
+        key: str,
+        result: TrialResult,
+        *,
+        valid_candidates: set[tuple[int, ...]],
+        max_layer_id: int,
+    ) -> None:
+        num_stages = len(self.plan.stages)
+        expected_width = self.plan.num_aux_layers
+        if key != result.trial_id:
+            raise ValueError(
+                f"Ledger key {key!r} does not match trial_id {result.trial_id!r}"
+            )
+        if result.stage_index >= num_stages:
+            raise ValueError(
+                f"Trial {key!r} references stage_index={result.stage_index}, "
+                f"but plan has {num_stages} stage(s)"
+            )
+        if len(result.layer_ids) != expected_width:
+            raise ValueError(
+                f"Trial {key!r} has {len(result.layer_ids)} layer ids, "
+                f"expected {expected_width}"
+            )
+        if max(result.layer_ids) > max_layer_id:
+            raise ValueError(
+                f"Trial {key!r} contains layer id > {max_layer_id}: "
+                f"{list(result.layer_ids)}"
+            )
+        if result.layer_ids not in valid_candidates:
+            raise ValueError(
+                f"Trial {key!r} layer_ids {list(result.layer_ids)} is not in "
+                "plan.candidates"
+            )
+        expected_id = make_trial_id(result.stage_index, result.layer_ids)
+        if result.trial_id != expected_id:
+            raise ValueError(
+                f"Trial id {result.trial_id!r} does not match canonical id "
+                f"{expected_id!r}"
+            )
+        stage = self.plan.stages[result.stage_index]
+        if (
+            result.stage_name != stage.name
+            or result.sample_budget != stage.sample_budget
+            or result.epochs != stage.epochs
+        ):
+            raise ValueError(
+                f"Trial {key!r} metadata does not match stage {stage.name!r} in plan"
+            )
+
+    def _validate_stage_summaries(self) -> None:
+        num_stages = len(self.plan.stages)
+        seen_stages: set[int] = set()
+        for summary in self.stage_summaries:
+            if summary.stage_index >= num_stages:
+                raise ValueError(
+                    f"StageSummary references stage_index={summary.stage_index}, "
+                    f"but plan has {num_stages} stage(s)"
+                )
+            if summary.stage_index in seen_stages:
+                raise ValueError(
+                    f"Duplicate StageSummary for stage_index={summary.stage_index}"
+                )
+            seen_stages.add(summary.stage_index)
+            for trial_id in summary.ranked_trial_ids:
+                trial = self.trials.get(trial_id)
+                if (
+                    trial is None
+                    or trial.stage_index != summary.stage_index
+                    or trial.status != "succeeded"
+                ):
+                    raise ValueError(
+                        f"StageSummary for stage {summary.stage_index} references "
+                        f"invalid ranked trial {trial_id!r}"
+                    )
+
     @model_validator(mode="after")
     def _validate_state(self) -> "FunnelState":
         if self.schema_version != SCHEMA_VERSION:
@@ -581,63 +795,44 @@ class FunnelState(BaseModel):
                 f"Unsupported funnel ledger schema_version {self.schema_version}; "
                 f"expected {SCHEMA_VERSION}"
             )
-        num_stages = len(self.plan.stages)
         expected_width = self.plan.num_aux_layers
+        valid_candidates = set(self.plan.candidates)
         max_layer_id = (
             self.plan.num_hidden_layers
             if self.plan.allow_last_layer
             else self.plan.num_hidden_layers - 1
         )
         for key, result in self.trials.items():
-            if key != result.trial_id:
+            self._validate_trial_entry(
+                key,
+                result,
+                valid_candidates=valid_candidates,
+                max_layer_id=max_layer_id,
+            )
+        self._validate_stage_summaries()
+        if self.winning_layer_ids is not None:
+            if len(self.winning_layer_ids) != expected_width:
                 raise ValueError(
-                    f"Ledger key {key!r} does not match trial_id {result.trial_id!r}"
-                )
-            if result.stage_index >= num_stages:
-                raise ValueError(
-                    f"Trial {key!r} references stage_index={result.stage_index}, "
-                    f"but plan has {num_stages} stage(s)"
-                )
-            if len(result.layer_ids) != expected_width:
-                raise ValueError(
-                    f"Trial {key!r} has {len(result.layer_ids)} layer ids, "
+                    f"winning_layer_ids has {len(self.winning_layer_ids)} layer ids, "
                     f"expected {expected_width}"
                 )
-            if max(result.layer_ids) > max_layer_id:
+            if self.winning_layer_ids not in valid_candidates:
                 raise ValueError(
-                    f"Trial {key!r} contains layer id > {max_layer_id}: "
-                    f"{list(result.layer_ids)}"
+                    f"winning_layer_ids {list(self.winning_layer_ids)} is not in "
+                    "plan.candidates"
                 )
-            expected_id = make_trial_id(result.stage_index, result.layer_ids)
-            if result.trial_id != expected_id:
-                raise ValueError(
-                    f"Trial id {result.trial_id!r} does not match canonical id "
-                    f"{expected_id!r}"
-                )
-            stage = self.plan.stages[result.stage_index]
-            if (
-                result.stage_name != stage.name
-                or result.sample_budget != stage.sample_budget
-                or result.epochs != stage.epochs
-            ):
-                raise ValueError(
-                    f"Trial {key!r} metadata does not match stage {stage.name!r} "
-                    "in plan"
-                )
-        if (
-            self.winning_layer_ids is not None
-            and len(self.winning_layer_ids) != expected_width
-        ):
-            raise ValueError(
-                f"winning_layer_ids has {len(self.winning_layer_ids)} layer ids, "
-                f"expected {expected_width}"
-            )
         return self
 
     @property
     def trial_layer_map(self) -> dict[str, tuple[int, ...]]:
         """Explicit ``{trial_id -> layer_ids}`` mapping recorded by the orchestrator."""
         return {trial_id: result.layer_ids for trial_id, result in self.trials.items()}
+
+    def _stage_summary(self, stage_index: int) -> StageSummary | None:
+        for summary in self.stage_summaries:
+            if summary.stage_index == stage_index:
+                return summary
+        return None
 
     def stage_trials(self, stage_index: int) -> list[TrialResult]:
         """Return all recorded trials belonging to ``stage_index``."""
@@ -648,11 +843,22 @@ class FunnelState(BaseModel):
         ]
 
     def rank_stage(self, stage_index: int) -> list[TrialResult]:
-        """Deterministically rank succeeded trials in ``stage_index``."""
+        """Deterministically rank active succeeded trials in ``stage_index``."""
+        summary = self._stage_summary(stage_index)
+        if summary is not None:
+            return [self.trials[trial_id] for trial_id in summary.ranked_trial_ids]
+
+        active_candidates: set[tuple[int, ...]] | None = None
+        if stage_index > 0:
+            prev_summary = self._stage_summary(stage_index - 1)
+            if prev_summary is not None:
+                active_candidates = set(prev_summary.promoted_candidates)
+
         succeeded = [
             result
             for result in self.stage_trials(stage_index)
             if result.status == "succeeded"
+            and (active_candidates is None or result.layer_ids in active_candidates)
         ]
         return sorted(
             succeeded,
@@ -660,19 +866,13 @@ class FunnelState(BaseModel):
         )
 
     def leaderboard(self, stage_index: int | None = None) -> list[TrialResult]:
-        """Return ranked succeeded trials for one stage or deepest-stage-first."""
+        """Return ranked active succeeded trials for one stage or deepest-first."""
         if stage_index is not None:
             return self.rank_stage(stage_index)
-        succeeded = [
-            result for result in self.trials.values() if result.status == "succeeded"
-        ]
-        return sorted(
-            succeeded,
-            key=lambda result: (
-                -result.stage_index,
-                *_rank_key(result, self.plan.metric_direction),
-            ),
-        )
+        ranked: list[TrialResult] = []
+        for idx in range(len(self.plan.stages) - 1, -1, -1):
+            ranked.extend(self.rank_stage(idx))
+        return ranked
 
     def save(self, path: str | Path) -> Path:
         """Atomically persist the funnel state and trial ledger as JSON."""

@@ -635,3 +635,213 @@ def test_stage_budget_and_evaluator_contract_validation(tmp_path: Path):
     bad_ledger.write_text(json.dumps(payload))
     with pytest.raises(ValidationError, match="Unsupported funnel ledger"):
         FunnelState.load(bad_ledger)
+
+
+def test_retry_displaced_finalist_excluded_from_rank_stage_and_leaderboard(
+    tmp_path: Path,
+):
+    """Displaced Stage-2 winner stays in ledger history but not active rankings."""
+    cand_a, cand_b, cand_c, cand_d = (2, 12), (4, 16), (6, 20), (8, 24)
+    plan = LayerSelectionPlan(
+        num_hidden_layers=32,
+        candidates=[cand_a, cand_b, cand_c, cand_d],
+        stages=(
+            StageBudget(name="screen", sample_budget=2048, top_k=2),
+            StageBudget(name="confirm", sample_budget=16384, top_k=1),
+        ),
+    )
+    ledger_path = tmp_path / "displaced_finalist.json"
+
+    # Run 1: cand_c fails in stage 1; cand_d & cand_b advance, cand_b wins stage 2
+    # with 5.0.
+    run1_scores: dict[tuple[int, tuple[int, ...]], float] = {
+        (0, cand_a): 2.6,
+        (0, cand_b): 2.9,
+        (0, cand_d): 3.1,
+        (1, cand_d): 3.4,
+        (1, cand_b): 5.0,
+    }
+
+    def eval_run1(trial: TrialSpec) -> float:
+        if trial.stage_index == 0 and trial.layer_ids == cand_c:
+            raise RuntimeError("transient OOM")
+        return run1_scores[(trial.stage_index, trial.layer_ids)]
+
+    state1 = run_staged_layer_selection(plan, eval_run1, ledger_path=ledger_path)
+    assert state1.winning_layer_ids == cand_b
+    assert [t.layer_ids for t in state1.rank_stage(1)] == [cand_b, cand_d]
+    assert state1.leaderboard()[0].layer_ids == cand_b
+
+    # Run 2 (retry_failed=True): cand_c recovers in stage 1 (3.5), displacing cand_b,
+    # and wins stage 2 with 3.9 (< cand_b's old 5.0).
+    run2_scores: dict[tuple[int, tuple[int, ...]], float] = {
+        (0, cand_c): 3.5,
+        (1, cand_c): 3.9,
+    }
+    state2 = run_staged_layer_selection(
+        plan,
+        lambda trial: run2_scores[(trial.stage_index, trial.layer_ids)],
+        ledger_path=ledger_path,
+        resume=True,
+        retry_failed=True,
+    )
+    assert state2.winning_layer_ids == cand_c
+    # Active stage-2 ranking and overall leaderboard exclude displaced cand_b.
+    assert [t.layer_ids for t in state2.rank_stage(1)] == [cand_c, cand_d]
+    assert state2.leaderboard()[0].layer_ids == cand_c
+    assert make_trial_id(1, cand_b) not in {t.trial_id for t in state2.leaderboard()}
+    # Displaced cand_b remains stored in the ledger for history and future reuse.
+    assert make_trial_id(1, cand_b) in state2.trials
+    assert state2.trials[make_trial_id(1, cand_b)].metric == 5.0
+
+    # Reload and no-op resume preserve the identical active ranking.
+    reloaded = FunnelState.load(ledger_path)
+    assert [t.trial_id for t in reloaded.rank_stage(1)] == [
+        make_trial_id(1, cand_c),
+        make_trial_id(1, cand_d),
+    ]
+    assert [t.trial_id for t in reloaded.leaderboard()] == [
+        t.trial_id for t in state2.leaderboard()
+    ]
+    resume_calls: list[str] = []
+
+    def no_op_eval(trial: TrialSpec) -> float:
+        resume_calls.append(trial.trial_id)
+        return 0.0
+
+    resumed = run_staged_layer_selection(
+        plan, no_op_eval, ledger_path=ledger_path, resume=True
+    )
+    assert resume_calls == []
+    assert [t.trial_id for t in resumed.leaderboard()] == [
+        t.trial_id for t in state2.leaderboard()
+    ]
+
+
+def test_trial_result_rejects_boolean_metric():
+    spec = TrialSpec(
+        trial_id=make_trial_id(0, (2, 10)),
+        stage_index=0,
+        stage_name="screen",
+        layer_ids=(2, 10),
+        sample_budget=1024,
+    )
+    for bad_metric in (True, False):
+        with pytest.raises(ValidationError, match="not a boolean"):
+            TrialResult.from_spec(spec, status="succeeded", metric=bad_metric)
+    with pytest.raises(ValidationError, match="not a boolean"):
+        TrialResult.model_validate(
+            {
+                "trial_id": spec.trial_id,
+                "stage_index": 0,
+                "stage_name": "screen",
+                "layer_ids": [2, 10],
+                "sample_budget": 1024,
+                "status": "succeeded",
+                "metric": True,
+            }
+        )
+    # Valid int/float metrics and failed metric=None remain accepted.
+    assert TrialResult.from_spec(spec, status="succeeded", metric=3).metric == 3.0
+    assert TrialResult.from_spec(spec, status="succeeded", metric=2.75).metric == 2.75
+    assert TrialResult.from_spec(spec, status="failed", error="oom").metric is None
+
+
+def test_funnel_state_rejects_trials_outside_plan_candidates(tmp_path: Path):
+    plan = LayerSelectionPlan(
+        num_hidden_layers=24,
+        candidates=[(2, 10), (4, 14)],
+        stages=(StageBudget(name="screen", sample_budget=1024, top_k=1),),
+    )
+    state = run_staged_layer_selection(plan, lambda _trial: 2.5)
+    payload = json.loads(state.model_dump_json())
+
+    # Inject a structurally valid trial for (6, 18), which is NOT in plan.candidates.
+    rogue_id = make_trial_id(0, (6, 18))
+    payload["trials"][rogue_id] = {
+        "trial_id": rogue_id,
+        "stage_index": 0,
+        "stage_name": "screen",
+        "layer_ids": [6, 18],
+        "sample_budget": 1024,
+        "epochs": 1,
+        "status": "succeeded",
+        "metric": 9.9,
+        "error": None,
+        "metadata": {},
+    }
+    rogue_ledger = tmp_path / "rogue_trial.json"
+    rogue_ledger.write_text(json.dumps(payload))
+    with pytest.raises(ValidationError, match="not in plan.candidates"):
+        FunnelState.load(rogue_ledger)
+
+    # Also reject a winning_layer_ids outside plan.candidates.
+    payload_bad_winner = json.loads(state.model_dump_json())
+    payload_bad_winner["winning_layer_ids"] = [6, 18]
+    bad_winner_ledger = tmp_path / "bad_winner.json"
+    bad_winner_ledger.write_text(json.dumps(payload_bad_winner))
+    with pytest.raises(ValidationError, match="not in plan.candidates"):
+        FunnelState.load(bad_winner_ledger)
+
+
+def test_depth_stratified_backtracks_when_later_bias_needs_earlier_candidate():
+    # Exact scenario: with 3 layers, shallow weights are [2, 1, 0] and center weights
+    # are [0, 1, 0]. Even if shallow initially draws (1,), backtracking reassigns
+    # shallow to (0,) so center can take (1,) deterministically.
+    first = generate_depth_stratified_candidates(
+        num_hidden_layers=3,
+        num_layer_ids=1,
+        num_candidates_per_bias=1,
+        bias_types=("shallow", "center"),
+        minimum_gap=1,
+        seed=0,
+    )
+    second = generate_depth_stratified_candidates(
+        num_hidden_layers=3,
+        num_layer_ids=1,
+        num_candidates_per_bias=1,
+        bias_types=("shallow", "center"),
+        minimum_gap=1,
+        seed=0,
+    )
+    assert first == second
+    assert first == [(0,), (1,)]
+
+    # Multi-hop chain: uniform ({0,1,2}), deep ({1,2}), center ({1}) all succeed.
+    chain = generate_depth_stratified_candidates(
+        num_hidden_layers=3,
+        num_layer_ids=1,
+        num_candidates_per_bias=1,
+        bias_types=("uniform", "deep", "center"),
+        minimum_gap=0,
+        seed=0,
+    )
+    assert len(set(chain)) == 3
+    assert chain[2] == (1,)
+    assert chain[1] == (2,)
+    assert chain[0] == (0,)
+
+    # Multi-candidate per bias: uniform ({0,1,2,3}) releases {1,2} to center ({1,2}).
+    multi = generate_depth_stratified_candidates(
+        num_hidden_layers=4,
+        num_layer_ids=1,
+        num_candidates_per_bias=2,
+        bias_types=("uniform", "center"),
+        minimum_gap=0,
+        seed=0,
+    )
+    assert len(set(multi)) == 4
+    assert set(multi[:2]) == {(0,), (3,)}
+    assert set(multi[2:]) == {(1,), (2,)}
+
+    # Truly infeasible request (center has only 1 positive-weight layer) still raises.
+    with pytest.raises(ValueError, match="Could only sample"):
+        generate_depth_stratified_candidates(
+            num_hidden_layers=3,
+            num_layer_ids=1,
+            num_candidates_per_bias=2,
+            bias_types=("shallow", "center"),
+            minimum_gap=0,
+            seed=0,
+            max_attempts_per_candidate=16,
+        )
