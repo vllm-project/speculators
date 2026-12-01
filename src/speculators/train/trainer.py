@@ -229,6 +229,7 @@ class TrainerConfig(NamedTuple):
     hidden_states_dtype: torch.dtype = torch.bfloat16
     log_freq: int = 1
     fsdp_shard: bool = False
+    fsdp_replicate_frozen: bool = False
     gradient_checkpointing: bool = False
     max_steps: int | None = None
     gradient_accumulation_steps: int = 1
@@ -309,13 +310,6 @@ class Trainer:
         self.local_rank = get_local_rank()
         self.rank = get_rank()
         self.train_loader = train_loader
-        self._total_training_steps: int | None = None
-        if model.requires_global_step:
-            self._total_training_steps = (
-                config.max_steps
-                or config.scheduler_total_steps
-                or config.num_epochs * len(train_loader)
-            )
         self.val_loader = val_loader
 
         accum = config.gradient_accumulation_steps
@@ -326,6 +320,16 @@ class Trainer:
                 f"gradient_accumulation_steps={accum} exceeds the number of "
                 f"batches per epoch ({len(train_loader)}); no optimizer step would "
                 "ever run. Lower gradient_accumulation_steps or add more data."
+            )
+        self._total_training_steps: int | None = None
+        if model.requires_global_step:
+            self._total_training_steps = (
+                config.max_steps
+                or config.scheduler_total_steps
+                or config.num_epochs
+                * _optimizer_steps_per_epoch(
+                    len(train_loader), config.gradient_accumulation_steps
+                )
             )
         self.is_distributed = is_distributed()
         self.resume_from_checkpoint = config.resume_from_checkpoint
@@ -513,7 +517,11 @@ class Trainer:
         if not load_checkpoint and dist.get_rank() == 0:
             full_state_dict = self.model.state_dict()
 
-        apply_fully_sharded(self.model, param_dtype=self.config.hidden_states_dtype)
+        apply_fully_sharded(
+            self.model,
+            param_dtype=self.config.hidden_states_dtype,
+            replicate_frozen=self.config.fsdp_replicate_frozen,
+        )
 
         if load_checkpoint:
             self.checkpointer.load_model_state_dict(
@@ -782,7 +790,8 @@ class Trainer:
                     self.device_type, dtype=self.config.hidden_states_dtype
                 ):
                     _draft_tokens, loss, metrics = self.model(
-                        **gpu_batch, **self._model_call_kwargs(self.config.train_call_kwargs)
+                        **gpu_batch,
+                        **self._model_call_kwargs(self.config.train_call_kwargs),
                     )
                 timer.mark("fwd")
                 (loss / accum).backward()

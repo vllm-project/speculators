@@ -1,18 +1,25 @@
-import math
 from typing import Any, ClassVar
 
 import torch
 from transformers import PretrainedConfig
 
 from speculators.model import SpeculatorModel
+from speculators.models.components import BackboneInputs, BlockLayout
+from speculators.models.dflash.config import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
+from speculators.models.dspine.backbone import (
+    DSpineBackbone,
+    DSpineBackboneOutput,
+)
 from speculators.models.dspine.config import DSpineSettings, DSpineSpeculatorConfig
-from speculators.models.dspine.metrics import compute_dspine_loss
+from speculators.models.dspine.metrics import (
+    DSpineTrainingOutput,
+    compute_dspine_loss,
+)
 from speculators.models.dspine.model_definitions import (
     AdjacentCausalInjection,
     build_transfer_codebook,
 )
-from speculators.models.utils import conditional_torch_compile
 
 __all__ = [
     "DSpineDraftModel",
@@ -24,10 +31,19 @@ class DSpineDraftModel(DFlashDraftModel):
     """DFlash backbone with causal conditioning propagated through depth."""
 
     config_class: ClassVar[type[DSpineSpeculatorConfig]] = DSpineSpeculatorConfig  # type: ignore[misc,assignment]
+    _no_split_modules = ["Qwen3DSpineDecoderLayer"]
     injection: AdjacentCausalInjection
     transfer_embeddings: torch.Tensor
     requires_global_step: ClassVar[bool] = True
     disable_ddp_buffer_broadcast: ClassVar[bool] = True
+
+    def _make_backbone(self, config: DFlashSpeculatorConfig) -> DSpineBackbone:
+        assert isinstance(config, DSpineSpeculatorConfig)  # noqa: S101
+        return DSpineBackbone(
+            config.transformer_layer_config,
+            len(self.target_layer_ids),
+            curriculum_layers=config.curriculum_layers,
+        )
 
     def __init__(self, config: DSpineSpeculatorConfig) -> None:
         target_vocab_size = config.transformer_layer_config.vocab_size
@@ -122,65 +138,24 @@ class DSpineDraftModel(DFlashDraftModel):
         remaining = (config.curriculum_end_ratio - progress) / span
         return config.curriculum_probability * min(1.0, max(0.0, remaining))
 
-    def _forward_backbone_layer(
+    def forward_backbone(
         self,
-        layer_idx: int,
-        hidden_states: torch.Tensor,
+        inputs: BackboneInputs,
+        layout: BlockLayout,
         input_ids: torch.Tensor,
-        anchored_block_indices: torch.Tensor,
-        layer_context: dict[str, Any] | None,
         **kwargs,
-    ) -> torch.Tensor:
-        assert layer_context is not None  # noqa: S101
-        if layer_idx == 0:
-            block_tokens = input_ids[0, anchored_block_indices].view(
-                -1, self.block_size
-            )
-            layer_context["block_tokens"] = block_tokens
-            probability = layer_context["curriculum_probability"]
-            layer_context["curriculum_blocks"] = (
-                torch.rand(block_tokens.shape[0], device=hidden_states.device)
-                < probability
-                if probability > 0
-                else None
-            )
-
-        pre_injection = super()._forward_backbone_layer(
-            layer_idx,
-            hidden_states,
-            input_ids,
-            anchored_block_indices,
-            layer_context,
+    ) -> tuple[torch.Tensor, DSpineBackboneOutput]:
+        block_tokens = input_ids[0, layout.block_positions].view(-1, self.block_size)
+        output = self.backbone(
+            **inputs._asdict(),
+            injection=self.injection,
+            transfer_embeddings=self.transfer_embeddings,
+            block_tokens=block_tokens,
+            return_injection_state=True,
             **kwargs,
         )
-        # Keep the final raw decoder states for last-write refinement.
-        layer_context["final_pre_injection"] = pre_injection
-        block_tokens = layer_context["block_tokens"]
-        hidden_states, features = self.injection(
-            layer_idx,
-            pre_injection,
-            codebook=self.transfer_embeddings,
-            block_tokens=block_tokens,
-            curriculum_blocks=(
-                layer_context["curriculum_blocks"]
-                if layer_idx < self.config.curriculum_layers
-                else None
-            ),
-        )
-        layer_context["layer_features"].append(features)
-        return hidden_states
+        return output.hidden_states, output
 
-    def _compute_candidate_logits(
-        self, hidden_states: torch.Tensor, candidate_ids: torch.Tensor
-    ) -> torch.Tensor:
-        """Score selected vocabulary rows without materializing full logits."""
-        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-            candidate_weights = self.lm_head.weight[candidate_ids].float()
-            return torch.einsum(
-                "...h,...kh->...k", hidden_states.float(), candidate_weights
-            )
-
-    @conditional_torch_compile
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -195,72 +170,80 @@ class DSpineDraftModel(DFlashDraftModel):
         total_training_steps: int = 1,
         **kwargs,
     ) -> tuple[None, torch.Tensor, dict[str, Any]]:
-        layer_context: dict[str, Any] = {
-            "curriculum_probability": self._curriculum_probability(
-                global_step, total_training_steps
-            ),
-            "layer_features": [],
-        }
-        _, unary_logits, targets, aligned_loss_mask, _ = self._backbone_forward(
+        return super().forward(
             hidden_states,
             input_ids,
             loss_mask,
             verifier_last_hidden_states,
             document_ids,
             position_ids,
+            gamma=gamma,
             max_anchors=max_anchors,
-            layer_context=layer_context,
+            curriculum_probability=self._curriculum_probability(
+                global_step, total_training_steps
+            ),
+            loss_kwargs={"global_step": global_step},
             **kwargs,
         )
-        block_tokens = layer_context["block_tokens"]
+
+    def apply_training_correction(
+        self,
+        _hidden,
+        unary_logits,
+        _targets,
+        _layout,
+        _input_ids,
+        _document_ids,
+        *,
+        backbone_state: DSpineBackboneOutput,
+        **_kwargs,
+    ) -> DSpineTrainingOutput:
+        block_tokens = backbone_state.block_tokens
 
         candidate_ids = unary_logits.topk(self.config.transition_top_k, dim=-1).indices
 
-        correct_predecessor_features = self.transfer_embeddings[
-            block_tokens[:, :-1]
-        ].float() * math.sqrt(self.config.transfer_dim)
-        refined_successors = self.injection.last_write(
-            layer_context["final_pre_injection"], correct_predecessor_features
+        refined_candidate_logits = self.injection.refine_candidates(
+            unary_logits,
+            candidate_ids,
+            backbone_state.final_pre_injection,
+            block_tokens,
+            transfer_embeddings=self.transfer_embeddings,
+            norm=self.backbone.norm,
+            lm_head=self.lm_head,
         )
-        with torch.autocast(device_type=refined_successors.device.type, enabled=False):
-            refined_hidden = (
-                refined_successors
-                / (
-                    refined_successors.square().mean(-1, keepdim=True)
-                    + self.norm.variance_epsilon
-                ).sqrt()
-                * self.norm.weight.float()
-            )
-
-        candidate_blocks = candidate_ids.view(
-            max_anchors, self.block_size, self.config.transition_top_k
-        )
-        refined_logits = self._compute_candidate_logits(
-            refined_hidden, candidate_blocks[:, 1:]
-        )
-        refined_candidate_logits = unary_logits.new_zeros(
-            candidate_ids.shape, dtype=torch.float32
-        )
-        refined_candidate_logits[:, :: self.block_size] = unary_logits[
-            :, :: self.block_size
-        ].gather(-1, candidate_ids[:, :: self.block_size])
-        refined_candidate_logits.view(
-            max_anchors, self.block_size, self.config.transition_top_k
-        )[:, 1:] = refined_logits
 
         target_ids = block_tokens.reshape(1, -1)
         target_features = self.injection.token_features(
             self.transfer_embeddings, target_ids
         )
-        loss, metrics = compute_dspine_loss(
-            unary_logits=unary_logits,
-            refined_candidate_logits=refined_candidate_logits,
-            candidate_ids=candidate_ids,
+        return DSpineTrainingOutput(
+            refined_candidate_logits,
+            candidate_ids,
+            target_ids,
+            backbone_state.layer_features,
+            target_features,
+        )
+
+    def compute_loss_and_metrics(
+        self,
+        logits,
+        targets,
+        layout: BlockLayout,
+        correction: DSpineTrainingOutput,
+        *,
+        gamma: float,
+        global_step: int = 0,
+        **_kwargs,
+    ):
+        return compute_dspine_loss(
+            unary_logits=logits,
+            refined_candidate_logits=correction.refined_candidate_logits,
+            candidate_ids=correction.candidate_ids,
             targets=targets,
-            target_ids=target_ids,
-            layer_features=layer_context["layer_features"],
-            target_features=target_features,
-            loss_mask=aligned_loss_mask,
+            target_ids=correction.target_ids,
+            layer_features=correction.layer_features,
+            target_features=correction.target_features,
+            loss_mask=layout.loss_mask,
             block_size=self.block_size,
             gamma=gamma,
             alpha=self.config.distribution_loss_alpha,
@@ -269,4 +252,3 @@ class DSpineDraftModel(DFlashDraftModel):
             global_step=global_step,
             transition_min_target_mass=self.config.transition_min_target_mass,
         )
-        return None, loss, metrics

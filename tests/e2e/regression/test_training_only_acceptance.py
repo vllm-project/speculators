@@ -249,4 +249,3 @@ def test_dspine_qwen3_8b_sharegpt(tmp_path: Path, prompts: list[list[dict[str, s
         ignore_eos=True,
         prompts=prompts,
     )
-

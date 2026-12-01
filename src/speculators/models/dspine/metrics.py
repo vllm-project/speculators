@@ -1,20 +1,27 @@
 """Training objective and diagnostics for DSpine."""
 
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, NamedTuple
 
 import torch
 from torch.nn import functional
 
 from speculators.losses import dflash_loss_decay
 from speculators.losses.eager import ce_loss
-from speculators.models.metrics import (
-    compute_accepted_length_counts,
-    compute_accuracy_multi_step,
-)
+from speculators.models.metrics import compute_greedy_block_metrics
 
 __all__ = [
+    "DSpineTrainingOutput",
     "compute_dspine_loss",
 ]
+
+
+class DSpineTrainingOutput(NamedTuple):
+    refined_candidate_logits: torch.Tensor
+    candidate_ids: torch.Tensor
+    target_ids: torch.Tensor
+    layer_features: tuple[torch.Tensor, ...]
+    target_features: torch.Tensor
 
 
 def _weighted_mean(
@@ -33,7 +40,7 @@ def compute_dspine_loss(
     candidate_ids: torch.Tensor,
     targets: torch.Tensor,
     target_ids: torch.Tensor,
-    layer_features: list[torch.Tensor],
+    layer_features: Sequence[torch.Tensor],
     target_features: torch.Tensor,
     loss_mask: torch.Tensor,
     block_size: int,
@@ -136,22 +143,13 @@ def compute_dspine_loss(
         ).squeeze(-1)
         correct = selected_ids.eq(target_ids)
         start_pos = 1
-        # Match DFlash2/DSpark's token accuracy metric names and shared helper.
-        correct_per_pos, total_per_pos = compute_accuracy_multi_step(
-            selected_ids, target_ids, loss_mask, positions, block_size
+        metrics.update(
+            compute_greedy_block_metrics(correct, loss_mask, block_size, False)
         )
-        metrics["full_acc_sum"] = correct_per_pos[start_pos:].sum()
-        metrics["full_acc_total"] = total_per_pos[start_pos:].sum()
-        for pos in range(start_pos, block_size):
-            metrics[f"position_{pos}_acc_sum"] = correct_per_pos[pos]
-            metrics[f"position_{pos}_acc_total"] = total_per_pos[pos]
-
         num_blocks = seq_len // block_size
         draft_correct = correct.view(num_blocks, block_size)[:, start_pos:]
         draft_valid = valid.view(num_blocks, block_size)[:, start_pos:]
-        eal_sum, eal_total = compute_accepted_length_counts(draft_correct, draft_valid)
-        metrics["eal_sum"] = eal_sum
-        metrics["eal_total"] = eal_total
+        eal_total = metrics["eal_total"]
 
         # Teacher-forced prefix acceptance, excluding the known anchor.
         # Position 1 is the first draft token (paper p. 3, Section 2.1).
