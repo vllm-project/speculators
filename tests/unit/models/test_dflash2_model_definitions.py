@@ -596,13 +596,13 @@ def test_candidate_target_mass_matches_dense_reference(all_hits):
     )
     torch.testing.assert_close(
         metrics["unary_candidate_target_mass_at_2_total"],
-        loss_mask.sum(dtype=torch.float32),
+        loss_mask.count_nonzero(),
     )
     if all_hits:
         for name in ("unary_candidate_recall_at_2", "teacher_forced_selector_acc"):
             for suffix in ("sum", "total"):
                 torch.testing.assert_close(
-                    metrics[f"{name}_{suffix}"], torch.tensor(257.0)
+                    metrics[f"{name}_{suffix}"], torch.tensor(257)
                 )
 
 

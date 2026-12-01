@@ -439,7 +439,7 @@ class TestComputeAccuracySingleStep:
         )
 
         assert full_total is not cond_total
-        full_total.add_(1.0)
+        full_total.add_(1)
         assert cond_total.item() == 3.0
 
 
@@ -571,4 +571,12 @@ def test_masked_loss_reporting_stats(mask):
     assert {k: v.item() for k, v in compound.term_loss_sums.items()} == {
         "first_loss": expected_sum,
         "second_loss": expected_sum,
+    }
+
+
+def test_normalize_counted_metrics_only_averages_unpaired_scalars():
+    metrics = {"loss_sum": 240.0, "loss_total": 110.0, "scalar": 18.0}
+    assert normalize_counted_metrics(metrics, world_size=3, num_batches=2) == {
+        "loss": 240.0 / 110.0,
+        "scalar": 3.0,
     }
