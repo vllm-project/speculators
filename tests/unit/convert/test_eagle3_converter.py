@@ -163,6 +163,27 @@ class TestEagle3ConverterFixes:
     @patch(
         "speculators.convert.eagle.eagle3_converter.PretrainedConfig.get_config_dict"
     )
+    def test_config_rope_from_rope_parameters(
+        self, mock_get_config, sample_eagle3_config
+    ):
+        """Checkpoints saved by transformers >= 5 have no top-level rope_theta;
+        their rope_parameters must not be replaced by the 10000 default."""
+        mock_get_config.return_value = ({}, None)
+        del sample_eagle3_config["rope_theta"]
+        sample_eagle3_config["rope_parameters"] = {
+            "rope_type": "default",
+            "rope_theta": 1000000.0,
+        }
+
+        llama_config = Eagle3Converter()._create_transformer_config_from_eagle(
+            sample_eagle3_config, "meta-llama/Llama-3.1-8B-Instruct"
+        )
+        assert llama_config.rope_parameters["rope_theta"] == 1000000.0
+
+    @pytest.mark.sanity
+    @patch(
+        "speculators.convert.eagle.eagle3_converter.PretrainedConfig.get_config_dict"
+    )
     def test_config_fallback_when_verifier_unavailable(
         self, mock_get_config, sample_eagle3_config
     ):
