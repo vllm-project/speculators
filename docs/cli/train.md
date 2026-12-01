@@ -243,9 +243,9 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 
 ### Checkpoint Arguments
 
-- **`--checkpoint-freq`** (int, default: `1`) Save a checkpoint every N epochs. Must be ≥ 1.
+- **`--checkpoint-freq`** (int, default: `1`) Save a checkpoint every N epochs. Must be ≥ 1. When `--save-best` is not enabled, the final completed epoch is always checkpointed even when the cadence would skip it, including `training_state.json`, validation metrics (when a validation split is present), and `checkpoint_best` eligibility.
 
-- **`--save-best`** (flag) Save a symbolic link to the checkpoint with the lowest validation loss.
+- **`--save-best`** (flag) Save a symbolic link to the checkpoint with the lowest validation loss and keep only that best checkpoint on disk (does not force a final-epoch checkpoint).
 
 ### Learning Rate Scheduler Arguments
 
@@ -258,6 +258,12 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 - **`--scheduler-total-steps`** (int, default: `None`) Total number of optimizer updates over which the scheduler runs. With gradient accumulation, this value is not divided by `--gradient-accumulation-steps`.
 
 - **`--scheduler-num-cosine-cycles`** (float, default: `0.5`) Number of cosine cycles for cosine scheduler.
+
+## Step Metrics & Training Guards
+
+- **Gradient norm logging (`train/grad_norm`)**: Each applied optimizer step clips gradients to norm `1.0` and logs the pre-clip total gradient norm under `train/grad_norm` (reported to console and configured `--logger` backends at the logging cadence; omitted on skipped steps).
+- **Non-finite loss step skipping**: Before backward, each microbatch loss is checked with `torch.isfinite(loss)` (synchronized across ranks via `ReduceOp.MAX` all-reduce in distributed runs). If any rank observes a non-finite loss, the trainer logs a warning with `global_step` and epoch, discards accumulated gradients for the window (including FSDP2 unsharded accumulation buffers), skips the remaining microbatches and optimizer/scheduler updates for that window, and still advances `global_step`.
+- **Non-finite gradient backstop**: Gradient clipping runs with `error_if_nonfinite=True`, raising `RuntimeError` before `optimizer.step()` if a finite loss yields non-finite gradients instead of silently corrupting optimizer state.
 
 ## Examples
 
