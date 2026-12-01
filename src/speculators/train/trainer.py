@@ -638,11 +638,10 @@ class Trainer:
     def _collect_fsdp_param_groups(state: object) -> list[object]:
         """Collect FSDP2 param groups across v2.9 singular and v2.14 plural states."""
         groups = getattr(state, "_fsdp_param_groups", None)
-        collected = list(groups) if groups is not None else []
+        if groups is not None:
+            return list(groups)
         single_group = getattr(state, "_fsdp_param_group", None)
-        if single_group is not None:
-            collected.append(single_group)
-        return collected
+        return [single_group] if single_group is not None else []
 
     def _discard_window_gradients(self) -> None:
         """Clear optimizer and FSDP2 no_sync gradients for a rejected window."""
