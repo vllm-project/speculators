@@ -7,7 +7,6 @@ rounding on GPU, including D-PACE, whose loss-dependent weights are what rule
 out finishing the gradient in forward.
 """
 
-
 import pytest
 import torch
 
