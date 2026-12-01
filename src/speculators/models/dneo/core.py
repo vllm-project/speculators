@@ -1,5 +1,5 @@
 import logging
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import torch
 from torch import nn
@@ -124,7 +124,7 @@ class DNeoDraftModel(DFlashDraftModel):
         if uses_gemma_style_final_norm(self.config):
             gains = 1.0 + gains
         with torch.no_grad():
-            self.fc.input_norm_weight.copy_(gains)  # type: ignore[union-attr]
+            cast("FeatureEncoder", self.fc).input_norm_weight.copy_(gains)
 
     @classmethod
     def from_training_args(

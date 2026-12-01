@@ -14,6 +14,7 @@ from speculators.models.dneo.model_definitions import (
     DNeoCausalHead,
     FeatureEncoder,
     Qwen3DNeoAttention,
+    Qwen3DNeoDecoderLayer,
     create_prefix_only_mask_mod,
     dneo_target_layer_ids,
 )
@@ -268,6 +269,7 @@ def test_checkpoint_keys_and_config_round_trip(tmp_path):
 def test_convolutions_start_as_identity():
     model = DNeoDraftModel(_tiny_config())
     for layer in model.layers:
+        assert isinstance(layer, Qwen3DNeoDecoderLayer)
         for conv in (layer.attention_conv, layer.mlp_conv):
             assert torch.count_nonzero(conv.kernel_projection.weight) == 0
             first_tap = conv.base_kernel[:, 0]
@@ -448,6 +450,7 @@ def test_load_verifier_weights_reads_each_target_layers_input_norm(
     monkeypatch.setattr(DFlashDraftModel, "load_verifier_weights", lambda self: None)
     monkeypatch.setattr(dneo_core, "load_model_layers", fake_load)
     model.load_verifier_weights()
+    assert isinstance(model.fc, FeatureEncoder)
     torch.testing.assert_close(model.fc.input_norm_weight[:, 0], torch.tensor(want))
 
 
