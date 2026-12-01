@@ -548,6 +548,7 @@ def test_accumulation_resume_matches_large_batch_update(
     ddp.register_comm_hook(None, count_sync)
     trainer = Trainer.__new__(Trainer)
     trainer.model = cast("SpeculatorModel", ddp)
+    trainer._total_training_steps = None
     trainer.config = TrainerConfig(
         lr=0.01,
         num_epochs=1,

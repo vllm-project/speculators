@@ -1,14 +1,19 @@
 """Core modules for DSpine adjacent causal injection."""
 
 import math
-from typing import cast
+from typing import Literal, NamedTuple, cast, overload
 
 import torch
 from torch import nn
 from torch.nn import functional
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
+
+from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
 
 __all__ = [
     "AdjacentCausalInjection",
+    "DSpineLayerOutput",
+    "Qwen3DSpineDecoderLayer",
     "build_transfer_codebook",
 ]
 
@@ -248,3 +253,86 @@ class AdjacentCausalInjection(nn.Module):
             predecessor_features.float(),
             refine=True,
         )
+
+    def refine_candidates(
+        self,
+        unary_logits: torch.Tensor,
+        candidate_ids: torch.Tensor,
+        pre_injection_states: torch.Tensor,
+        block_tokens: torch.Tensor,
+        *,
+        transfer_embeddings: torch.Tensor,
+        norm: Qwen3RMSNorm,
+        lm_head: nn.Linear,
+    ) -> torch.Tensor:
+        """Refine successor candidates using ground-truth training predecessors."""
+        predecessor_features = transfer_embeddings[block_tokens[:, :-1]].float()
+        predecessor_features = predecessor_features * math.sqrt(self.transfer_dim)
+        successors = self.last_write(pre_injection_states, predecessor_features)
+        candidate_blocks = candidate_ids.view(
+            block_tokens.shape[0], self.block_size, candidate_ids.shape[-1]
+        )
+        # Preserve FP32 last-write normalization and selected-row scoring.
+        with torch.autocast(device_type=successors.device.type, enabled=False):
+            hidden = (
+                successors
+                / (
+                    successors.square().mean(-1, keepdim=True) + norm.variance_epsilon
+                ).sqrt()
+                * norm.weight.float()
+            )
+            candidate_weights = lm_head.weight[candidate_blocks[:, 1:]].float()
+            successor_logits = torch.einsum(
+                "...h,...kh->...k", hidden.float(), candidate_weights
+            )
+
+        refined_logits = unary_logits.new_zeros(
+            candidate_ids.shape, dtype=torch.float32
+        )
+        refined_logits[:, :: self.block_size] = unary_logits[
+            :, :: self.block_size
+        ].gather(-1, candidate_ids[:, :: self.block_size])
+        refined_logits.view_as(candidate_blocks)[:, 1:] = successor_logits
+        return refined_logits
+
+
+class DSpineLayerOutput(NamedTuple):
+    hidden_states: torch.Tensor
+    pre_injection: torch.Tensor
+    features: torch.Tensor
+
+
+class Qwen3DSpineDecoderLayer(Qwen3DFlashDecoderLayer):
+    """DFlash decoder computation followed by adjacent causal injection.
+
+    The injector is registered once on the draft model. Each layer receives it
+    as an input so the message/gate weights stay shared and checkpoint names
+    remain unchanged. Returned states have no mutable per-forward cache.
+    """
+
+    @overload
+    def forward(
+        self, *, return_injection_state: Literal[True], **kwargs
+    ) -> DSpineLayerOutput: ...
+
+    @overload
+    def forward(
+        self, *args, return_injection_state: Literal[False] = False, **kwargs
+    ) -> torch.Tensor: ...
+
+    def forward(self, *args, return_injection_state=False, **kwargs):
+        injection: AdjacentCausalInjection = kwargs.pop("injection")
+        transfer_embeddings = kwargs.pop("transfer_embeddings")
+        block_tokens = kwargs.pop("block_tokens")
+        curriculum_blocks = kwargs.pop("curriculum_blocks", None)
+        pre_injection = super().forward(*args, **kwargs)
+        hidden_states, features = injection(
+            self.self_attn.layer_idx,
+            pre_injection,
+            codebook=transfer_embeddings,
+            block_tokens=block_tokens,
+            curriculum_blocks=curriculum_blocks,
+        )
+        if return_injection_state:
+            return DSpineLayerOutput(hidden_states, pre_injection, features)
+        return hidden_states
