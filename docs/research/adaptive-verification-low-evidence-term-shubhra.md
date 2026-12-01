@@ -1,5 +1,5 @@
 ---
-title: "Check-count uncertainty term for adaptive verification (@shubhra)"
+title: "Low-evidence term for adaptive verification (@shubhra)"
 tags:
   - DFlash2
   - Adaptive verification
@@ -13,13 +13,13 @@ tags:
 **[@shubhra](https://github.com/shubhra)** posted on **2026-11-13**
 </div>
 
-# Check-count uncertainty term for adaptive verification (@shubhra)
+# Low-evidence term for adaptive verification (@shubhra)
 
 ## Summary
 
 Speculative decoding drafts several tokens ahead. Adaptive verification then decides how many of those drafts to send to the target model. It does that from a predicted acceptance probability at each draft position: the point estimate. Positions that look likely to match are verified. Positions that do not are dropped, because verifying them costs a target forward.
 
-This entry tests one change to that probability. A check-count term is added on the logit, before the sigmoid. The term is large when that draft position has rarely been verified, and it falls toward zero as the position is verified more often. The idea was that a rarely checked position should be given another chance. The drafted tokens do not change. Only the probability used to choose the width changes. `AV_BONUS_LAMBDA=0` is the point estimate. `AV_BONUS_LAMBDA=1` adds the term. Adaptive verification stays on in both arms.
+This entry tests one change to that probability. A low-evidence term is added on the logit, before the sigmoid. It is large when that draft position has rarely been verified, and it falls toward zero as evidence on that position accumulates. The idea was that a position with little evidence should be given another chance. The drafted tokens do not change. Only the probability used to choose the width changes. `AV_BONUS_LAMBDA=0` is the point estimate. `AV_BONUS_LAMBDA=1` adds the term. Adaptive verification stays on in both arms.
 
 It does not change closed-loop output throughput or acceptance length. One repeat, temperature 0, concurrency 1 through 128, on [Qwen/Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) (HumanEval and math reasoning) and [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) (HumanEval and a high-entropy set). The curves for the two arms sit together. The section below describes how the budget is chosen, and why a small change in the acceptance probability does not become a new width.
 
@@ -30,12 +30,12 @@ It does not change closed-loop output throughput or acceptance length. One repea
 - Algorithm: DFlash2, served as `method=dflash`, `enable_adaptive_verification=true`.
 - The term: before the sigmoid, add `λ · σ / (σ + 1)` with `σ = 1 / sqrt(C_k)`. `C_k` is how many times draft position `k` has been verified. `λ` is `AV_BONUS_LAMBDA`. It does not change the drafted tokens. It changes the probability used to choose how many of them are verified.
 - Evaluation: temperature 0, chat completions, `max_tokens=1024`, prefix caching off. HumanEval and math reasoning from `RedHatAI/speculator_benchmarks`. High entropy is the local SPEED-Bench throughput 1k high-entropy jsonl (512 prompts).
-- Serving: vLLM `0.33.0rc1.dev756+gbeaa72618`, branch `av-acceptance-uncertainty`. The term that ran is the working-tree formula later committed as `fd3006c582` ([uncertainty draft](https://github.com/shubhra/vllm/pull/1), stacked on the [logging draft](https://github.com/vllm-project/vllm/pull/66831)). 4B is 1 GPU. 27B is tensor parallel 2. `--max-model-len 16384`, `--max-num-seqs 128`, `--max-num-batched-tokens 16384`, `--gpu-memory-utilization 0.9`, `--no-enable-prefix-caching`.
+- Serving: vLLM `0.33.0rc1.dev756+gbeaa72618`, branch `av-acceptance-uncertainty`. The term that ran is the working-tree formula later committed as `fd3006c582` ([draft of the term](https://github.com/shubhra/vllm/pull/1), stacked on the [logging draft](https://github.com/vllm-project/vllm/pull/66831)). 4B is 1 GPU. 27B is tensor parallel 2. `--max-model-len 16384`, `--max-num-seqs 128`, `--max-num-batched-tokens 16384`, `--gpu-memory-utilization 0.9`, `--no-enable-prefix-caching`.
 - Measurement: GuideLLM 0.8.1, closed loop, one repeat. Concurrency 1, 2, 4, 8, 16: 30 s warmup, 90 s window. Concurrency 32, 64, 128: 60 s warmup, 120 s window. Warmup is excluded. Output tokens/s is tokens completed inside the window divided by the window. Interactivity is `1000 / mean inter-token latency` of requests completed in the window. Acceptance length is `1 + accepted draft tokens / drafts`, from vLLM's spec-decode counters.
 - Hardware: 1× H100 for the 4B server, 2× H100 for the 27B server. The serve log does not print the device name.
 - Software versions other than vLLM and GuideLLM: N/A, not recorded in the run notes.
 
-Both arms use the same server command. The point-estimate arm exports `AV_BONUS_LAMBDA=0`. The uncertainty arm exports `AV_BONUS_LAMBDA=1`. `AV_VERIFY_ALL` is unset.
+Both arms use the same server command. The point-estimate arm exports `AV_BONUS_LAMBDA=0`. The low-evidence arm exports `AV_BONUS_LAMBDA=1`. `AV_VERIFY_ALL` is unset.
 
 ## Reproduction
 
@@ -49,13 +49,13 @@ The 27B high-entropy arm sets `DATASET` to the local jsonl and `SUBSETS=high_ent
 
 ## Results
 
-Target-only throughput is N/A. Adaptive verification is on for every row. Each pair is one repeat, so the gaps are descriptive.
+Target-only throughput is N/A. Adaptive verification is on for every row. In the tables, Term is the low-evidence arm. Each pair is one repeat, so the gaps are descriptive.
 
 ### Qwen3-4B, HumanEval
 
-![Qwen3-4B HumanEval. Point estimate and uncertainty overlap from 1 to 128 concurrent requests.](../assets/research/av-uncertainty-qwen3-4b-humaneval.png)
+![Qwen3-4B HumanEval. Point estimate and the low-evidence term overlap from 1 to 128 concurrent requests.](../assets/research/av-uncertainty-qwen3-4b-humaneval.png)
 
-| N | Point tok/s | Unc. tok/s | Point interactivity | Unc. interactivity | Point acc. | Unc. acc. |
+| N | Point tok/s | Term tok/s | Point interactivity | Term interactivity | Point acc. | Term acc. |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 661.2 | 661.7 | 672.1 | 673.3 | 4.37 | 4.36 |
 | 2 | 1212.0 | 1232.4 | 616.7 | 627.5 | 4.15 | 4.16 |
@@ -70,7 +70,7 @@ Target-only throughput is N/A. Adaptive verification is on for every row. Each p
 
 ![Qwen3-4B math reasoning. The curves stay close. The widest throughput gap in this sweep is at 8 requests.](../assets/research/av-uncertainty-qwen3-4b-math.png)
 
-| N | Point tok/s | Unc. tok/s | Point interactivity | Unc. interactivity | Point acc. | Unc. acc. |
+| N | Point tok/s | Term tok/s | Point interactivity | Term interactivity | Point acc. | Term acc. |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 822.8 | 820.0 | 840.9 | 839.4 | 5.48 | 5.46 |
 | 2 | 1494.9 | 1542.1 | 766.8 | 791.8 | 5.28 | 5.29 |
@@ -81,13 +81,13 @@ Target-only throughput is N/A. Adaptive verification is on for every row. Each p
 | 64 | 18086.4 | 18269.8 | 289.0 | 292.0 | 5.99 | 5.99 |
 | 128 | 22146.8 | 22550.7 | 177.0 | 180.1 | 6.04 | 6.04 |
 
-At N=8 the uncertainty arm is 4933.3 against 4770.2 output tokens/s, about 3.4%, with acceptance length 4.60 on both arms. That is the largest gap in these four sweeps. One repeat, so it is not a measured effect of the term.
+At N=8 the low-evidence arm is 4933.3 against 4770.2 output tokens/s, about 3.4%, with acceptance length 4.60 on both arms. That is the largest gap in these four sweeps. One repeat, so it is not a measured effect of the term.
 
 ### Qwen3.8-27B, HumanEval
 
-![Qwen3.8-27B HumanEval. Point estimate and uncertainty overlap. Past 32 requests the curves flatten because requests wait.](../assets/research/av-uncertainty-qwen38-27b-humaneval.png)
+![Qwen3.8-27B HumanEval. Point estimate and the low-evidence term overlap. Past 32 requests the curves flatten because requests wait.](../assets/research/av-uncertainty-qwen38-27b-humaneval.png)
 
-| N | Point tok/s | Unc. tok/s | Point interactivity | Unc. interactivity | Point acc. | Unc. acc. |
+| N | Point tok/s | Term tok/s | Point interactivity | Term interactivity | Point acc. | Term acc. |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 266.8 | 266.3 | 275.3 | 274.9 | 4.38 | 4.38 |
 | 2 | 512.5 | 507.9 | 271.1 | 267.7 | 4.40 | 4.34 |
@@ -102,7 +102,7 @@ At N=8 the uncertainty arm is 4933.3 against 4770.2 output tokens/s, about 3.4%,
 
 ![Qwen3.8-27B high entropy. Acceptance length is lower than HumanEval, and the two arms still overlap.](../assets/research/av-uncertainty-qwen38-27b-high-entropy.png)
 
-| N | Point tok/s | Unc. tok/s | Point interactivity | Unc. interactivity | Point acc. | Unc. acc. |
+| N | Point tok/s | Term tok/s | Point interactivity | Term interactivity | Point acc. | Term acc. |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 200.7 | 200.3 | 202.7 | 202.4 | 3.25 | 3.26 |
 | 2 | 379.5 | 384.3 | 193.0 | 196.4 | 3.20 | 3.23 |
@@ -127,11 +127,11 @@ With one request the batch budget and the request width are the same number, so 
 
 ![Concurrency 1. Chosen widths sit on the right edge of a CUDA graph: 3, 7, and 8. The gray bars pad to the same graph as a longer chosen bar.](../assets/research/av-c1-budget-vs-graph.png)
 
-The same cost steps decide the batch total when many requests are running. The total is then split across requests. The uncertainty term adds a small amount to the acceptance logit. That can change the budget only by pushing the score across one of those steps. It cannot select a length in the middle of a step, because that length costs the same as the long edge and loses. In the closed-loop windows the term is already near zero, because every draft position is still being verified on every step, so the score does not cross a step either. The throughput curves stay together for that reason.
+The same cost steps decide the batch total when many requests are running. The total is then split across requests. The low-evidence term adds a small amount to the acceptance logit. That can change the budget only by pushing the score across one of those steps. It cannot select a length in the middle of a step, because that length costs the same as the long edge and loses. In the closed-loop windows the term is already near zero, because every draft position is still being verified on every step, so the score does not cross a step either. The throughput curves stay together for that reason.
 
 ## Observations
 
-The term is large only while a draft position has been checked few times. In these windows every position, including the later ones, is still verified on every step, so the add is already near zero for the measured requests. High entropy lowers acceptance length (about 3.2 against about 4.4 on 27B HumanEval at N=128) and does not separate the arms. That is consistent with the count depending on how often a position is verified, not on how often the draft is wrong.
+The term is large only while a draft position has little evidence behind it. In these windows every position, including the later ones, is still verified on every step, so the add is already near zero for the measured requests. High entropy lowers acceptance length (about 3.2 against about 4.4 on 27B HumanEval at N=128) and does not separate the arms. That is consistent with the count depending on how often a position is verified, not on how often the draft is wrong.
 
 Not measured: adaptive verification off, a target-only server, temperature above 0, more than one repeat, and any model other than these two. The position-outcome bar charts from the one-pass runs are not included. Their right-hand column is the tail of a short run, after the batch has drained to one request, and it is not a second regime.
 
