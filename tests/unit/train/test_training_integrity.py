@@ -3,6 +3,7 @@
 import json
 import logging
 import weakref
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -575,13 +576,23 @@ def test_mid_window_nonfinite_skips_remaining_microbatch_and_releases_outputs(
         )
 
 
-def test_discard_window_gradients_clears_fsdp_state(tmp_path: Path) -> None:
-    def _make_fake_param() -> SimpleNamespace:
-        return SimpleNamespace(
-            unsharded_accumulated_grad=torch.ones(1),
-            _unsharded_param=SimpleNamespace(grad=torch.ones(1)),
-        )
+def _make_fake_fsdp_param() -> SimpleNamespace:
+    return SimpleNamespace(
+        unsharded_accumulated_grad=torch.ones(1),
+        _unsharded_param=SimpleNamespace(grad=torch.ones(1)),
+    )
 
+
+class _MultiGroupFSDPState:
+    def __init__(self, groups: Sequence[object]) -> None:
+        self._fsdp_param_groups = list(groups)
+
+    @property
+    def _fsdp_param_group(self):
+        raise AssertionError("Expected at most 1 param group; use _fsdp_param_groups")
+
+
+def test_discard_window_gradients_clears_fsdp_state(tmp_path: Path) -> None:
     class _FakeFSDP214(FSDPModule, nn.Linear):
         def __new__(cls, *args, **kwargs):
             return nn.Module.__new__(cls)
@@ -589,21 +600,21 @@ def test_discard_window_gradients_clears_fsdp_state(tmp_path: Path) -> None:
         def __init__(self) -> None:
             super().__init__(1, 1, bias=False)
             self.reset_calls = 0
-            self.fake_param = _make_fake_param()
+            self.fake_params = [_make_fake_fsdp_param(), _make_fake_fsdp_param()]
 
         def reset_iter_state(self) -> None:
             self.reset_calls += 1
 
         def _get_fsdp_state(self):
-            group = SimpleNamespace(fsdp_params=[self.fake_param])
-            return SimpleNamespace(_fsdp_param_groups=[group])
+            groups = [SimpleNamespace(fsdp_params=[p]) for p in self.fake_params]
+            return _MultiGroupFSDPState(groups)
 
     model_214 = _FakeFSDP214()
     trainer_214 = _make_cpu_trainer(model_214, [], tmp_path)
     trainer_214._discard_window_gradients()
     assert model_214.reset_calls == 1
-    assert model_214.fake_param.unsharded_accumulated_grad is None
-    assert model_214.fake_param._unsharded_param.grad is None
+    assert all(p.unsharded_accumulated_grad is None for p in model_214.fake_params)
+    assert all(p._unsharded_param.grad is None for p in model_214.fake_params)
 
     class _FakeFSDP29(FSDPModule, nn.Linear):
         def __new__(cls, *args, **kwargs):
@@ -611,7 +622,7 @@ def test_discard_window_gradients_clears_fsdp_state(tmp_path: Path) -> None:
 
         def __init__(self) -> None:
             super().__init__(1, 1, bias=False)
-            self.fake_param = _make_fake_param()
+            self.fake_param = _make_fake_fsdp_param()
 
         def reset_iter_state(self) -> None:
             raise AssertionError("should not be called when absent")
