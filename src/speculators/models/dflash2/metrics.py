@@ -213,7 +213,7 @@ def _compute_top_k_oracle_accepted_length(
         oracle_accepted_length += oracle_alive.to(oracle_accepted_length.dtype)
 
     block_valid = valid_blocks[:, start_pos:].any(dim=-1)
-    block_total = block_valid.sum().to(torch.float32)
+    block_total = block_valid.sum()
     metrics[f"unary_top_{top_k}_oracle_accepted_length_sum"] = (
         oracle_accepted_length * block_valid
     ).sum()
@@ -290,7 +290,7 @@ def compute_metrics(
 
     with torch.no_grad():
         valid = loss_mask.to(torch.bool)
-        valid_total = valid.sum(dtype=torch.float32)
+        valid_total = valid.sum()
 
         selected_matches_target = correction.selected_token_ids.eq(
             correction.target_ids
@@ -311,7 +311,7 @@ def compute_metrics(
         )
 
         recall_hits = valid & correction.contains_target
-        recall_sum = recall_hits.sum(dtype=torch.float32)
+        recall_sum = recall_hits.sum()
         metrics[f"unary_candidate_recall_at_{top_k}_sum"] = recall_sum
         metrics[f"unary_candidate_recall_at_{top_k}_total"] = valid_total
         metrics.update(
@@ -319,9 +319,7 @@ def compute_metrics(
                 targets, correction.unary_candidate_ids, valid, valid_total, top_k
             )
         )
-        metrics["teacher_forced_selector_acc_sum"] = (valid & selector_correct).sum(
-            dtype=torch.float32
-        )
+        metrics["teacher_forced_selector_acc_sum"] = (valid & selector_correct).sum()
         metrics["teacher_forced_selector_acc_total"] = recall_sum
         metrics.update(
             _compute_top_k_oracle_accepted_length(

@@ -78,17 +78,16 @@ def compute_confidence_loss_and_metrics(
 
     with torch.no_grad():
         mask_f = loss_mask.to(accept_rate.dtype)
-        mask_total = mask_f.sum()
         conf_prob = confidence_logits.float().sigmoid()
         metrics["confidence_loss_sum"] = conf_sum.detach()
         metrics["confidence_loss_total"] = token_count
         metrics["confidence_abs_error_sum"] = (
             (conf_prob - accept_rate).abs() * mask_f
         ).sum()
-        metrics["confidence_abs_error_total"] = mask_total
+        metrics["confidence_abs_error_total"] = token_count
         # Mean predicted vs. observed acceptance — a calibration sanity check.
         metrics["confidence_pred_mean_sum"] = (conf_prob * mask_f).sum()
-        metrics["confidence_pred_mean_total"] = mask_total.clone()
+        metrics["confidence_pred_mean_total"] = token_count
         # Calibration of the cumulative acceptance product, which is what
         # dynamic draft-length thresholding consumes (signed pred - target).
         start_pos = 0 if sample_from_anchor else 1
@@ -98,7 +97,7 @@ def compute_confidence_loss_and_metrics(
         metrics["confidence_cumprod_bias_sum"] = (
             (conf_prefix - accept_prefix) * draft_mask
         ).sum()
-        metrics["confidence_cumprod_bias_total"] = draft_mask.sum()
+        metrics["confidence_cumprod_bias_total"] = token_count
     return conf_loss, metrics
 
 

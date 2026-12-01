@@ -46,17 +46,23 @@ metric_logger = logging.getLogger("speculators.metrics")
 
 
 def _all_reduce_metrics(metrics: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Sum *metrics* across ranks with a single collective.
+    """Sum packed FP32 values and INT64 counts across ranks.
 
-    Used by both the training and validation metric reductions. Values are
-    returned as float tensors in the same key order.
+    Metric producers must emit the same keys and dtype families on every rank.
     """
-    if not metrics:
-        return {}
-    keys = list(metrics)
-    stacked = torch.stack([metrics[k].float().reshape(()) for k in keys])
-    dist.all_reduce(stacked, op=dist.ReduceOp.SUM)
-    return dict(zip(keys, stacked, strict=True))
+    float_keys: list[str] = []
+    int_keys: list[str] = []
+    for key in sorted(metrics):
+        keys = float_keys if metrics[key].is_floating_point() else int_keys
+        keys.append(key)
+
+    reduced: dict[str, torch.Tensor] = {}
+    for keys, dtype in ((float_keys, torch.float32), (int_keys, torch.int64)):
+        if keys:
+            packed = torch.stack([metrics[k].reshape(()) for k in keys]).to(dtype)
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+            reduced.update(zip(keys, packed, strict=True))
+    return reduced
 
 
 def _accumulate_metrics(
@@ -64,7 +70,7 @@ def _accumulate_metrics(
 ) -> None:
     """Add detached metric sums and counts without retaining computation graphs."""
     for key, value in metrics.items():
-        detached = value.detach().float()
+        detached = value.detach()
         previous = accumulated.get(key)
         accumulated[key] = detached if previous is None else previous + detached
 
@@ -770,12 +776,12 @@ class Trainer:
             # are excluded from the clipping measurement.
             timer.add_microbatch(gpu_batch["document_ids"])
             metrics["error_records_sum"] = torch.full(
-                (), batch["error_records"], dtype=torch.float32, device=loss.device
+                (), batch["error_records"], dtype=torch.int64, device=loss.device
             )
             metrics["error_records_total"] = torch.full(
                 (),
-                1.0 if self.rank == 0 else 0,
-                dtype=torch.float32,
+                int(self.rank == 0),
+                dtype=torch.int64,
                 device=loss.device,
             )
             _accumulate_metrics(accumulated, metrics)
@@ -800,9 +806,11 @@ class Trainer:
                 if self.is_distributed:
                     accumulated = _all_reduce_metrics(accumulated)
 
-                metrics = {k: v.item() / accum for k, v in accumulated.items()}
+                metrics = {k: v.item() for k, v in accumulated.items()}
                 world_size = dist.get_world_size() if self.is_distributed else 1
-                metrics = normalize_counted_metrics(metrics, world_size)
+                metrics = normalize_counted_metrics(
+                    metrics, world_size, num_batches=accum
+                )
                 lr_info = (
                     current_lrs
                     if len(current_lrs) > 1
@@ -888,8 +896,9 @@ class Trainer:
             val_metrics = {k: v.item() for k, v in accumulated.items()}
 
         world_size = dist.get_world_size() if self.is_distributed else 1
-        val_metrics = {k: v / num_batches for k, v in val_metrics.items()}
-        val_metrics = normalize_counted_metrics(val_metrics, world_size)
+        val_metrics = normalize_counted_metrics(
+            val_metrics, world_size, num_batches=num_batches
+        )
         val_metrics = {f"{k}_epoch": v for k, v in val_metrics.items()}
 
         metric_logger.info(
