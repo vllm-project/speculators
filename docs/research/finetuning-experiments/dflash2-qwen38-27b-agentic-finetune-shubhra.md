@@ -39,14 +39,7 @@ Speculators `65167c0465a78f70b703ed6d84802087708623fd` (`0.9.0a68`). Training vL
 
 ### 2. Data preparation
 
-The corpus was already templated. `prepare-data` was a passthrough of speculator-format rows (`input_ids`, `loss_mask`), clipped to 16,384 from the left, so the assistant span at the end was kept.
-
-```bash
-# Per-trace rows were already capped at 16384. Per-response was re-prepared
-# at 16384 after an 8192 window dropped 31,960 of 130,806 rows.
-LAYOUT=per-trace DATA_DIR=/home/shubhra/data/agentic-10k-qwen3-27b/templated-qwen3-27b \
-  ./prepare_data_agentic.sh
-```
+The corpus was already templated. `prepare-data` was a passthrough of speculator-format rows (`input_ids`, `loss_mask`), clipped to 16,384 from the left, so the assistant span at the end was kept. `prepare_data_agentic.sh` is a local wrapper and is not in this repository, so this step cannot be rerun from the checkout. Per-trace rows were already capped at 16,384. Per-response was re-prepared at 16,384 after an 8,192 window dropped 31,960 of 130,806 rows.
 
 ### 3. Render server
 
@@ -87,7 +80,7 @@ The weight-average arm is not a training command. It is `0.6 * published + 0.4 *
 
 ### 5. Evaluation server
 
-Acceptance was measured with the same speedbench qualitative harness used for the published card, not a new throughput sweep. The exact `launch_vllm.py eval` line was not retained in this note.
+Acceptance was measured with the same speedbench qualitative harness used for the published card, not a new throughput sweep. The `launch_vllm.py eval` command and the evaluation server settings (port, parallel size, memory utilization) were not recorded. They are unknown, and the training server above should not be assumed.
 
 ### 6. Evaluate
 
@@ -95,7 +88,7 @@ The acceptance tables (`acceptance_length`, `acceptance_at_pos_0` … `acceptanc
 
 ## Summary
 
-A pure agentic finetune did not beat the published draft on speedbench. The closest gradient update, one epoch at 8× below the from-scratch AdamW rate and 16× below the from-scratch Muon rate, was still about 0.14 acceptance length under the card. Averaging that checkpoint back with the published weights at 0.6/0.4 recovered most of the drop.
+A pure agentic finetune did not beat the published draft on speedbench. The closest gradient update, one epoch at 16× below the from-scratch AdamW rate (3.75e-5 vs 6e-4) and 16× below the from-scratch Muon rate (1.875e-4 vs 0.003), was still about 0.14 acceptance length under the card. Averaging that checkpoint back with the published weights at 0.6/0.4 recovered most of the drop.
 
 ## Results
 
@@ -138,7 +131,7 @@ The average is the measured acceptance of the mixed weights, not the arithmetic 
 
 ### Separate run ([Helen Zhao](https://github.com/shanjiaz))
 
-Not part of the sweep above. This case fine-tuned a Qwen3.8-27B DFlash2 draft at AdamW 3e-6 and Muon 1.5e-5. On terminal-bench agentic evals, acceptance length went from 3.387 to 3.471 (+2.47%), with most of the gain in later draft positions. Speedbench acceptance stayed about flat: overall 3.024 to 3.041 (+0.55%), up in most categories, down on summarization and roleplay. The reported data-preprocessing issue is that `reasoning_effort` was not replayed when the checkpoint was rendered. The fix is [speculators#1440](https://github.com/vllm-project/speculators/pull/1440).
+Not part of the sweep above. This case fine-tuned a Qwen3.8-27B DFlash2 draft at AdamW 3e-6 and Muon 1.5e-5. On Terminal-Bench 2.1 (89 tasks, `reasoning_effort` xhigh), acceptance length went from 3.387 on the published checkpoint to 3.471 (+2.47%), with most of the gain in later draft positions. Temperature, top-p, and top-k for that eval were not recorded in this note, so the delta is the reported Terminal-Bench 2.1 result and not a confirmed matched comparison on sampling. Speedbench acceptance stayed about flat: overall 3.024 to 3.041 (+0.55%), up in most categories, down on summarization and roleplay. The reported data-preprocessing issue is that `reasoning_effort` was not replayed when the checkpoint was rendered. The fix is [speculators#1440](https://github.com/vllm-project/speculators/pull/1440).
 
 In this case the speedbench baseline was measured at temperature 1, top-p 0.95, top-k 20, with thinking on. The tables above use temperature 0, also with thinking on. The same published checkpoint scores about 4.15 at temperature 0 and 3.024 at temperature 1, so the two baselines are not a matched comparison.
 
