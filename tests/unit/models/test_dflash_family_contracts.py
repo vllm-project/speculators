@@ -26,6 +26,9 @@ from speculators.train.optimizers import split_named_params_for_muon
 
 REFERENCE_REVISION = "988ed16b1f91315942049da3093d88dba70c45d9"
 REFERENCE_PATH = Path(__file__).parent / "data" / "dflash_family_reference.json"
+TOTAL_SEQ_LEN = 24
+GRADIENT_ACCUMULATION_STEPS = 2
+REFERENCE_TOKEN_COUNTS = {False: 8, True: 11}
 RECIPES = {
     "dflash": (DFlashDraftModel, DFlashSpeculatorConfig, {}),
     "dflash2": (
@@ -99,7 +102,7 @@ def summarize(tensor):
     return {"probe": values[:8].tolist(), "norm": values.norm().item()}
 
 
-def contract_report(recipe, sample_from_anchor, model=None):
+def contract_report(recipe, sample_from_anchor, model=None, *, record_legacy=False):
     if model is None:
         model = make_contract_model(recipe, sample_from_anchor)
     captured = {}
@@ -125,12 +128,14 @@ def contract_report(recipe, sample_from_anchor, model=None):
 
     # Two packed documents and nontrivial position IDs exercise rotary alignment.
     batch = {
-        "hidden_states": torch.cos(torch.arange(24 * 32).float()).view(1, 24, 32),
-        "input_ids": (torch.arange(24).view(1, -1) * 7) % 32,
-        "loss_mask": torch.tensor([[0, 0, 1, 1, 1, 1, 1, 1] * 3]).float(),
-        "verifier_last_hidden_states": torch.sin(torch.arange(24 * 16).float()).view(
-            1, 24, 16
+        "hidden_states": torch.cos(torch.arange(TOTAL_SEQ_LEN * 32).float()).view(
+            1, TOTAL_SEQ_LEN, 32
         ),
+        "input_ids": (torch.arange(TOTAL_SEQ_LEN).view(1, -1) * 7) % 32,
+        "loss_mask": torch.tensor([[0, 0, 1, 1, 1, 1, 1, 1] * 3]).float(),
+        "verifier_last_hidden_states": torch.sin(
+            torch.arange(TOTAL_SEQ_LEN * 16).float()
+        ).view(1, TOTAL_SEQ_LEN, 16),
         "document_ids": torch.tensor([[0] * 12 + [1] * 12]),
         "position_ids": torch.tensor([list(range(12)) * 2]),
     }
@@ -143,6 +148,8 @@ def contract_report(recipe, sample_from_anchor, model=None):
             loss_config=resolve_loss_config("kl_div", "eager"),
         )
     handle.remove()
+    if not record_legacy:
+        loss = loss / (TOTAL_SEQ_LEN * GRADIENT_ACCUMULATION_STEPS)
     loss.backward()
     muon, adamw = split_named_params_for_muon(model)
     return {
@@ -158,7 +165,7 @@ def contract_report(recipe, sample_from_anchor, model=None):
         "outputs": captured,
         "loss": loss.item(),
         "metrics": {
-            key: value.item()
+            key: float(value)
             for key, value in metrics.items()
             if key in {"eal_sum", "eal_total", "full_acc_sum", "full_acc_total"}
         },
@@ -190,6 +197,15 @@ def test_legacy_recipe_numerical_contract(recipe, sample_from_anchor):
     assert reference["revision"] == REFERENCE_REVISION
     actual = contract_report(recipe, sample_from_anchor)
     expected = reference["recipes"][f"{recipe}:{sample_from_anchor}"]
+    # Convert the historical per-token mean and gradients to the trainer scale
+    # using the supervised counts from the reference revision.
+    scale = (REFERENCE_TOKEN_COUNTS[sample_from_anchor] + 1e-5) / (
+        TOTAL_SEQ_LEN * GRADIENT_ACCUMULATION_STEPS
+    )
+    expected["loss"] *= scale
+    for gradient in expected["gradients"].values():
+        gradient["norm"] *= scale
+        gradient["probe"] = [value * scale for value in gradient["probe"]]
     if recipe == "dflash2":
         # The old accuracy counted unary predictions. The selector tests cover
         # the new accuracy, including a target injected outside the original top-k.
@@ -216,7 +232,9 @@ if __name__ == "__main__":
                 "revision": REFERENCE_REVISION,
                 "torch": torch.__version__,
                 "recipes": {
-                    f"{recipe}:{sample}": contract_report(recipe, sample)
+                    f"{recipe}:{sample}": contract_report(
+                        recipe, sample, record_legacy=True
+                    )
                     for recipe in RECIPES
                     for sample in (False, True)
                 },

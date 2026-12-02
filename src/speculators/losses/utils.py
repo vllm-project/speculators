@@ -249,7 +249,7 @@ class CompoundLossOutput:
     """``compound_loss`` results plus what the same logits pass can provide."""
 
     loss: torch.Tensor
-    """Weighted total loss (scalar)."""
+    """Differentiable weighted sum of eligible token losses."""
     pred_ids: torch.Tensor
     """``[1, T]`` ``argmax(logits, -1)``, first index on ties; empty unless
     the fused pass provided it or ``with_ids`` was set."""
@@ -259,8 +259,6 @@ class CompoundLossOutput:
     """Requested per-position ``[1, T]`` primitive terms, detached: from the
     fused pass, or the eager functions on a non-fused config."""
 
-    loss_sum: torch.Tensor
-    """Detached weighted sum of all eligible positions."""
     term_loss_sums: dict[str, torch.Tensor]
     """Detached unweighted sums keyed by term name with a _loss suffix."""
     token_count: torch.Tensor
@@ -319,8 +317,7 @@ def compound_loss(
     """Compute a weighted sum of loss terms.
 
     Each entry in *loss_config* maps a name to ``(loss_fn, weight)``; the
-    result is ``sum(weight * loss_function(logits, targets, ..., loss_fn))``
-    over all entries.
+    result sums the masked, weighted token losses over all entries.
 
     When every term is a fused loss, all terms come from one kernel call
     (``fused_compound_losses``): the draft/target softmax statistics are
@@ -352,15 +349,14 @@ def compound_loss(
             logits, targets, metric_terms, with_ids, chunk_rows
         )
     token_count = loss_mask.count_nonzero()
-    loss, loss_sum, term_loss_sums = _weighted_sum(
-        loss_config, elementwise, loss_mask, token_count, pos_idx, decay_fn
+    loss_sum, term_loss_sums = _weighted_sum(
+        loss_config, elementwise, loss_mask, pos_idx, decay_fn
     )
     return CompoundLossOutput(
-        loss,
+        loss_sum,
         pred_ids,
         target_ids,
         metrics,
-        loss_sum,
         term_loss_sums,
         token_count,
     )
@@ -401,22 +397,21 @@ def compound_loss_from_hidden(
     )
     elementwise = [out.losses[name] for name in names]
     token_count = loss_mask.count_nonzero()
-    loss, loss_sum, term_loss_sums = _weighted_sum(
-        loss_config, elementwise, loss_mask, token_count, pos_idx, decay_fn
+    loss_sum, term_loss_sums = _weighted_sum(
+        loss_config, elementwise, loss_mask, pos_idx, decay_fn
     )
     return CompoundLossOutput(
-        loss,
+        loss_sum,
         out.pred_ids,
         out.target_ids,
         out.metrics,
-        loss_sum,
         term_loss_sums,
         token_count,
     )
 
 
-def _weighted_sum(loss_config, elementwise, loss_mask, token_count, pos_idx, decay_fn):
-    """Combine weighted term sums and normalize once by their shared count."""
+def _weighted_sum(loss_config, elementwise, loss_mask, pos_idx, decay_fn):
+    """Combine weighted term sums."""
     loss_sum = torch.zeros((), device=loss_mask.device, dtype=torch.float32)
     term_loss_sums: dict[str, torch.Tensor] = {}
     multi = len(loss_config) > 1
@@ -427,8 +422,7 @@ def _weighted_sum(loss_config, elementwise, loss_mask, token_count, pos_idx, dec
         if multi:
             term_loss_sums[f"{name}_loss"] = term_sum.detach()
         loss_sum = loss_sum + weight * term_sum
-    denominator = token_count.to(loss_sum.dtype) + _LOSS_REDUCTION_EPS
-    return loss_sum / denominator, loss_sum.detach(), term_loss_sums
+    return loss_sum, term_loss_sums
 
 
 def loss_function(

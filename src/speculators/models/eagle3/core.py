@@ -245,6 +245,7 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
                 target_ids = torch.argmax(targets, dim=-1)
                 # shape: [1, total_seq_len]
             loss = torch.zeros((), device=device)
+            loss_total = torch.zeros((), device=device, dtype=torch.int64)
 
             # prev_correct is a boolean tensor that is True for tokens that have been
             # correctly predicted on all previous ttt_steps.
@@ -314,6 +315,7 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
                     loss_config=loss_config,
                 )
                 loss += s_loss
+                loss_total += s_metrics[f"loss_{ttt_step}_total"]
                 metrics.update(s_metrics)
 
             draft_tokens.append(input_ids.detach().clone())
@@ -354,8 +356,8 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
             # shape: [1, total_seq_len]
 
         if return_loss:
-            metrics["loss_sum"] = loss.detach().clone()
-            metrics["loss_total"] = torch.ones((), device=device)
+            metrics["loss_sum"] = loss.detach()
+            metrics["loss_total"] = loss_total
             return draft_tokens, loss, metrics
         else:
             return draft_tokens
