@@ -75,11 +75,10 @@ def compute_metrics(
     )
     loss_tf = teacher_forced.loss
     loss = loss_tf
-    loss_sum = teacher_forced.loss_sum
     token_count = teacher_forced.token_count
 
     metrics: dict[str, Any] = {}
-    metrics["tf_loss_sum"] = teacher_forced.loss_sum
+    metrics["tf_loss_sum"] = teacher_forced.loss.detach()
     metrics["tf_loss_total"] = token_count
 
     round_losses = []
@@ -88,12 +87,10 @@ def compute_metrics(
     if round_losses:
         loss_cons = torch.stack([out.loss for out in round_losses]).mean()
         loss = loss + consistency_weight * loss_cons
-        consistency_sum = torch.stack([out.loss_sum for out in round_losses]).mean()
-        loss_sum = loss_sum + consistency_weight * consistency_sum
-        metrics["consistency_loss_sum"] = consistency_sum
+        metrics["consistency_loss_sum"] = loss_cons.detach()
         metrics["consistency_loss_total"] = token_count
         for j, out in enumerate(round_losses):
-            metrics[f"consistency_round{j}_loss_sum"] = out.loss_sum
+            metrics[f"consistency_round{j}_loss_sum"] = out.loss.detach()
             metrics[f"consistency_round{j}_loss_total"] = token_count
 
     if base_logits is not None:
@@ -106,8 +103,7 @@ def compute_metrics(
             )
         )
         loss = loss + base_anchor_weight * loss_base
-        loss_sum = loss_sum + base_anchor_weight * base.loss_sum
-        metrics["base_anchor_loss_sum"] = base.loss_sum
+        metrics["base_anchor_loss_sum"] = base.loss.detach()
         metrics["base_anchor_loss_total"] = token_count
 
     metrics.update(
@@ -118,7 +114,7 @@ def compute_metrics(
     # Score refined predictions with teacher-forced predecessors.
     metrics.update(
         compute_base_metrics(
-            loss_sum,
+            loss.detach(),
             teacher_forced.term_loss_sums,
             teacher_forced.token_count,
             teacher_forced.pred_ids == teacher_forced.target_ids,
