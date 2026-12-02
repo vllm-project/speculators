@@ -20,6 +20,9 @@ steps:
 
         plugins:
           - kubernetes:
+              metadata:
+                labels:
+                  kueue.x-k8s.io/queue-name: batch
               podSpec:
                 serviceAccountName: buildkite-anyuid
                 securityContext:
