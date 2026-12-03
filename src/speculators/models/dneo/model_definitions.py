@@ -51,6 +51,8 @@ def dneo_target_layer_ids(num_layers: int, num_features: int) -> list[int]:
             f"a {num_layers}-layer target has too few layers in its second half "
             f"for {num_features} features"
         )
+    if num_features == 2:  # noqa: PLR2004
+        return [0, end]  # linspace's one point would be `start`
     later = torch.linspace(start, end, num_features - 1).round().long().tolist()
     return [0, *later]
 
