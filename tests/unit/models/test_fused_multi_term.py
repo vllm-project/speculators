@@ -14,7 +14,7 @@ from functools import partial
 import pytest
 import torch
 
-from speculators.losses import compound_loss, eager, loss_function, resolve_loss_config
+from speculators.losses import compound_loss, eager, resolve_loss_config
 from speculators.losses.utils import dpace_loss_decay
 from tests.unit.models.test_fused_losses import (
     CE_BF16_GRAD_TOL,
@@ -174,12 +174,13 @@ def test_compound_loss_runs_one_kernel_pass(monkeypatch, weighting):
     assert calls == [fused._KL.value | fused._TV.value]
 
     ref_leaf = logits.clone().requires_grad_(True)
-    ref_total = sum(
-        weight
-        * loss_function(ref_leaf, targets, loss_mask, pos_idx, fn, decay_fn=decay_fn)
-        for fn, weight in config.values()
-    )
-    ref_total.backward()  # type: ignore[union-attr]
+    ref_total = ref_leaf.new_zeros(())
+    for fn, weight in config.values():
+        masked_loss = fn(ref_leaf, targets) * loss_mask
+        if decay_fn is not None:
+            masked_loss = masked_loss * decay_fn(pos_idx, elementwise_loss=masked_loss)
+        ref_total = ref_total + weight * masked_loss.sum()
+    ref_total.backward()
     torch.testing.assert_close(total, ref_total, rtol=1e-5, atol=1e-6)
     assert sorted(term_loss_sums) == [f"{n}_loss" for n in sorted(config)]
     assert leaf.grad is not None
@@ -211,8 +212,8 @@ def test_compound_loss_with_an_eager_term_falls_back_per_term(monkeypatch):
     # Mixed config: the fused tv term runs alone, not via the multi-term call.
     assert calls == [fused._TV.value]
     expected = sum(
-        w * loss_function(logits, targets, loss_mask, pos_idx, fn)
-        for fn, w in config.values()
+        weight * (fn(logits, targets) * loss_mask).sum()
+        for fn, weight in config.values()
     )
     torch.testing.assert_close(total, expected)
 

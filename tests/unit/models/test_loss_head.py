@@ -204,13 +204,20 @@ def test_golden_file_covers_every_case():
 
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_eager_fp32_matches_golden(name):
-    expected = json.loads(GOLDEN_PATH.read_text())["cases"][name]
+    golden = json.loads(GOLDEN_PATH.read_text())
+    expected = golden["cases"][name]
     actual = _fingerprint(CASES[name])
 
     def approx(value: float):
         return pytest.approx(value, rel=1e-4, abs=1e-6)
 
-    assert actual["loss"] == approx(expected["loss"])
+    # The historical fixture records per-token means and their gradients.
+    scale = (
+        1.0
+        if golden.get("loss_reduction") == "sum"
+        else expected["metrics"]["loss_total"] + 1e-5
+    )
+    assert actual["loss"] == approx(expected["loss"] * scale)
     # Expected keys only: a new metric must not break this test.
     assert expected["metrics"].keys() <= actual["metrics"].keys()
     for key, value in expected["metrics"].items():
@@ -218,7 +225,7 @@ def test_eager_fp32_matches_golden(name):
     assert actual["grads"].keys() == expected["grads"].keys()
     for grad_name, stats in expected["grads"].items():
         for stat, value in stats.items():
-            assert actual["grads"][grad_name][stat] == approx(value), (
+            assert actual["grads"][grad_name][stat] == approx(value * scale), (
                 f"{grad_name}.{stat}"
             )
 
@@ -372,6 +379,7 @@ def test_regenerate_golden():
             "tests/unit/models/test_loss_head.py -k regenerate`"
         ),
         "torch_version": torch.__version__,
+        "loss_reduction": "sum",
         "cases": {name: _fingerprint(cfg) for name, cfg in sorted(CASES.items())},
     }
     GOLDEN_PATH.write_text(json.dumps(payload, indent=2) + "\n")

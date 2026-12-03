@@ -239,6 +239,7 @@ class TrainerConfig(NamedTuple):
     gradient_checkpointing: bool = False
     max_steps: int | None = None
     gradient_accumulation_steps: int = 1
+    total_seq_len: int = 8192
 
 
 def _optimizer_steps_per_epoch(num_batches: int, accum: int) -> int:
@@ -318,6 +319,8 @@ class Trainer:
         self.train_loader = train_loader
         self.val_loader = val_loader
 
+        if config.total_seq_len < 1:
+            raise ValueError(f"total_seq_len must be >= 1, got {config.total_seq_len}.")
         accum = config.gradient_accumulation_steps
         if accum < 1:
             raise ValueError(f"gradient_accumulation_steps must be >= 1, got {accum}.")
@@ -702,6 +705,7 @@ class Trainer:
 
         train_loader = self.train_loader
         accum = self.config.gradient_accumulation_steps
+        loss_denominator = self.config.total_seq_len * accum
         opt_steps_per_epoch = _optimizer_steps_per_epoch(num_steps, accum)
         # Sub-epoch checkpoint cadence is measured in optimizer steps so it aligns
         # with accumulation-window boundaries (microbatch counts would rarely match).
@@ -769,7 +773,9 @@ class Trainer:
                         **gpu_batch, **(self.config.train_call_kwargs or {})
                     )
                 timer.mark("fwd")
-                (loss / accum).backward()
+                # Scale loss down for numerical stability
+                # Note: FSDP/DDP will take mean of grads during backward
+                (loss / loss_denominator).backward()
 
             timer.mark("backward")
             # pre_clip remains separate so token counting and metric aggregation

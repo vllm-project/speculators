@@ -61,7 +61,7 @@ def compute_metrics(
         )
 
     metrics: dict[str, Any] = {
-        "loss_sum": out.loss_sum,
+        "loss_sum": out.loss.detach(),
         "loss_total": out.token_count,
         "full_acc_sum": correct_per_pos.sum(),
         "full_acc_total": total_per_pos.sum(),

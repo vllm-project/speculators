@@ -628,6 +628,7 @@ def run_benchmark(bench_args, train_args) -> dict:
         log_freq=1,
         fsdp_shard=train_args.fsdp_shard,
         max_steps=total_steps,
+        total_seq_len=train_args.total_seq_len,
     )
 
     # --- Construct Trainer (handles GPU placement, DDP, optimizer) ---

@@ -60,3 +60,29 @@ def test_compound_loss_chunks_eager_metrics(monkeypatch, chunk_rows):
         torch.autograd.grad(output.loss, logits),
         torch.autograd.grad(baseline.loss, logits),
     )
+
+
+def test_training_loss_weights_tokens_equally_across_microbatches():
+    config = resolve_loss_config("kl_div", implementation="eager")
+    capacity = 4
+    mask = torch.tensor(
+        [[True, False, False, False], [True, True, True, False], [False] * 4]
+    )
+    logits = torch.zeros(3, capacity, 2, requires_grad=True)
+    targets = torch.tensor([1.0, -1.0]).expand_as(logits)
+    positions = torch.zeros(1, capacity, dtype=torch.long)
+    denominator = capacity * len(mask)
+    for i in range(len(mask)):
+        out = compound_loss(
+            logits[i : i + 1],
+            targets[i : i + 1],
+            mask[i : i + 1],
+            positions,
+            loss_config=config,
+        )
+        (out.loss / denominator).backward()
+
+    expected = (logits[0, 0].softmax(-1) - targets[0, 0].softmax(-1)) / denominator
+    assert logits.grad is not None
+    torch.testing.assert_close(logits.grad[mask], expected.expand_as(logits.grad[mask]))
+    assert logits.grad[~mask].count_nonzero() == 0
