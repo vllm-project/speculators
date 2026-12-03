@@ -51,6 +51,7 @@ def test_dneo_protocol_ids():
     # the reference release's Qwen3-4B layers: the inputs of layers 0, 17..35
     assert dneo_target_layer_ids(36, 7) == [0, 17, 21, 24, 28, 31, 35]
     assert dneo_target_layer_ids(36, 6) == [0, 17, 22, 26, 30, 35]
+    assert dneo_target_layer_ids(36, 2) == [0, 35]  # the last layer, not the middle
     ids = dneo_target_layer_ids(93, 6)
     assert ids[0] == 0
     assert ids[1] == 45
