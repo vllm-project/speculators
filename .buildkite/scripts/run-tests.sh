@@ -127,8 +127,9 @@ if command -v buildkite-agent &>/dev/null; then
     STYLE="error"
     ICON="❌"
   fi
-  buildkite-agent annotate --style "${STYLE}" --context "test-results-${TEST_TYPE}" <<EOF || true
-${ICON} **${TEST_TYPE} tests** — exit code ${PYTEST_EXIT} (setup ${SETUP_ELAPSED}s, total ${TOTAL_ELAPSED}s)
+  JOB_ID="${BUILDKITE_JOB_ID:-local}"
+  buildkite-agent annotate --style "${STYLE}" --context "test-results-${JOB_ID}" <<EOF || true
+${ICON} **${TEST_TYPE} tests** (py${PYTHON_VERSION}) — exit code ${PYTEST_EXIT} (setup ${SETUP_ELAPSED}s, total ${TOTAL_ELAPSED}s)
 EOF
 fi
 
