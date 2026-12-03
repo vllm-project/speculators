@@ -96,6 +96,7 @@ def create_prefix_only_mask_mod(
     anchor_positions: torch.Tensor,
     block_size: int,
     sliding_window: int | None = None,
+    memory_blocks: torch.Tensor | None = None,
 ):
     """Flex-attention mask mod for prefix-only attention.
 
@@ -104,9 +105,13 @@ def create_prefix_only_mask_mod(
     ``sliding_window`` if given, and to its own block's first slot (the anchor
     token), as the reference release does; never to the other draft positions.
 
-    KV holds ``[context | one anchor slot per block]``, so
-    ``kv_len == total_seq_len + num_anchors``. Every row sees at least its anchor
-    slot, so none is empty.
+    With rejection memory, ``memory_blocks[m]`` is the block that memory row ``m``
+    belongs to (-1: none): block ``j`` also attends to its own memory rows, the
+    verifier's features at the previous round's rejected positions.
+
+    KV holds ``[context | memory | one anchor slot per block]``, so
+    ``kv_len == total_seq_len + num_memory + num_anchors``. Every row sees at
+    least its anchor slot, so none is empty.
 
     Returns:
         mask_mod, q_len, kv_len
@@ -121,10 +126,19 @@ def create_prefix_only_mask_mod(
     num_anchors = anchor_positions.numel()
     q_len = num_anchors * block_size
     query_anchor_positions = torch.repeat_interleave(anchor_positions, block_size)
+    if memory_blocks is None:
+        memory_blocks = torch.empty(0, dtype=torch.long, device=document_ids.device)
+    memory_blocks = memory_blocks.to(device=document_ids.device, dtype=torch.long)
+    num_memory = memory_blocks.numel()
+    memory_start = total_seq_len
+    anchors_start = total_seq_len + num_memory
+    # a padded lookup: index 0 when there is no memory
+    memory_lookup = torch.cat([memory_blocks, memory_blocks.new_full((1,), -1)])
 
     def prefix_mod(_b, _h, q_idx, kv_idx):
         q_anchor = query_anchor_positions[q_idx]
-        is_context = kv_idx < total_seq_len
+        q_block = q_idx // block_size
+        is_context = kv_idx < memory_start
         context_idx = torch.where(is_context, kv_idx, 0)
         q_doc = document_ids[q_anchor]
         same_doc = (q_doc == document_ids[context_idx]) & (q_doc != -1)
@@ -132,10 +146,13 @@ def create_prefix_only_mask_mod(
         if sliding_window is not None:
             query_position = q_anchor + q_idx % block_size
             visible = visible & (kv_idx > query_position - sliding_window)
-        own_anchor = kv_idx - total_seq_len == q_idx // block_size
-        return visible | own_anchor
+        is_memory = (kv_idx >= memory_start) & (kv_idx < anchors_start)
+        memory_idx = torch.where(is_memory, kv_idx - memory_start, num_memory)
+        own_memory = is_memory & (memory_lookup[memory_idx] == q_block)
+        own_anchor = (kv_idx >= anchors_start) & (kv_idx - anchors_start == q_block)
+        return visible | own_memory | own_anchor
 
-    return prefix_mod, q_len, total_seq_len + num_anchors
+    return prefix_mod, q_len, anchors_start + num_anchors
 
 
 class Qwen3DNeoAttention(Qwen3DFlashAttention):
@@ -293,6 +310,28 @@ class DNeoCausalHead(nn.Module):
         )
         a, b = self._scales(prev_token_ids.shape[-1], prev.dtype)
         return a * prev + b * context.to(prev.dtype)
+
+    def step_latent(
+        self,
+        prev_token_ids: torch.Tensor,  # [N]
+        hidden_states: torch.Tensor,  # [N, hidden]
+        slot: int,
+    ) -> torch.Tensor:
+        """One slot's latent code ``[N, rank]``: ``latent`` at a single slot, for
+        drafting left to right."""
+        prev = self.markov_w1(prev_token_ids.long())
+        projected = self.hidden_projection(hidden_states).to(prev.dtype)
+        interaction = self.predecessor_codebook(prev_token_ids.long()) * projected
+        context = self.latent_projection(
+            interaction.to(self.latent_projection.weight.dtype)
+        ).to(prev.dtype)
+        a = self.markov_scale[slot].to(prev.dtype)
+        b = self.context_scale[slot].to(prev.dtype)
+        return a * prev + b * context
+
+    def base_scale(self, slot: int) -> torch.Tensor:
+        """``a + b`` at a slot: the base logits' weight."""
+        return self.markov_scale[slot] + self.context_scale[slot]
 
     def forward(
         self,

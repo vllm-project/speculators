@@ -34,6 +34,14 @@ class DNeoSpeculatorConfig(DFlashSpeculatorConfig):
             "head carry the in-block dependencies."
         ),
     )
+    rejection_memory: bool = Field(
+        default=False,
+        description=(
+            "Whether the drafter attends, K/V only, to the verifier's features at the "
+            "previous round's rejected positions (trained with --simulated-memory); "
+            "read by inference runtimes to serve it."
+        ),
+    )
     conv_kernel_size: int = Field(
         default=2,
         ge=1,

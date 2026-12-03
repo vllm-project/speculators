@@ -96,6 +96,27 @@ def test_prefix_only_mask_has_no_empty_rows():
     assert allowed[4].nonzero().flatten().tolist() == [4, 5, 10]
 
 
+def test_prefix_only_mask_gives_each_block_its_own_memory():
+    document_ids = torch.tensor([0] * 8)
+    anchors = torch.tensor([3, 6])
+    # memory rows 0, 1 belong to block 0, row 2 to block 1, row 3 to none
+    memory_blocks = torch.tensor([0, 0, 1, -1])
+    mask_mod, q_len, kv_len = create_prefix_only_mask_mod(
+        document_ids, 8, anchors, block_size=2, memory_blocks=memory_blocks
+    )
+    # keys: 8 context positions, 4 memory rows, 2 anchor slots
+    assert (q_len, kv_len) == (4, 14)
+    allowed = mask_mod(0, 0, torch.arange(q_len)[:, None], torch.arange(kv_len)[None])
+    expected = torch.zeros(4, 14, dtype=torch.bool)
+    expected[0:2, 0:3] = True  # block 0: context before position 3
+    expected[2:4, 0:6] = True  # block 1: context before position 6
+    expected[0:2, 8:10] = True  # block 0's memory rows
+    expected[2:4, 10] = True  # block 1's memory row
+    expected[0:2, 12] = True  # anchor slots
+    expected[2:4, 13] = True
+    assert torch.equal(allowed, expected)
+
+
 def test_prefix_only_attention_equals_dflash_attention_seeing_only_anchor_slots():
     torch.manual_seed(0)
     config = _transformer_config()
@@ -471,3 +492,113 @@ def test_load_verifier_weights_rejects_missing_norms(monkeypatch):
     )
     with pytest.raises(ValueError, match=r"layers\.2\.input_layernorm"):
         model.load_verifier_weights()
+
+
+def test_cpu_forward_backward_with_rejection_memory():
+    torch.manual_seed(0)
+    model = _fake_verifier_weights(DNeoDraftModel(_tiny_config()))
+    inputs = _inputs(model, "cpu", torch.float32, documents=1)
+    hidden_size = model.config.transformer_layer_config.hidden_size
+    # two served blocks, anchored at 9 and 17, with 3 and 2 rejected rows
+    memory_anchors = torch.tensor([9, 9, 9, 17, 17])
+    memory_positions = torch.tensor([[9, 10, 11, 17, 18]])
+    memory = torch.randn(1, 5, 3 * hidden_size, requires_grad=True)
+    _, loss, _ = model(
+        **inputs,
+        max_anchors=8,
+        loss_config=resolve_loss_config("kl_div", "eager"),
+        memory_hidden_states=memory,
+        memory_positions=memory_positions,
+        memory_anchors=memory_anchors,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    # the memory's features reach the loss
+    assert memory.grad is not None
+    assert torch.count_nonzero(memory.grad)
+    assert model._memory is None
+
+
+def _eval_model():
+    torch.manual_seed(0)
+    model = _fake_verifier_weights(DNeoDraftModel(_tiny_config()))
+    with torch.no_grad():
+        model.causal_head.context_scale.normal_()  # both head terms on
+    return model.eval()
+
+
+def test_causal_head_steps_are_forward_at_one_slot():
+    head = _eval_model().causal_head
+    n, b, h, v = 5, 4, 16, 64
+    prev = torch.randint(0, v, (n, b))
+    hidden, base = torch.randn(n, b, h), torch.randn(n, b, v)
+    full = head(prev, hidden, base)
+    for k in range(b):
+        latent = head.step_latent(prev[:, k], hidden[:, k], k)
+        step = head.base_scale(k) * base[:, k] + head.markov_w2(latent)
+        torch.testing.assert_close(step, full[:, k])
+
+
+def test_greedy_drafts_are_the_causal_heads_own_argmax_chain():
+    model = _eval_model()
+    inputs = _inputs(model, "cpu", torch.float32, seq_len=32)
+    args = [
+        inputs[k]
+        for k in (
+            "hidden_states",
+            "input_ids",
+            "loss_mask",
+            "document_ids",
+        )
+    ]
+    drafted, drafts = model.greedy_drafts(*args, torch.tensor([5, 11, 20]))
+    assert drafted.tolist() == [5, 11, 20]
+    b = model.block_size
+    assert drafts.shape == (3, b - 1)
+    # with the rollout continuing as the drafts, teacher forcing (training's
+    # previous tokens) sees the same tokens: its argmax is the drafts again
+    ids = inputs["input_ids"].clone()
+    for a, d in zip(drafted.tolist(), drafts, strict=True):
+        ids[0, a + 1 : a + b] = d
+    with torch.no_grad():
+        model._forced_anchors = drafted
+        backbone_inputs, layout = model.prepare_backbone_inputs(
+            args[0], ids, *args[2:], max_anchors=3
+        )
+        model._forced_anchors = None
+        hidden = model.backbone(*backbone_inputs)
+        logits, idx = model.lm_head(hidden), layout.block_positions
+        corrected = model.causal_head(
+            layout.predecessor_ids(ids),
+            hidden.view(3, b, -1),
+            logits.view(3, b, -1),
+        )
+    by_anchor = dict(
+        zip(idx.view(3, b)[:, 0].tolist(), corrected.argmax(-1)[:, 1:], strict=True)
+    )
+    for a, d in zip(drafted.tolist(), drafts, strict=True):
+        assert torch.equal(by_anchor[a], d)
+
+
+def test_greedy_drafts_of_a_few_anchors_use_a_full_chunk():
+    model = _eval_model()
+    inputs = _inputs(model, "cpu", torch.float32, seq_len=32)
+    args = [
+        inputs[k]
+        for k in (
+            "hidden_states",
+            "input_ids",
+            "loss_mask",
+            "document_ids",
+        )
+    ]
+    full_anchors, full = model.greedy_drafts(*args, torch.tensor([5, 11, 20]), chunk=3)
+    # one anchor in a chunk of 8: filler anchors, only the requested one back
+    one_anchor, one = model.greedy_drafts(*args, torch.tensor([11]), chunk=8)
+    assert one_anchor.tolist() == [11]
+    torch.testing.assert_close(one[0], full[full_anchors.tolist().index(11)])
+
+
+def test_rejection_memory_is_a_config_field():
+    assert _tiny_config(rejection_memory=True).to_dict()["rejection_memory"] is True
+    assert _tiny_config().to_dict()["rejection_memory"] is False
