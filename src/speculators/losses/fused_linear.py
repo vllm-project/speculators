@@ -26,6 +26,13 @@ Gradients, two modes:
 Logit tiles are in the input dtype (bf16 in training, like materialized
 logits).
 
+**Shared head** (``target_weight is weight``, as in full-vocab DFlash): with
+a distribution term the draft tile is the delta ``(hidden - verifier_hidden)
+@ W.T`` and the kernels add the target tile in fp32. The delta's rounding
+scales with the small delta instead of the logits, so the draft-target
+difference that KL / TV gradients depend on is near-exact, at the GEMM
+count and tile bytes of the plain path.
+
 The per-row loss contract is unchanged: unreduced per-term losses, a per-row
 ``grad_output`` per term, so masking, decay, D-PACE and term weights stay in
 ``losses.utils``. The chunk loops are ``torch.library.custom_op``s, opaque to
@@ -82,12 +89,14 @@ def chunk_rows_for(
 
 
 def _project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``hidden @ weight.T``.
+    """``hidden @ weight.T`` with ``hidden`` in ``weight``'s dtype (the delta form
+    passes an fp32 difference).
 
     Autocast is disabled: forward and a backward recompute must produce
     bit-identical logits from the operands as given (the wrapper casts them
     for autocast), or saved statistics would not match recomputed logits.
     """
+    hidden = hidden.to(weight.dtype)
     with torch.autocast(hidden.device.type, enabled=False):
         return hidden @ weight.t()
 
@@ -114,15 +123,29 @@ def _grad_term_names(grad_terms: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _target_chunk(targets, target_weight, start, end):
-    """Target logits for rows ``start:end``: a slice of the materialized
-    logits, or computed from the verifier hidden states."""
+def _logit_tiles(
+    hidden, targets, weight, target_weight, start, end, delta, need_targets
+):
+    """Draft and target logit tiles for rows ``start:end``.
+
+    Targets are a slice of the materialized logits or computed from the
+    verifier hidden states. With ``delta`` the draft tile is
+    ``(hidden - verifier_hidden) @ weight.T``, the difference taken exactly
+    and rounded once to the operand dtype.
+    """
+    rows = hidden[start:end]
+    if delta:
+        acc = torch.promote_types(torch.float32, rows.dtype)
+        rows = rows.to(acc) - targets[start:end].to(acc)
+    z = _project(rows, weight)
+    if not (delta or need_targets):
+        return z, targets[:0]
     rows = targets[start:end]
-    return rows if target_weight is None else _project(rows, target_weight)
+    return z, rows if target_weight is None else _project(rows, target_weight)
 
 
 def _forward_deferred_chunk(
-    z, chunk_targets, weight, terms, grad_terms, losses, argmax, jac, start, end
+    z, chunk_targets, weight, terms, grad_terms, losses, argmax, jac, start, end, delta
 ):
     """Losses, argmaxes and ``jac[:, start:end]`` for one chunk."""
     names = _grad_term_names(grad_terms)
@@ -148,6 +171,7 @@ def _forward_deferred_chunk(
         DZ_JSD=slot.get("jsd", 0),
         DZ_CE=slot.get("ce", 0),
         DZ_TV=slot.get("tv", 0),
+        DELTA=delta,
     )
     for k in range(len(names)):
         jac[k, start:end] = _contract(dz[k], weight)
@@ -163,6 +187,7 @@ def _fused_linear_fwd(
     grad_terms: int,
     chunk_rows: int,
     deferred: bool,
+    delta: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Losses ``[N_TERMS, N]``, argmax ``[2, N]``, stats ``[N_STATS, N]``, jac.
 
@@ -172,6 +197,7 @@ def _fused_linear_fwd(
     differentiated term, slot order) and stats are unused; otherwise ``jac``
     is empty and stats feed the recompute backward. Slots of terms outside
     ``terms`` are zero.
+    ``delta`` (shared head) requires ``target_weight is weight``.
     """
     rows, vocab = hidden.shape[0], weight.shape[0]
     dtype = torch.float32
@@ -181,8 +207,16 @@ def _fused_linear_fwd(
     n_jac = len(_grad_term_names(grad_terms)) if deferred else 0
     jac = hidden.new_empty((n_jac, rows if n_jac else 0, hidden.shape[1]))
     for start, end in _chunks(rows, chunk_rows):
-        z = _project(hidden[start:end], weight)
-        chunk_targets = _target_chunk(targets, target_weight, start, end)
+        z, chunk_targets = _logit_tiles(
+            hidden,
+            targets,
+            weight,
+            target_weight,
+            start,
+            end,
+            delta,
+            need_targets=True,
+        )
         if deferred:
             _forward_deferred_chunk(
                 z,
@@ -195,6 +229,7 @@ def _fused_linear_fwd(
                 jac,
                 start,
                 end,
+                delta,
             )
         else:
             fused.loss_forward_kernel[(end - start,)](
@@ -208,6 +243,7 @@ def _fused_linear_fwd(
                 stats.stride(0),
                 vocab,
                 TERMS=terms,
+                DELTA=delta,
             )
         # Release the tiles before the next chunk allocates its own.
         del z, chunk_targets
@@ -224,8 +260,9 @@ def _(
     grad_terms,
     chunk_rows,
     deferred,
+    delta,
 ):
-    del weight, targets, target_weight, terms, chunk_rows
+    del weight, targets, target_weight, terms, chunk_rows, delta
     rows = hidden.shape[0]
     dtype = torch.float32
     n_jac = len(_grad_term_names(grad_terms)) if deferred else 0
@@ -247,19 +284,25 @@ def _fused_linear_bwd(
     stats: torch.Tensor,
     grad_terms: int,
     chunk_rows: int,
+    delta: bool,
 ) -> torch.Tensor:
     """Recompute backward: per chunk, recompute the logits, form ``dz``,
     write ``dz @ weight``. Target logits are only needed for distribution
-    terms; CE reads its cached target argmax from ``stats``."""
+    terms and the delta form; CE reads its cached target argmax from
+    ``stats``."""
     rows, vocab = hidden.shape[0], weight.shape[0]
     needs_targets = bool(grad_terms & fused.DIST_MASK)
     d_hidden = torch.empty_like(hidden)
     for start, end in _chunks(rows, chunk_rows):
-        z = _project(hidden[start:end], weight)
-        chunk_targets = (
-            _target_chunk(targets, target_weight, start, end)
-            if needs_targets
-            else targets[:0]
+        z, chunk_targets = _logit_tiles(
+            hidden,
+            targets,
+            weight,
+            target_weight,
+            start,
+            end,
+            delta,
+            needs_targets,
         )
         dz = torch.empty((end - start, vocab), device=z.device, dtype=hidden.dtype)
         fused.loss_backward_kernel[(end - start,)](
@@ -272,6 +315,7 @@ def _fused_linear_bwd(
             stats.stride(0),
             vocab,
             TERMS=grad_terms,
+            DELTA=delta,
         )
         del z, chunk_targets
         with torch.autocast(hidden.device.type, enabled=False):
@@ -318,12 +362,14 @@ def _setup_context(ctx, inputs, output):
         grad_terms,
         chunk_rows,
         deferred,
+        delta,
     ) = inputs
     _, argmax, stats, jac = output
     ctx.mark_non_differentiable(argmax, stats, jac)
     ctx.grad_terms = grad_terms
     ctx.chunk_rows = chunk_rows
     ctx.deferred = deferred
+    ctx.delta = delta
     if deferred:
         # Everything backward needs is already contracted into jac.
         ctx.grad_slots = [fused.TERM_SLOTS[n] for n in _grad_term_names(grad_terms)]
@@ -331,8 +377,9 @@ def _setup_context(ctx, inputs, output):
         ctx.save_for_backward(jac)
         return
     # Backward reads the targets only for distribution terms; a CE-only loss
-    # releases them after forward (CE caches the target argmax in stats).
-    if not grad_terms & fused.DIST_MASK:
+    # releases them after forward (CE caches the target argmax in stats),
+    # unless the delta form rebuilds the draft logits from them.
+    if not delta and not grad_terms & fused.DIST_MASK:
         targets = targets.new_empty((0, targets.shape[-1]))
         target_weight = None
     ctx.save_for_backward(hidden, weight, targets, target_weight, stats)
@@ -356,8 +403,9 @@ def _backward(ctx, grad_losses, _grad_argmax, _grad_stats, _grad_jac):
             stats,
             ctx.grad_terms,
             ctx.chunk_rows,
+            ctx.delta,
         )
-    return d_hidden, None, None, None, None, None, None, None
+    return d_hidden, None, None, None, None, None, None, None, None
 
 
 _fused_linear_fwd.register_autograd(_backward, setup_context=_setup_context)
@@ -388,13 +436,14 @@ def _prepare_inputs(hidden, weight, targets, target_weight):
     if torch.is_autocast_enabled(device_type):
         # The operands autocast would give lm_head (the same bf16 weight copy);
         # the ops run with autocast off, so forward and a backward recompute
-        # see identical logits.
+        # see identical logits. A shared head is cast once.
         compute_dtype = torch.get_autocast_dtype(device_type)
+        shared = target_weight is weight
         flat_hidden = flat_hidden.to(compute_dtype)
         weight = weight.to(compute_dtype)
         if target_weight is not None:
             flat_targets = flat_targets.to(compute_dtype)
-            target_weight = target_weight.to(compute_dtype)
+            target_weight = weight if shared else target_weight.to(compute_dtype)
     elif weight.dtype != flat_hidden.dtype:
         raise ValueError(
             f"hidden ({flat_hidden.dtype}) and weight ({weight.dtype}) dtypes "
@@ -451,6 +500,8 @@ def fused_linear_compound(
             (default 4096).
         target_weight: ``[V, H_t]`` frozen verifier ``lm_head`` weight; the
             target logits are then computed per chunk, never materialized.
+            Pass ``weight`` itself when the heads are the same (shared head,
+            see the module docstring).
         grad_mode: ``"deferred"``, ``"recompute"`` or ``"auto"`` (deferred
             for at most two differentiated terms). Without a backward pass
             (no grad) only the losses are computed.
@@ -478,6 +529,10 @@ def fused_linear_compound(
         grad_mode == "deferred"
         or (grad_mode == "auto" and len(loss_terms) <= _MAX_DEFERRED_TERMS)
     )
+    all_terms = grad_mask | fused.terms_mask(metric_terms)
+    # The delta form pays off only against a target distribution: CE's
+    # gradient has no target probabilities to cancel the rounding.
+    delta = target_weight is weight and bool(all_terms & fused.DIST_MASK)
     if chunk_rows is None:
         chunk_rows = chunk_rows_for(
             vocab,
@@ -491,10 +546,11 @@ def fused_linear_compound(
         weight,
         flat_targets,
         target_weight,
-        grad_mask | fused.terms_mask(metric_terms),
+        all_terms,
         grad_mask if needs_grad else 0,
         chunk_rows,
         deferred,
+        delta,
     )
     terms = {t: losses[fused.TERM_SLOTS[t]].view(lead) for t in loss_terms}
     return fused.FusedOutputs(
