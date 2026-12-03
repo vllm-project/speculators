@@ -262,7 +262,7 @@ class CompoundLossOutput:
     loss_sum: torch.Tensor
     """Detached weighted sum of all eligible positions."""
     term_loss_sums: dict[str, torch.Tensor]
-    """Detached unweighted sums keyed by term name with a _loss suffix."""
+    """Detached unweighted sums keyed by term name, with a _loss suffix."""
     token_count: torch.Tensor
     """Exact eligible-token count shared by all terms."""
 
