@@ -44,6 +44,12 @@ DFlash plus a Markov logit-bias head and a per-position confidence head. ([detai
 
 ///
 
+/// tab | LiLiCorr
+
+DFlash plus a candidate-lattice reranker that rescores per-slot top-k candidates jointly. ([details](../algorithms/lilicorr.md))
+
+///
+
 /// tab | MTP
 
 Finetunes the verifier's own multi-token prediction head instead of training a draft from scratch. Needs a verifier with native MTP layers. ([details](../algorithms/mtp.md))
