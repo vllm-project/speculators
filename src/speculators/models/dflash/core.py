@@ -337,7 +337,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
             "fused_linear": fused_linear,
-            "fused_linear_logits": kwargs.get("fused_linear_logits", "input"),
         }
         return dict(shared), dict(shared)
 
@@ -542,7 +541,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         materialize_logits: bool = True,
         *,
         fused_linear: bool = False,
-        fused_linear_logits: str = "input",
         correction_kwargs=None,
         loss_kwargs=None,
         **backbone_kwargs,
@@ -574,7 +572,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             layout,
             correction,
             fused_linear=fused_linear,
-            fused_linear_logits=fused_linear_logits,
             loss_config=loss_config,
             gamma=gamma,
             per_position_loss_weight=per_position_loss_weight,
@@ -595,7 +592,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         correction,  # noqa: ARG002 - plain DFlash has no correction output
         *,
         fused_linear: bool = False,
-        fused_linear_logits: str = "input",
         loss_config: LossConfig | None,
         gamma: float,
         per_position_loss_weight: str,
@@ -618,10 +614,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
                 layout.loss_mask,
                 self.block_size,
                 target_weight=self.verifier_lm_head.weight,
-                logits_dtype=fused_linear_logits,
-                # layout.loss_mask masks slot 0 when not sampling from the
-                # anchor, so those rows need not be projected at all.
-                skip_anchor_rows=True,
                 **metric_kwargs,
             )
 

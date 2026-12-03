@@ -184,9 +184,9 @@ def test_never_materializes_draft_logits():
     )
     materialized = _loss_head_peak(lambda x: _materialized(x @ w.T, t, names), h, names)
     assert materialized >= 2 * nv_bytes  # draft logits + grad_in
-    # One fp32 logits tile + one bf16 dz tile, plus d hidden and per-row
-    # outputs (~18 MiB here); no [N, V] tensor. Measured 112 MiB on MI355X.
-    chunk_scratch = chunk * 32000 * (4 + 2)
+    # One bf16 logits tile + one bf16 dz tile, plus d hidden and per-row
+    # outputs (~18 MiB here); no [N, V] tensor.
+    chunk_scratch = chunk * 32000 * (2 + 2)
     assert linear < 1.1 * chunk_scratch + 32 * 1024**2
 
 
@@ -212,7 +212,7 @@ def _opcheck_args(device, dtype, recompute_targets, deferred=False):
         t = torch.randn(13, 6, device=device, dtype=dtype)
         target_weight = torch.randn(40, 6, device=device, dtype=dtype)
     _, _, stats, _ = torch.ops.speculators.fused_linear_loss_fwd(
-        h, w, t, target_weight, ALL_TERMS, ALL_TERMS, 5, False, False
+        h, w, t, target_weight, ALL_TERMS, ALL_TERMS, 5, False
     )
     grad = torch.randn(5, 13, device=device, dtype=stats.dtype)
     fwd = (
@@ -224,9 +224,8 @@ def _opcheck_args(device, dtype, recompute_targets, deferred=False):
         DEFERRED_TERMS if deferred else ALL_TERMS,
         5,
         deferred,
-        False,
     )
-    bwd = (grad, h, w, t, target_weight, stats, ALL_TERMS, 5, False)
+    bwd = (grad, h, w, t, target_weight, stats, ALL_TERMS, 5)
     return fwd, bwd
 
 
@@ -433,8 +432,7 @@ def test_mismatched_dtypes_without_autocast_raise():
 
 @requires_accelerator
 @pytest.mark.parametrize("compiled", [False, True])
-@pytest.mark.parametrize("logits_dtype", ["input", "float32"])
-def test_autocast_uses_one_operand_dtype_in_both_directions(compiled, logits_dtype):
+def test_autocast_uses_one_operand_dtype_in_both_directions(compiled):
     """The trainer runs under autocast(bf16) with fp32 params (DDP). Forward
     and the backward recompute (forced here: auto picks deferred for two
     terms) must see the same bf16 operands; result is
@@ -452,7 +450,6 @@ def test_autocast_uses_one_operand_dtype_in_both_directions(compiled, logits_dty
                 names,
                 chunk_rows=64,
                 grad_mode="recompute",
-                logits_dtype=logits_dtype,
             )
 
     fn = (
@@ -469,7 +466,6 @@ def test_autocast_uses_one_operand_dtype_in_both_directions(compiled, logits_dty
             names,
             chunk_rows=64,
             grad_mode="recompute",
-            logits_dtype=logits_dtype,
         ),
         h,
         names,

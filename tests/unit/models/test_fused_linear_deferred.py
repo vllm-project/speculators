@@ -1,4 +1,4 @@
-"""Deferred gradients, skipped rows and logit-tile dtype in fused_linear.
+"""Deferred gradients in fused_linear.
 
 Deferred mode computes each differentiated term's unit-weight
 ``d loss / d hidden`` (``jac``) in forward and finishes backward as a per-row
@@ -66,10 +66,6 @@ def test_option_validation():
     h, w, vh, tw = _inputs(8, 4, 3, 10, torch.float32, "cpu")
     with pytest.raises(ValueError, match="grad_mode"):
         fl.fused_linear_compound(h, w, vh, ("kl_div",), target_weight=tw, grad_mode="x")
-    with pytest.raises(ValueError, match="logits_dtype"):
-        fl.fused_linear_compound(
-            h, w, vh, ("kl_div",), target_weight=tw, logits_dtype="bf16"
-        )
 
 
 @pytest.mark.parametrize(
@@ -87,36 +83,6 @@ def test_chunk_rows_capped_at_2048(rows, expected, monkeypatch):
 # ---------------------------------------------------------------------------
 # GPU (Triton loss_grad_kernel)
 # ---------------------------------------------------------------------------
-
-
-@requires_accelerator
-@pytest.mark.parametrize("grad_mode", ["deferred", "recompute"])
-def test_skipped_rows_are_fully_masked(grad_mode):
-    """``rows`` computes only the listed rows; the rest report 0 and get no
-    gradient, and computed rows equal the full computation."""
-    h, w, vh, tw = _inputs(16, 6, 5, 17, torch.float32, DEVICE, seed=4)
-    names = ("kl_div", "ce")
-    keep = torch.tensor([1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15], device=DEVICE)
-    skipped = torch.tensor([0, 4, 8, 12], device=DEVICE)
-    common = {"target_weight": tw, "grad_mode": grad_mode, "chunk_rows": 5}
-    out, grad = _run(
-        lambda x: fl.fused_linear_compound(x, w, vh, names, rows=keep, **common),
-        h,
-        names,
-    )
-    full, full_grad = _run(
-        lambda x: fl.fused_linear_compound(x, w, vh, names, **common), h, names
-    )
-    for name in names:
-        assert torch.count_nonzero(out.losses[name][skipped]) == 0
-        torch.testing.assert_close(
-            out.losses[name][keep], full.losses[name][keep], rtol=1e-5, atol=1e-5
-        )
-    assert torch.count_nonzero(out.pred_ids[skipped]) == 0
-    assert torch.equal(out.pred_ids[keep], full.pred_ids[keep])
-    assert torch.count_nonzero(grad[skipped]) == 0
-    # _run weights rows by (row % 3); the kept rows' gradients are unchanged
-    torch.testing.assert_close(grad[keep], full_grad[keep], rtol=1e-4, atol=1e-6)
 
 
 @requires_accelerator
@@ -287,7 +253,6 @@ def test_dflash_dpace_metrics_deferred_equal_recompute():
             per_position_loss_weight="dpace",
             target_weight=tw,
             grad_mode=mode,
-            skip_anchor_rows=True,
             chunk_rows=24,
         )
         loss.backward()
@@ -297,7 +262,7 @@ def test_dflash_dpace_metrics_deferred_equal_recompute():
     for key, value in r[1].items():
         torch.testing.assert_close(d[1][key], value, msg=key)
     torch.testing.assert_close(d[2], r[2], rtol=1e-4, atol=1e-7)
-    assert torch.count_nonzero(d[2][::8]) == 0  # skipped anchor rows
+    assert torch.count_nonzero(d[2][::8]) == 0  # masked anchor rows
 
 
 @requires_cuda

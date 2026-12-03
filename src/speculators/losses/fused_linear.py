@@ -23,9 +23,8 @@ Gradients, two modes:
 - **recompute**: forward computes losses and per-row statistics only;
   backward recomputes each chunk's logits and writes ``dz @ W``.
 
-Logit tiles are in the input dtype by default (bf16 in training, like
-materialized logits); ``logits_dtype="float32"`` takes them in fp32 straight
-from the GEMM accumulator -- more accurate, ~20% slower GEMMs.
+Logit tiles are in the input dtype (bf16 in training, like materialized
+logits).
 
 The per-row loss contract is unchanged: unreduced per-term losses, a per-row
 ``grad_output`` per term, so masking, decay, D-PACE and term weights stay in
@@ -49,13 +48,12 @@ __all__ = ["chunk_rows_for", "fused_linear_compound"]
 # contraction is shape-sensitive -- 1.80-1.91 at 1024, 1792, 2048, 4096,
 # 6144 and 8192 rows but 2.4-3.1 at 1536, 3072, 3584, 3840 and 5120. 2048-row
 # chunks are the fastest for both GEMMs and halve the scratch of 4096, so the
-# budget only lowers the chunk below that (e.g. fp32 tiles at large V).
+# budget only lowers the chunk below that.
 _BUDGET_ENV = "SPECULATORS_FUSED_LINEAR_BUDGET_MIB"
 _DEFAULT_BUDGET_MIB = 4096
 _MIN_CHUNK_ROWS = 64
 _MAX_CHUNK_ROWS = 2048
 GRAD_MODES = ("auto", "deferred", "recompute")
-LOGITS_DTYPES = ("input", "float32")
 # auto picks deferred up to this many differentiated terms: jac costs one
 # [N, H] tensor and one dz @ W GEMM per term in forward.
 _MAX_DEFERRED_TERMS = 2
@@ -66,35 +64,31 @@ def chunk_rows_for(
     dtype: torch.dtype,
     rows: int,
     recompute_targets: bool = False,
-    fp32_logits: bool = False,
     dz_tiles: int = 1,
 ) -> int:
     """Rows per chunk: the largest power of two whose scratch fits the
     budget, capped at ``_MAX_CHUNK_ROWS``; the last chunk takes the remainder.
 
     Per row the loop holds a draft-logits row, a target-logits row when
-    targets are recomputed (both fp32 or input dtype), and ``dz_tiles``
-    input-dtype gradient rows (one per term in deferred mode).
+    targets are recomputed, and ``dz_tiles`` gradient rows (one per term in
+    deferred mode), all in the input dtype.
     """
     budget = int(os.environ.get(_BUDGET_ENV, _DEFAULT_BUDGET_MIB)) * 1024**2
     elem = torch.empty((), dtype=dtype).element_size()
-    tile = 4 if fp32_logits else elem
-    per_row = vocab * (tile * (2 if recompute_targets else 1) + elem * dz_tiles)
+    per_row = vocab * elem * ((2 if recompute_targets else 1) + dz_tiles)
     fit = max(budget // per_row, 1)
     chunk = max(1 << (fit.bit_length() - 1), _MIN_CHUNK_ROWS)
     return min(chunk, _MAX_CHUNK_ROWS, max(rows, 1))
 
 
-def _project(hidden: torch.Tensor, weight: torch.Tensor, fp32: bool) -> torch.Tensor:
-    """``hidden @ weight.T``; fp32 straight from the accumulator if ``fp32``.
+def _project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``hidden @ weight.T``.
 
     Autocast is disabled: forward and a backward recompute must produce
     bit-identical logits from the operands as given (the wrapper casts them
     for autocast), or saved statistics would not match recomputed logits.
     """
     with torch.autocast(hidden.device.type, enabled=False):
-        if fp32 and hidden.dtype in (torch.float16, torch.bfloat16):
-            return torch.mm(hidden, weight.t(), out_dtype=torch.float32)
         return hidden @ weight.t()
 
 
@@ -120,11 +114,11 @@ def _grad_term_names(grad_terms: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _target_chunk(targets, target_weight, start, end, fp32):
+def _target_chunk(targets, target_weight, start, end):
     """Target logits for rows ``start:end``: a slice of the materialized
     logits, or computed from the verifier hidden states."""
     rows = targets[start:end]
-    return rows if target_weight is None else _project(rows, target_weight, fp32)
+    return rows if target_weight is None else _project(rows, target_weight)
 
 
 def _forward_deferred_chunk(
@@ -169,7 +163,6 @@ def _fused_linear_fwd(
     grad_terms: int,
     chunk_rows: int,
     deferred: bool,
-    fp32_logits: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Losses ``[N_TERMS, N]``, argmax ``[2, N]``, stats ``[N_STATS, N]``, jac.
 
@@ -188,8 +181,8 @@ def _fused_linear_fwd(
     n_jac = len(_grad_term_names(grad_terms)) if deferred else 0
     jac = hidden.new_empty((n_jac, rows if n_jac else 0, hidden.shape[1]))
     for start, end in _chunks(rows, chunk_rows):
-        z = _project(hidden[start:end], weight, fp32_logits)
-        chunk_targets = _target_chunk(targets, target_weight, start, end, fp32_logits)
+        z = _project(hidden[start:end], weight)
+        chunk_targets = _target_chunk(targets, target_weight, start, end)
         if deferred:
             _forward_deferred_chunk(
                 z,
@@ -231,9 +224,8 @@ def _(
     grad_terms,
     chunk_rows,
     deferred,
-    fp32_logits,
 ):
-    del weight, targets, target_weight, terms, chunk_rows, fp32_logits
+    del weight, targets, target_weight, terms, chunk_rows
     rows = hidden.shape[0]
     dtype = torch.float32
     n_jac = len(_grad_term_names(grad_terms)) if deferred else 0
@@ -255,7 +247,6 @@ def _fused_linear_bwd(
     stats: torch.Tensor,
     grad_terms: int,
     chunk_rows: int,
-    fp32_logits: bool,
 ) -> torch.Tensor:
     """Recompute backward: per chunk, recompute the logits, form ``dz``,
     write ``dz @ weight``. Target logits are only needed for distribution
@@ -264,9 +255,9 @@ def _fused_linear_bwd(
     needs_targets = bool(grad_terms & fused.DIST_MASK)
     d_hidden = torch.empty_like(hidden)
     for start, end in _chunks(rows, chunk_rows):
-        z = _project(hidden[start:end], weight, fp32_logits)
+        z = _project(hidden[start:end], weight)
         chunk_targets = (
-            _target_chunk(targets, target_weight, start, end, fp32_logits)
+            _target_chunk(targets, target_weight, start, end)
             if needs_targets
             else targets[:0]
         )
@@ -327,14 +318,12 @@ def _setup_context(ctx, inputs, output):
         grad_terms,
         chunk_rows,
         deferred,
-        fp32_logits,
     ) = inputs
     _, argmax, stats, jac = output
     ctx.mark_non_differentiable(argmax, stats, jac)
     ctx.grad_terms = grad_terms
     ctx.chunk_rows = chunk_rows
     ctx.deferred = deferred
-    ctx.fp32_logits = fp32_logits
     if deferred:
         # Everything backward needs is already contracted into jac.
         ctx.grad_slots = [fused.TERM_SLOTS[n] for n in _grad_term_names(grad_terms)]
@@ -367,9 +356,8 @@ def _backward(ctx, grad_losses, _grad_argmax, _grad_stats, _grad_jac):
             stats,
             ctx.grad_terms,
             ctx.chunk_rows,
-            ctx.fp32_logits,
         )
-    return d_hidden, None, None, None, None, None, None, None, None
+    return d_hidden, None, None, None, None, None, None, None
 
 
 _fused_linear_fwd.register_autograd(_backward, setup_context=_setup_context)
@@ -447,8 +435,6 @@ def fused_linear_compound(
     chunk_rows: int | None = None,
     target_weight: torch.Tensor | None = None,
     grad_mode: str = "auto",
-    logits_dtype: str = "input",
-    rows: torch.Tensor | None = None,
 ) -> "fused.FusedOutputs":
     """``fused.fused_compound`` without materializing ``hidden @ weight.T``.
 
@@ -468,32 +454,19 @@ def fused_linear_compound(
         grad_mode: ``"deferred"``, ``"recompute"`` or ``"auto"`` (deferred
             for at most two differentiated terms). Without a backward pass
             (no grad) only the losses are computed.
-        logits_dtype: ``"input"`` (logit tiles in the input dtype, as
-            materialized logits) or ``"float32"`` (fp32 from the GEMM
-            accumulator: more accurate, slower GEMMs).
-        rows: optional 1-D index of distinct rows to compute; every other row is
-            treated as fully masked (zero loss, zero gradient, ids 0). Use it
-            to skip rows that are masked by construction.
 
     Returns:
         ``FusedOutputs`` whose tensors have ``hidden``'s leading shape.
     """
     if grad_mode not in GRAD_MODES:
         raise ValueError(f"grad_mode must be one of {GRAD_MODES}, got {grad_mode!r}")
-    if logits_dtype not in LOGITS_DTYPES:
-        raise ValueError(
-            f"logits_dtype must be one of {LOGITS_DTYPES}, got {logits_dtype!r}"
-        )
     if chunk_rows is not None and chunk_rows < 1:
         raise ValueError(f"chunk_rows must be positive, got {chunk_rows}")
     flat_hidden, weight, flat_targets, target_weight = _prepare_inputs(
         hidden, weight, targets, target_weight
     )
     lead = hidden.shape[:-1]
-    total_rows, vocab = flat_hidden.shape[0], weight.shape[0]
-    if rows is not None:
-        flat_hidden = flat_hidden.index_select(0, rows)
-        flat_targets = flat_targets.index_select(0, rows)
+    vocab = weight.shape[0]
 
     loss_terms = sorted(
         {t for name in names for t in fused.LOSS_TERMS[name]},
@@ -505,14 +478,12 @@ def fused_linear_compound(
         grad_mode == "deferred"
         or (grad_mode == "auto" and len(loss_terms) <= _MAX_DEFERRED_TERMS)
     )
-    fp32_logits = logits_dtype == "float32"
     if chunk_rows is None:
         chunk_rows = chunk_rows_for(
             vocab,
             flat_hidden.dtype,
             flat_hidden.shape[0],
             recompute_targets=target_weight is not None,
-            fp32_logits=fp32_logits,
             dz_tiles=len(loss_terms) if deferred else 1,
         )
     losses, argmax, _, _ = _fused_linear_fwd(
@@ -524,13 +495,7 @@ def fused_linear_compound(
         grad_mask if needs_grad else 0,
         chunk_rows,
         deferred,
-        fp32_logits,
     )
-    if rows is not None:
-        losses = losses.new_zeros((losses.shape[0], total_rows)).index_copy(
-            1, rows, losses
-        )
-        argmax = argmax.new_zeros((2, total_rows)).index_copy(1, rows, argmax)
     terms = {t: losses[fused.TERM_SLOTS[t]].view(lead) for t in loss_terms}
     return fused.FusedOutputs(
         losses={name: fused.compose_loss(name, terms) for name in names},
