@@ -378,6 +378,16 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
         return full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid
 
+    def _encode_context(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The draft layers' context features from the concatenated target hidden
+        states, ``[1, context_len, hidden_size]``."""
+        return self.hidden_norm(self.fc(hidden_states))
+
+    def _context_position_ids(self, position_ids: torch.Tensor) -> torch.Tensor:
+        """Positions of the context ``_encode_context`` returns, ``[1, context_len]``:
+        by default the sequence's own."""
+        return position_ids
+
     def _backbone_forward(
         self,
         hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
@@ -397,6 +407,8 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         device = hidden_states.device
         total_seq_len = hidden_states.shape[1]
         num_anchors = kwargs.pop("max_anchors", 512)
+        compute_targets = kwargs.pop("compute_targets", True)  # False: targets None
+        compute_logits = kwargs.pop("compute_logits", True)  # False: logits None
 
         if position_ids is None:
             position_ids = torch.arange(
@@ -419,14 +431,16 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         noise_embedding = self.embed_tokens(mask_token_ids)
         # shape: [1, num_anchors*block_size, hidden_size]
 
-        fc_output = self.fc(hidden_states)
-        fc_output = self.hidden_norm(fc_output)
-        # shape: [1, total_seq_len, hidden_size]
+        fc_output = self._encode_context(hidden_states)
+        # shape: [1, context_len, hidden_size] (context_len >= total_seq_len)
 
         mask_position_ids = get_base_indices_for_anchored_blocks(
             position_ids[0, anchor_positions], self.block_size
         )
-        position_ids = torch.cat([position_ids, mask_position_ids.unsqueeze(0)], dim=1)
+        position_ids = torch.cat(
+            [self._context_position_ids(position_ids), mask_position_ids.unsqueeze(0)],
+            dim=1,
+        )
         # shape: [1, total_seq_len + num_anchors*block_size]
 
         # the hidden_states shape doesn't match position_ids but doesn't need
@@ -437,8 +451,11 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             anchor_positions, self.block_size
         )  # shape: [num_anchors*block_size]
 
+        targets = None
         with torch.no_grad():
-            if anchored_block_indices.numel() < total_seq_len:
+            if not compute_targets:
+                pass
+            elif anchored_block_indices.numel() < total_seq_len:
                 target_indices = (
                     anchored_block_indices
                     if self.config.sample_from_anchor
@@ -470,7 +487,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             )
 
         hidden = self.norm(noise_embedding)
-        logits = self.lm_head(hidden)
+        logits = self.lm_head(hidden) if compute_logits else None
         # shape: [1, num_anchors*block_size, vocab_size]
 
         aligned_loss_mask = loss_mask.clone()[:, anchored_block_indices]
