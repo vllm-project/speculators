@@ -2,6 +2,9 @@
 requires = ["setuptools >= 82.0.1", "setuptools-git-versioning>=2.0,<3", "packaging"]
 build-backend = "setuptools.build_meta"
 
+[project.entry-points."vllm.general_plugins"]
+hs_connectors = "hs_connectors.vllm_plugin:register"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["*"]

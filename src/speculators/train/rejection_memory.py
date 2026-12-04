@@ -162,19 +162,17 @@ class ExtractedBranchFeatures:
             requests = [self._request(sequence, b) for b in branches]
         results = self.transport.fetch(requests)
         out, timings = [], []
-        for group, (prompt, params), (path, t_resp, t_ready) in zip(
+        for group, (prompt, _), (path, t_resp, t_ready) in zip(
             groups, requests, results, strict=True
         ):
             t0 = time.perf_counter()
-            hidden = self._read(group, prompt, params["dump_from"], Path(path))
+            hidden = self._read(group, prompt, Path(path))
             out += hidden.split([len(b.token_ids) for b in group])
             timings.append((t_resp, t_ready, time.perf_counter() - t0))
         self.timings = timings
         return out
 
-    def _read(
-        self, group: list[Branch], prompt: list[int], dump_from: int, dump: Path
-    ) -> torch.Tensor:
+    def _read(self, group: list[Branch], prompt: list[int], dump: Path) -> torch.Tensor:
         """The dump's rows (the group's branch tokens, in order), checked."""
         try:
             with safe_open(str(dump), "pt") as f:
@@ -184,14 +182,18 @@ class ExtractedBranchFeatures:
             with contextlib.suppress(OSError):
                 dump.unlink()
         expected = [t for b in group for t in b.token_ids]
-        if dump_from and len(token_ids) == len(prompt):  # server ignores dump_from
-            if not self._warned_full_dump:
+        # The dump ends at the prompt's end: exactly the branch rows (dump_from
+        # honored), from a block boundary (SuffixHiddenStatesConnector), or the
+        # whole prompt (dump_from ignored). The branch rows are its tail.
+        if len(token_ids) > len(expected):
+            if len(token_ids) == len(prompt) and not self._warned_full_dump:
                 logger.warning(
                     "the extraction server ignores dump_from and saves whole "
                     "sequences; slicing branch rows client-side (slower)"
                 )
                 self._warned_full_dump = True
-            hidden, token_ids = hidden[dump_from:], token_ids[dump_from:]
+            skip = len(token_ids) - len(expected)
+            hidden, token_ids = hidden[skip:], token_ids[skip:]
         if token_ids != expected or hidden.shape[0] != len(expected):
             raise ValueError(
                 f"branches at {[b.fork for b in group]}: the dump holds "
