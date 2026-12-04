@@ -10,11 +10,15 @@ serve with ``--hf-overrides '{"architectures": ["Qwen3ForBranchPrefill"]}'
 import numpy as np
 import torch
 from torch.nn.attention.flex_attention import and_masks
+from vllm.logger import init_logger
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 from vllm.v1.attention.backends.flex_attention import FlexAttentionMetadata
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 _NO_FORK = np.iinfo(np.int32).max
+_RECOMPILE_LIMIT = 64
+
+logger = init_logger(f"vllm.{__name__}")  # under vLLM's configured logger
 
 
 def _layout(prompt_len: int, branches: list[list[int]]):
@@ -44,7 +48,20 @@ class Qwen3BranchPrefillModelState(DefaultModelState):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.layouts: dict[str, tuple[np.ndarray, ...]] = {}
-        # Fixed shapes and one mask_mod for every batch: FlexAttention compiles once.
+        # FlexAttention compiles once per new shape (query and KV lengths, decode
+        # vs prefill) until dynamo marks the dimension dynamic; past dynamo's
+        # recompile limit (16 in vLLM's engine) it would fall back to the
+        # unfused, dense path. Split masked requests bring more shapes.
+        config = torch._dynamo.config  # noqa: SLF001 (dynamo's documented config)
+        if config.recompile_limit < _RECOMPILE_LIMIT:
+            logger.info(
+                "Branch prefill: dynamo recompile_limit %d -> %d",
+                config.recompile_limit,
+                _RECOMPILE_LIMIT,
+            )
+            config.recompile_limit = _RECOMPILE_LIMIT
+        # Fixed shapes and one mask_mod for every batch: the branch mask adds no
+        # compiles of its own.
         shape = (self.max_num_reqs, self.max_model_len)
         self.fork_of = torch.full(
             shape, _NO_FORK, dtype=torch.int32, device=self.device
