@@ -240,6 +240,20 @@ class _ProcessTransport:
                 future.set_result(result)
 
 
+async def _post(client, url: str, body: dict, attempts: int = 3):
+    """POST, retrying connection errors (a request only adds a dump file)."""
+    import httpx  # noqa: PLC0415
+
+    for attempt in range(attempts):
+        try:
+            return await client.post(url, json=body)
+        except httpx.TransportError:
+            if attempt == attempts - 1:
+                raise
+            await asyncio.sleep(0.05 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 def _exists(*paths: Path) -> bool:
     """Whether any of ``paths`` exists (a plain stat: cheap, never blocks long)."""
     return any(p.exists() for p in paths)
@@ -256,8 +270,13 @@ async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, r
         wait_for_lock_async,
     )
 
+    # Idle connections expire before the server's keep-alive timeout (uvicorn: 5
+    # s), so the pool does not reuse one the server is closing; one that drops
+    # anyway is retried (_post).
     limits = httpx.Limits(
-        max_connections=concurrency, max_keepalive_connections=concurrency
+        max_connections=concurrency,
+        max_keepalive_connections=concurrency,
+        keepalive_expiry=2.0,
     )
     slots = asyncio.Semaphore(concurrency)
     loop = asyncio.get_running_loop()
@@ -266,15 +285,14 @@ async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, r
         async def one(prompt, params):
             async with slots:
                 t0 = time.perf_counter()
-                response = await client.post(
-                    endpoint.rstrip("/") + "/completions",
-                    json={
-                        "model": model,
-                        "prompt": prompt,
-                        "max_tokens": 1,
-                        "kv_transfer_params": params,
-                    },
-                )
+                body = {
+                    "model": model,
+                    "prompt": prompt,
+                    "max_tokens": 1,
+                    "kv_transfer_params": params,
+                }
+                url = endpoint.rstrip("/") + "/completions"
+                response = await _post(client, url, body)
                 response.raise_for_status()
                 path = Path(response.json()["kv_transfer_params"]["hidden_states_path"])
                 t1 = time.perf_counter()
