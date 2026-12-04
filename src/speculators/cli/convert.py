@@ -13,6 +13,7 @@ class AlgorithmChoice(StrEnum):
     eagle3 = "eagle3"
     mtp = "mtp"
     dflash = "dflash"
+    dneo = "dneo"
 
 
 def convert(
@@ -101,6 +102,14 @@ def convert(
         speculators convert "z-lab/Qwen3-8B-DFlash-b16" \\
             --algorithm dflash \\
             --verifier "Qwen/Qwen3-8B"
+
+    \b
+    algorithm=="dneo":
+        DNeo: https://arxiv.org/abs/2611.21925
+        ::
+        speculators convert "J-sandler/Qwen3-4B-DNeo" \\
+            --algorithm dneo \\
+            --verifier "Qwen/Qwen3-4B"
     """
     if not algorithm_kwargs:
         algorithm_kwargs = {}
