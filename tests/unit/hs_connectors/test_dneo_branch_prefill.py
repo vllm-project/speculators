@@ -8,7 +8,7 @@ import torch
 
 pytest.importorskip("vllm")
 
-from hs_connectors.branch_prefill import _branch_allowed, _layout
+from hs_connectors.plugins.dneo.branch_prefill import _branch_allowed, _layout
 
 from tests.unit.hs_connectors._replay_reference import Branch, masked_prefill_inputs
 

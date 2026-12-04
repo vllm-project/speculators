@@ -3,7 +3,7 @@ requires = ["setuptools >= 82.0.1", "setuptools-git-versioning>=2.0,<3", "packag
 build-backend = "setuptools.build_meta"
 
 [project.entry-points."vllm.general_plugins"]
-hs_connectors = "hs_connectors.vllm_plugin:register"
+hs_connectors_dneo = "hs_connectors.plugins.dneo:register"
 
 [tool.setuptools.packages.find]
 where = ["src"]

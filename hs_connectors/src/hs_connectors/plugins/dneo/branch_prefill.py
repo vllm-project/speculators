@@ -3,7 +3,7 @@ branches forking from it, given as ``kv_transfer_params.branches = [[fork,
 length], ...]``. Branch ``b`` takes the positions ``fork_b, fork_b + 1, ...`` and
 attends to ``committed[:fork_b]`` and to itself only. FlexAttention only.
 
-Registered with vLLM by this package's plugin (``hs_connectors.vllm_plugin``)
+Registered with vLLM by the DNeo plugin (``hs_connectors.plugins.dneo``)
 only with ``HS_CONNECTORS_BRANCH_PREFILL=1``; serve with
 ``--hf-overrides '{"architectures": ["Qwen3ForBranchPrefill"]}'
 --attention-backend FLEX_ATTENTION``."""
