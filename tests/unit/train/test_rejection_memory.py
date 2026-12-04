@@ -153,6 +153,8 @@ class _Server:
         out = []
         for prompt, params in requests:
             start = params["dump_from"] if self.honor else 0
+            if self.honor == "block":  # SuffixHiddenStatesConnector, block size 4
+                start -= start % 4
             self.requests.append((list(prompt), params))
             path = self.tmp_path / f"req{len(self.requests)}.safetensors"
             save_file(
@@ -184,7 +186,7 @@ _SEQ = [5, 9, 13, 2, 40, 41, 7, 8, 30, 31, 32, 33]
 _BRANCHES = [Branch(0, 4, (11, 12)), Branch(1, 7, (50,)), Branch(2, 7, (51, 52, 53))]
 
 
-@pytest.mark.parametrize("honor_dump_from", [True, False])
+@pytest.mark.parametrize("honor_dump_from", [True, False, "block"])
 def test_branch_features_equal_independent_forwards(target, tmp_path, honor_dump_from):
     features = _client(target, tmp_path, honor_dump_from=honor_dump_from)
     rows = features(_SEQ, _BRANCHES)
@@ -197,13 +199,16 @@ def test_branch_features_equal_independent_forwards(target, tmp_path, honor_dump
     assert not list(tmp_path.glob("*.safetensors"))
 
 
-def test_masked_branch_features_equal_independent_forwards(target, tmp_path):
+@pytest.mark.parametrize("honor_dump_from", [True, False, "block"])
+def test_masked_branch_features_equal_independent_forwards(
+    target, tmp_path, honor_dump_from
+):
     features = ExtractedBranchFeatures(
         "http://unused",
         "m",
         len(_LAYERS),
         masked=True,
-        transport=_Server(target, tmp_path),
+        transport=_Server(target, tmp_path, honor_dump_from=honor_dump_from),
     )
     rows = features(_SEQ, _BRANCHES)
     for branch, got in zip(_BRANCHES, rows, strict=True):
@@ -241,14 +246,14 @@ def test_broken_branch_requests_are_detected(target, tmp_path, monkeypatch, brok
 
 
 def test_a_dump_of_other_tokens_raises(target, tmp_path, monkeypatch):
-    # the server saved rows that are not the branch's (e.g. a wrong dump_from)
+    # the server saved rows that are not the branch's (here: from past the fork)
     monkeypatch.setattr(
         ExtractedBranchFeatures,
         "_request",
         staticmethod(
             lambda s, b: (
                 list(s[: b.fork]) + list(b.token_ids),
-                {"dump_from": b.fork - 1},
+                {"dump_from": b.fork + 1},
             )
         ),
     )

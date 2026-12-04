@@ -235,7 +235,9 @@ class DataArgs(_Group):
         "accepted while they match the rollout); the target's features at the "
         "rejected drafts come from the extraction server (--vllm-endpoint), one "
         "request per branch over its prefix-cached prefix. Needs --on-missing "
-        "generate; run the server with --block-size 16.",
+        "generate; run the server with --block-size 16 and a connector that "
+        "honors dump_from (launch_vllm.py's file backend by default), else whole "
+        "sequences are saved per branch.",
     )
     memory_branches: int = Field(
         default=64,
@@ -253,9 +255,10 @@ class DataArgs(_Group):
         default=False,
         description="DNeo --simulated-memory: one masked extraction request per "
         "document holding all its branches, instead of one per branch. Needs a "
-        "server whose model supports branch prefill (vLLM: --hf-overrides "
+        "server whose model supports branch prefill: with hs_connectors "
+        "installed, Qwen3 targets served with --hf-overrides "
         '\'{"architectures": ["Qwen3ForBranchPrefill"]}\' --attention-backend '
-        "FLEX_ATTENTION).",
+        "FLEX_ATTENTION.",
     )
     memory_anchors: Literal["walk", "sampled"] = Field(
         default="walk",
