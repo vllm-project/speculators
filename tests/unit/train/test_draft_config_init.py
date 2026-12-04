@@ -483,7 +483,7 @@ def test_build_from_config_only_fills_blank_verifier_name(tmp_path, blanked):
     assert built.config.speculators_config.verifier.name_or_path == "fallback-verifier"
 
 
-def test_build_from_config_only_preserves_existing_verifier_name(tmp_path):
+def test_build_from_config_only_preserves_existing_verifier_when_unset(tmp_path):
     model_dir = _save_config_only_dir(tmp_path, verifier_name_or_path="real-verifier")
 
     with patch.object(Eagle3DraftModel, "load_verifier_weights"):
@@ -492,10 +492,30 @@ def test_build_from_config_only_preserves_existing_verifier_name(tmp_path):
             str(model_dir),
             None,
             None,
-            verifier_name_or_path="fallback-verifier",
+            verifier_name_or_path=None,
         )
 
     assert built.config.speculators_config.verifier.name_or_path == "real-verifier"
+
+
+def test_build_from_config_only_overrides_existing_verifier_name(tmp_path, caplog):
+    model_dir = _save_config_only_dir(tmp_path, verifier_name_or_path="real-verifier")
+
+    with (
+        caplog.at_level("WARNING", logger="speculators.model"),
+        patch.object(Eagle3DraftModel, "load_verifier_weights"),
+    ):
+        built = _build_from_config_only(
+            Eagle3DraftModel,
+            str(model_dir),
+            None,
+            None,
+            verifier_name_or_path="override-verifier",
+        )
+
+    assert built.config.speculators_config.verifier.name_or_path == "override-verifier"
+    assert "real-verifier" in caplog.text
+    assert "override-verifier" in caplog.text
 
 
 def test_config_roundtrip_drops_attn_implementation(tmp_path):
