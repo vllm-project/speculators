@@ -3,6 +3,8 @@ through extract_hidden_states (against a stand-in server), and the memory attach
 to a batch. The contract and the broken-replay checks follow
 seongyun1104/dneo-rejection-memory."""
 
+import time
+
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -454,3 +456,15 @@ def test_server_max_model_len_from_models():
         assert _server_max_model_len(url, "m", 10) == 4096
     finally:
         server.shutdown()
+
+
+def test_dead_transport_process_fails_fast():
+    from speculators.train.rejection_memory import _ProcessTransport  # noqa: PLC0415
+
+    transport = _ProcessTransport("http://127.0.0.1:9/v1", "m", 1, timeout=600)
+    transport._process.terminate()
+    transport._process.join()
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="transport process exited"):
+        transport.fetch([([1, 2], {"dump_from": 1})])
+    assert time.monotonic() - start < 30

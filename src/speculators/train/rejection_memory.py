@@ -258,7 +258,18 @@ class _ProcessTransport:
             job, self._next = self._next, self._next + 1
             self._futures[job] = future
         self._jobs.put((job, requests))
-        return future.result(timeout=self.timeout)
+        deadline = time.monotonic() + self.timeout
+        while True:  # fail fast if the transport process died
+            try:
+                return future.result(timeout=min(5.0, self.timeout))
+            except TimeoutError:
+                if not self._process.is_alive():
+                    raise RuntimeError(
+                        "the extraction transport process exited (code "
+                        f"{self._process.exitcode})"
+                    ) from None
+                if time.monotonic() >= deadline:
+                    raise
 
     def _collect(self) -> None:
         while True:
