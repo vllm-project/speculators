@@ -17,7 +17,7 @@ import pytest
 import torch
 from datasets import Dataset as HFDataset
 from datasets import concatenate_datasets, load_from_disk
-from transformers import ProcessorMixin
+from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
 from speculators.data_generation import preprocessing, render_client
 from speculators.data_generation.preprocessing import (
@@ -398,6 +398,43 @@ def test_preprocess_keeps_conversation_specific_render_error_policy(
     assert len(result["input_ids"]) == (2 if status == 200 else 1)
     assert result["input_ids"][0].tolist() == [1, 2, 3]
     assert result["loss_mask"][0].tolist() == [False, False, True]
+
+
+@pytest.mark.sanity
+def test_messages_column_dataset_renders(monkeypatch):
+    """A messages-only dataset is unified right after loading and renders."""
+
+    conv = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "ok"},
+    ]
+    monkeypatch.setattr(
+        preprocessing,
+        "_render_conversation_rows",
+        lambda conv, *a, **k: [
+            {"input_ids": [1, 2, 3], "loss_mask": [0, 0, 1], "conv": conv}
+        ],
+    )
+    dataset = build_speculator_training_dataset(
+        HFDataset.from_dict({"messages": [conv]}),
+        processor=cast("PreTrainedTokenizerBase", object()),
+        num_proc=1,
+        render_endpoint="http://render.test",
+    )
+    assert list(dataset["input_ids"][0]) == [1, 2, 3]
+    assert list(dataset["loss_mask"][0]) == [0, 0, 1]
+
+
+def test_load_hf_dataset_accepts_messages_only_column(monkeypatch):
+    """_load_hf_dataset passes a dataset that only has a ``messages`` column."""
+
+    class _StubDataset:
+        column_names = ["messages"]
+
+    monkeypatch.setattr(preprocessing, "load_dataset", lambda *a, **kw: _StubDataset())
+    dataset, normalize_fn = preprocessing._load_hf_dataset("hf:some/data")
+    assert dataset.column_names == ["messages"]
+    assert normalize_fn is None
 
 
 class _ProcessorMixinStub(ProcessorMixin):
