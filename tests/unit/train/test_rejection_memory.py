@@ -13,6 +13,7 @@ from speculators.models.dneo import DNeoDraftModel
 from speculators.train.rejection_memory import (
     Branch,
     ExtractedBranchFeatures,
+    _server_max_model_len,
     branches_from_trace,
 )
 from speculators.train.simulated_memory import SimulatedMemory, walk_rounds
@@ -213,11 +214,37 @@ def test_masked_branch_features_equal_independent_forwards(
     rows = features(_SEQ, _BRANCHES)
     for branch, got in zip(_BRANCHES, rows, strict=True):
         torch.testing.assert_close(got, _oracle(target, _SEQ, branch))
-    # one request: the sequence, then every branch
+    # one request: the committed tokens up to the last fork, then every branch
     prompt, params = features.transport.requests[0]
     assert len(features.transport.requests) == 1
-    assert prompt == _SEQ + [11, 12, 50, 51, 52, 53]
-    assert params == {"dump_from": len(_SEQ), "branches": [[4, 2], [7, 1], [7, 3]]}
+    assert prompt == _SEQ[:7] + [11, 12, 50, 51, 52, 53]
+    assert params == {"dump_from": 7, "branches": [[4, 2], [7, 1], [7, 3]]}
+
+
+def test_masked_requests_fit_the_prompt_budget(target, tmp_path):
+    # budget 11: [4, 2] + [7, 1] (7 committed + 3), then [7, 3] (7 + 3)
+    features = ExtractedBranchFeatures(
+        "http://unused",
+        "m",
+        len(_LAYERS),
+        masked=True,
+        max_prompt_tokens=11,
+        transport=_Server(target, tmp_path),
+    )
+    rows = features(_SEQ, _BRANCHES)
+    for branch, got in zip(_BRANCHES, rows, strict=True):
+        torch.testing.assert_close(got, _oracle(target, _SEQ, branch))
+    prompts = [prompt for prompt, _ in features.transport.requests]
+    assert prompts == [_SEQ[:7] + [11, 12, 50], _SEQ[:7] + [51, 52, 53]]
+    with pytest.raises(ValueError, match="prompt budget"):
+        ExtractedBranchFeatures(
+            "http://unused",
+            "m",
+            len(_LAYERS),
+            masked=True,
+            max_prompt_tokens=8,
+            transport=_Server(target, tmp_path),
+        )(_SEQ, _BRANCHES)
 
 
 def _off_by_one(sequence, branch):
@@ -394,3 +421,36 @@ def test_process_transport_against_an_http_stand_in(tmp_path):
         torch.testing.assert_close(got, want.expand(-1, 2, 4))
     assert len(features.timings) == len(_BRANCHES)
     assert not list(tmp_path.glob("*.safetensors"))
+
+
+def test_server_max_model_len_from_models():
+    import json  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: PLC0415
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.path == "/v1/models"
+            data = json.dumps(
+                {
+                    "data": [
+                        {"id": "other", "max_model_len": 1},
+                        {"id": "m", "max_model_len": 4096},
+                    ]
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        assert _server_max_model_len(url, "m", 10) == 4096
+    finally:
+        server.shutdown()

@@ -101,7 +101,11 @@ class ExtractedBranchFeatures:
         num_layers: captured layers the drafter reads (the dump's first ones; the
             server may also capture the final hidden state).
         concurrency: requests in flight at once.
-        masked: one masked request per sequence instead of one per branch.
+        masked: masked requests (a sequence's branches together) instead of one per
+            branch.
+        max_prompt_tokens: masked requests' prompt budget: a sequence's branches
+            are split across requests that fit it. Default: the server's
+            ``max_model_len`` (from ``/models``) less the generated token.
         transport: sends ``[(prompt ids, kv_transfer_params), ...]`` and returns,
             per request, ``(dump path, seconds to response, seconds to dump
             ready)``; default ``_ProcessTransport``.
@@ -116,10 +120,14 @@ class ExtractedBranchFeatures:
         concurrency: int = 256,
         timeout: float = 600.0,
         masked: bool = False,
+        max_prompt_tokens: int | None = None,
         transport=None,
     ):
         self.num_layers = num_layers
         self.masked = masked
+        if masked and max_prompt_tokens is None and transport is None:
+            max_prompt_tokens = _server_max_model_len(endpoint, model, timeout) - 1
+        self.max_prompt_tokens = max_prompt_tokens
         self.transport = transport or _ProcessTransport(
             endpoint, model, concurrency, timeout
         )
@@ -138,15 +146,38 @@ class ExtractedBranchFeatures:
     def _masked_request(
         sequence: list[int], branches: list[Branch]
     ) -> tuple[list[int], dict]:
-        """All of a sequence's branches in one masked request."""
-        prompt = list(sequence)
+        """Branches in one masked request: the committed tokens up to the last
+        fork (no branch sees past it), then each branch."""
+        prompt = list(sequence[: max(b.fork for b in branches)])
+        committed = len(prompt)
         for b in branches:
             prompt += b.token_ids
         params = {
-            "dump_from": len(sequence),
+            "dump_from": committed,
             "branches": [[b.fork, len(b.token_ids)] for b in branches],
         }
         return prompt, params
+
+    def _masked_groups(self, branches: list[Branch]) -> list[list[Branch]]:
+        """Consecutive branches packed into requests of at most
+        ``max_prompt_tokens`` prompt tokens."""
+        limit = self.max_prompt_tokens
+        groups: list[list[Branch]] = []
+        fork = tokens = 0  # the last group's last fork and branch tokens
+        for b in branches:
+            n = len(b.token_ids)
+            if limit is not None and b.fork + n > limit:
+                raise ValueError(
+                    f"branch at {b.fork} ({n} tokens) exceeds the {limit}-token "
+                    "prompt budget"
+                )
+            if groups and (limit is None or max(fork, b.fork) + tokens + n <= limit):
+                groups[-1].append(b)
+                fork, tokens = max(fork, b.fork), tokens + n
+            else:
+                groups.append([b])
+                fork, tokens = b.fork, n
+        return groups
 
     def __call__(
         self, sequence: list[int], branches: list[Branch]
@@ -155,8 +186,8 @@ class ExtractedBranchFeatures:
         if not branches:
             return []
         if self.masked:
-            groups = [branches]
-            requests = [self._masked_request(sequence, branches)]
+            groups = self._masked_groups(branches)
+            requests = [self._masked_request(sequence, g) for g in groups]
         else:
             groups = [[b] for b in branches]
             requests = [self._request(sequence, b) for b in branches]
@@ -252,6 +283,18 @@ async def _post(client, url: str, body: dict, attempts: int = 3):
                 raise
             await asyncio.sleep(0.05 * (attempt + 1))
     raise AssertionError("unreachable")
+
+
+def _server_max_model_len(endpoint: str, model: str, timeout: float) -> int:
+    """The served model's ``max_model_len``, from ``/models``."""
+    import json  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+
+    url = endpoint.rstrip("/") + "/models"
+    with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310
+        models = json.loads(response.read())["data"]
+    match = [m for m in models if m.get("id") == model] or models
+    return int(match[0]["max_model_len"])
 
 
 def _exists(*paths: Path) -> bool:
