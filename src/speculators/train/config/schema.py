@@ -93,7 +93,7 @@ class DraftArgs(_Group):
     num_layers: int | None = Field(
         default=None,
         description="Number of draft decoder layers to synthesize. "
-        "(default: 5 for dflash/dspark/dflash2, 1 otherwise).",
+        "(default: 5 for dflash/dspark/dflash2/real_loss, 1 otherwise).",
     )
     draft_arch: Literal["llama", "qwen3"] | None = Field(
         default=None,
@@ -520,6 +520,34 @@ class DFlashArgs(_Group):
     )
 
 
+class RealLossArgs(_Group):
+    """REAL expected-acceptance-length objective knobs."""
+
+    real_loss_lambda: float = Field(
+        default=0.9,
+        ge=0.0,
+        le=1.0,
+        description="REAL: weight of the exact EAL term (paper default 0.9).",
+    )
+    real_ce_weight: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="REAL: explicit auxiliary CE weight. Unset derives it as "
+        "1 - real_loss_lambda (paper default 0.1).",
+    )
+    real_temperature: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="REAL: temperature scaling draft/target probabilities in the "
+        "path weights and acceptance overlap (paper trains and serves at 1.0).",
+    )
+    real_rao_blackwell: bool = Field(
+        default=True,
+        description="REAL: marginalize the last factor of each prefix term "
+        "(branch estimator). Disable for the higher-variance sampled-path variant.",
+    )
+
+
 class DFlash2Args(_Group):
     """DFlash2-exclusive local-convolution and candidate-selector knobs."""
 
@@ -661,6 +689,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "dflash": DFlashArgs,
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
+    "real_loss": RealLossArgs,
     "xpress": XPressArgs,
     "peagle": PEagleArgs,
     "mtp": MTPArgs,
@@ -759,7 +788,7 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, real_loss, xpress, peagle, mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -786,6 +815,7 @@ class TrainConfig(BaseSettings):
     dflash: DFlashArgs = Field(default_factory=DFlashArgs)
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
+    real_loss: RealLossArgs = Field(default_factory=RealLossArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
     mtp: MTPArgs = Field(default_factory=MTPArgs)
@@ -796,7 +826,7 @@ class TrainConfig(BaseSettings):
         pre-refactor ``parse_args``: unset ``draft_arch`` -> ``llama`` for eagle3 else
         ``qwen3``; unset ``norm_before_fc`` / ``norm_output`` -> ``True`` for eagle3
         else ``False``; unset ``muon_lr`` -> ``lr``; unset ``num_layers`` -> ``5``
-        for dflash/dspark/dflash2/xpress else ``1``; unset
+        for dflash/dspark/dflash2/real_loss/xpress else ``1``; unset
         ``per_position_loss_weight`` -> ``dpace`` for dflash else
         ``fixed-exp-decay``; unset ``loss_fn`` -> ``ce`` for dflash,
         ``{"ce": 0.1, "tv": 0.9}`` for xpress, else ``kl_div``; unset
@@ -827,6 +857,7 @@ class TrainConfig(BaseSettings):
             "dflash",
             "dspark",
             "dflash2",
+            "real_loss",
             "xpress",
         }
         if self.draft.draft_arch is None:
