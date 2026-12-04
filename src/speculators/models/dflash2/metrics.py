@@ -11,9 +11,9 @@ import torch
 from torch.nn import functional
 
 from speculators.losses import (
+    CompoundLossOutput,
     LossConfig,
     compound_loss,
-    loss_function,
 )
 from speculators.models.dflash.utils import block_positions_and_loss_decay
 from speculators.models.metrics import (
@@ -122,7 +122,7 @@ def compute_selector_loss(
         pos_idx,
         decay_fn,
         selector_valid_mask,
-    )
+    ).loss
 
 
 def _compute_weighted_selector_loss(
@@ -132,7 +132,7 @@ def _compute_weighted_selector_loss(
     pos_idx: torch.Tensor,
     decay_fn: Callable[..., torch.Tensor],
     selector_valid_mask: torch.Tensor | None,
-) -> torch.Tensor:
+) -> CompoundLossOutput:
     if selector_valid_mask is None:
         selector_loss_mask = loss_mask.to(torch.bool)
     else:
@@ -147,12 +147,12 @@ def _compute_weighted_selector_loss(
         ce = _candidate_cross_entropy(logits, positions)
         return ce * selector_loss_mask.to(ce.dtype)
 
-    return loss_function(
+    return compound_loss(
         candidate_logits,
         target_positions,
         loss_mask,
         pos_idx,
-        loss_fn=selector_ce,
+        loss_config={"ce": (selector_ce, 1.0)},
         decay_fn=decay_fn,
     )
 
@@ -213,7 +213,7 @@ def _compute_top_k_oracle_accepted_length(
         oracle_accepted_length += oracle_alive.to(oracle_accepted_length.dtype)
 
     block_valid = valid_blocks[:, start_pos:].any(dim=-1)
-    block_total = block_valid.sum().to(torch.float32)
+    block_total = block_valid.sum()
     metrics[f"unary_top_{top_k}_oracle_accepted_length_sum"] = (
         oracle_accepted_length * block_valid
     ).sum()
@@ -273,7 +273,7 @@ def compute_metrics(
     selector_valid_mask = (
         correction.contains_target if selector_miss_policy == "strict" else None
     )
-    selector_loss = _compute_weighted_selector_loss(
+    selector = _compute_weighted_selector_loss(
         correction.candidate_logits,
         correction.target_positions,
         loss_mask,
@@ -281,17 +281,16 @@ def compute_metrics(
         decay_fn,
         selector_valid_mask,
     )
-    loss = unary_loss + selector_loss_alpha * selector_loss
+    loss = unary_loss + selector_loss_alpha * selector.loss
 
-    one = torch.ones((), device=unary_logits.device)
-    metrics["unary_loss_sum"] = unary_loss.detach().clone()
-    metrics["unary_loss_total"] = one
-    metrics["selector_loss_sum"] = selector_loss.detach().clone()
-    metrics["selector_loss_total"] = one.clone()
+    metrics["unary_loss_sum"] = unary.loss_sum
+    metrics["unary_loss_total"] = unary.token_count
+    metrics["selector_loss_sum"] = selector.loss_sum
+    metrics["selector_loss_total"] = selector.token_count
 
     with torch.no_grad():
         valid = loss_mask.to(torch.bool)
-        valid_total = valid.sum(dtype=torch.float32)
+        valid_total = valid.sum()
 
         selected_matches_target = correction.selected_token_ids.eq(
             correction.target_ids
@@ -301,8 +300,9 @@ def compute_metrics(
         selector_correct = selected_matches_target & correction.contains_target
         metrics.update(
             compute_base_metrics(
-                loss,
-                unary.term_losses,
+                unary.loss_sum + selector_loss_alpha * selector.loss_sum,
+                unary.term_loss_sums,
+                unary.token_count,
                 selector_correct,
                 valid,
                 block_size,
@@ -311,7 +311,7 @@ def compute_metrics(
         )
 
         recall_hits = valid & correction.contains_target
-        recall_sum = recall_hits.sum(dtype=torch.float32)
+        recall_sum = recall_hits.sum()
         metrics[f"unary_candidate_recall_at_{top_k}_sum"] = recall_sum
         metrics[f"unary_candidate_recall_at_{top_k}_total"] = valid_total
         metrics.update(
@@ -319,9 +319,7 @@ def compute_metrics(
                 targets, correction.unary_candidate_ids, valid, valid_total, top_k
             )
         )
-        metrics["teacher_forced_selector_acc_sum"] = (valid & selector_correct).sum(
-            dtype=torch.float32
-        )
+        metrics["teacher_forced_selector_acc_sum"] = (valid & selector_correct).sum()
         metrics["teacher_forced_selector_acc_total"] = recall_sum
         metrics.update(
             _compute_top_k_oracle_accepted_length(

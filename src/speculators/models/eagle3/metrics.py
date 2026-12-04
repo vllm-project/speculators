@@ -101,7 +101,7 @@ def compute_metrics(
         loss_config=loss_config,
         decay_fn=partial(exp_loss_decay, gamma=ttt_step_loss_decay),
     )
-    s_loss, term_losses = out.loss, out.term_losses
+    s_loss = out.loss
 
     # The ids arrive unaligned, so apply the same slicing align_for_step
     # applies to the tensors they came from.
@@ -113,13 +113,12 @@ def compute_metrics(
         pred_ids, target_ids, s_loss_mask, s_prev_correct
     )
 
-    ones = torch.ones((), device=s_loss.device)
     s_metrics = {}
-    s_metrics[f"loss_{ttt_step}_sum"] = s_loss.detach().clone()
-    s_metrics[f"loss_{ttt_step}_total"] = ones
-    for term_name, term_val in term_losses.items():
+    s_metrics[f"loss_{ttt_step}_sum"] = out.loss_sum
+    s_metrics[f"loss_{ttt_step}_total"] = out.token_count
+    for term_name, term_val in out.term_loss_sums.items():
         s_metrics[f"{term_name}_{ttt_step}_sum"] = term_val
-        s_metrics[f"{term_name}_{ttt_step}_total"] = ones.clone()
+        s_metrics[f"{term_name}_{ttt_step}_total"] = out.token_count
     s_metrics[f"full_acc_{ttt_step}_sum"] = full_correct
     s_metrics[f"full_acc_{ttt_step}_total"] = full_total
     s_metrics[f"cond_acc_{ttt_step}_sum"] = cond_correct

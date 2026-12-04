@@ -473,7 +473,8 @@ def test_selector_loss_alpha_zero_preserves_unary_objective():
     )
 
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(metrics["unary_loss_sum"], expected.detach())
+    torch.testing.assert_close(metrics["unary_loss_sum"], unary_metrics["loss_sum"])
+    torch.testing.assert_close(metrics["unary_loss_total"], unary_metrics["loss_total"])
     assert metrics["selector_loss_sum"] > 0
     # One selected draft token plus the verifier's bonus token.
     assert metrics["eal_sum"].item() == 2.0
@@ -595,13 +596,13 @@ def test_candidate_target_mass_matches_dense_reference(all_hits):
     )
     torch.testing.assert_close(
         metrics["unary_candidate_target_mass_at_2_total"],
-        loss_mask.sum(dtype=torch.float32),
+        loss_mask.count_nonzero(),
     )
     if all_hits:
         for name in ("unary_candidate_recall_at_2", "teacher_forced_selector_acc"):
             for suffix in ("sum", "total"):
                 torch.testing.assert_close(
-                    metrics[f"{name}_{suffix}"], torch.tensor(257.0)
+                    metrics[f"{name}_{suffix}"], torch.tensor(257)
                 )
 
 
