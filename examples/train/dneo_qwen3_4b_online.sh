@@ -49,6 +49,8 @@ case "$REJECTION_MEMORY" in
     off) ;;
     per-branch) TRAIN_ARGS=(--simulated-memory --memory-lookahead) ;;
     masked)
+        # opt in to hs_connectors' branch prefill model (off for any other server)
+        export HS_CONNECTORS_BRANCH_PREFILL=1
         VLLM_ARGS+=(--hf-overrides '{"architectures": ["Qwen3ForBranchPrefill"]}'
                     --attention-backend FLEX_ATTENTION)
         TRAIN_ARGS=(--simulated-memory --memory-masked --memory-lookahead) ;;

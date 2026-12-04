@@ -40,7 +40,7 @@ Both save only the branch rows (the `kv_transfer_params.dump_from` field). Maske
 Serve with `scripts/launch_vllm.py`, which needs [`hs_connectors`](https://github.com/vllm-project/speculators/tree/main/hs_connectors) installed in vLLM's environment:
 
 - The default `file` backend serves with `SuffixHiddenStatesConnector`, which honors `dump_from` (and otherwise saves the same files as vLLM's `ExampleHiddenStatesConnector`; `--stock-hidden-states-connector` selects the latter).
-- `hs_connectors` registers `Qwen3ForBranchPrefill` with vLLM (a `vllm.general_plugins` entry point). For masked mode, pass it with `--hf-overrides '{"architectures": ["Qwen3ForBranchPrefill"]}' --attention-backend FLEX_ATTENTION` after `--`.
+- For masked mode, set `HS_CONNECTORS_BRANCH_PREFILL=1` in the server's environment: `hs_connectors` then registers `Qwen3ForBranchPrefill` with vLLM (its `vllm.general_plugins` entry point does nothing otherwise). Pass it with `--hf-overrides '{"architectures": ["Qwen3ForBranchPrefill"]}' --attention-backend FLEX_ATTENTION` after `--`.
 - Use `--block-size 16` so branch requests reuse the prefix cache at fine granularity.
 
 ## Key Parameters
