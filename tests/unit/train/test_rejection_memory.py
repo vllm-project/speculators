@@ -338,16 +338,22 @@ def test_lookahead_returns_each_batch_one_call_late_with_its_memory(anchors):
 
 def test_process_transport_against_an_http_stand_in(tmp_path):
     """The real transport (spawned process, asyncio, httpx) against a local HTTP
-    server that saves rows from ``dump_from`` as the connector does."""
+    server that saves rows from ``dump_from`` as the connector does, and drops the
+    first connection without answering (the client retries)."""
     import json  # noqa: PLC0415
     import threading  # noqa: PLC0415
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: PLC0415
 
     seen = []
+    dropped = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if not dropped:  # a connection closed under the client
+                dropped.append(True)
+                self.close_connection = True
+                return
             prompt, start = body["prompt"], body["kv_transfer_params"]["dump_from"]
             seen.append((self.path, start))
             path = tmp_path / f"d{len(seen)}_{start}.safetensors"
@@ -380,6 +386,7 @@ def test_process_transport_against_an_http_stand_in(tmp_path):
         rows = features(_SEQ, _BRANCHES)
     finally:
         server.shutdown()
+    assert dropped
     assert sorted(p for p, _ in seen) == ["/v1/completions"] * len(_BRANCHES)
     assert sorted(start for _, start in seen) == sorted(b.fork for b in _BRANCHES)
     for branch, got in zip(_BRANCHES, rows, strict=True):
