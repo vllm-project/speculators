@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from speculators.train.recovery import RECOVERY_METADATA_KEY, RecoveryMetadata
 from speculators.train.trainer import Trainer, TrainerConfig
 
 # ---------------------------------------------------------------------------
@@ -63,7 +64,54 @@ def _fake_batch() -> dict[str, torch.Tensor]:
     return {
         "input_ids": torch.zeros(1, 4, dtype=torch.long),
         "hidden_states": torch.zeros(1, 4, 16),
+        "loss_mask": torch.ones(1, 4),
     }
+
+
+def _make_val_trainer_for_batches(batches: list[dict], *, is_distributed: bool = False):
+    """Trainer whose val_loader yields the given batches in order."""
+    model = MagicMock()
+    model.side_effect = lambda **batch: (
+        None,
+        torch.tensor(0.0),
+        {
+            "loss_sum": torch.tensor(0.5 if batch["loss_mask"].any() else 0.0),
+            "loss_total": torch.tensor(1.0),
+        },
+    )
+    loader = MagicMock()
+    loader.__iter__ = MagicMock(return_value=iter(batches))
+    loader.__len__ = MagicMock(return_value=len(batches))
+    loader.batch_sampler = MagicMock(spec=[])
+
+    trainer = Trainer.__new__(Trainer)
+    trainer.model = model
+    trainer.val_loader = loader
+    trainer.is_distributed = is_distributed
+    trainer.rank = 1
+    trainer.local_rank = 0
+    trainer.device_type = "cpu"
+    trainer.global_step = 0
+    trainer.config = TrainerConfig(
+        lr=1e-3,
+        num_epochs=1,
+        save_path="/tmp",
+        hidden_states_dtype=torch.float32,
+        val_call_kwargs=None,
+    )
+    return trainer
+
+
+def _empty_batch() -> dict:
+    """A batch whose samples all failed generation: zeros and a recovery marker.
+
+    Emptiness is expressed through ``loss_mask`` because ``consume`` rejects any
+    leftover ``__``-prefixed key in the batch.
+    """
+    batch: dict = _fake_batch()
+    batch["loss_mask"] = torch.zeros(1, 4)
+    batch[RECOVERY_METADATA_KEY] = RecoveryMetadata(locally_empty=True)
+    return batch
 
 
 def _make_val_trainer(n_batches: int, *, is_distributed: bool) -> "Trainer":
@@ -125,3 +173,38 @@ def test_val_epoch_empty_loader_returns_empty_metrics():
     trainer = _make_val_trainer(0, is_distributed=False)
     result = trainer.val_epoch(0)
     assert result == {}
+
+
+def test_val_epoch_skips_locally_empty_batches():
+    """A padding-only batch must not dilute loss_epoch (issue #1416)."""
+    trainer = _make_val_trainer_for_batches(
+        [_fake_batch(), _empty_batch(), _fake_batch()]
+    )
+    with patch("speculators.train.trainer.dist.get_world_size", return_value=1):
+        metrics = trainer.val_epoch(0)
+
+    # Two supervised batches at 0.5 each; the empty one contributes nothing.
+    assert metrics["loss_epoch"] == pytest.approx(0.5)
+
+
+def test_val_epoch_all_empty_batches_reports_no_loss():
+    """With no supervised tokens there is no loss to compare epochs on."""
+    trainer = _make_val_trainer_for_batches([_empty_batch(), _empty_batch()])
+    with patch("speculators.train.trainer.dist.get_world_size", return_value=1):
+        metrics = trainer.val_epoch(0)
+
+    assert "loss_epoch" not in metrics
+
+
+def test_val_epoch_all_empty_epoch_still_joins_the_collective():
+    """A rank starved of supervised batches must not skip the all-reduce."""
+    trainer = _make_val_trainer_for_batches([_empty_batch()], is_distributed=True)
+    with (
+        patch("speculators.train.trainer.dist.get_world_size", return_value=1),
+        patch("speculators.train.trainer.dist.all_reduce") as all_reduce,
+    ):
+        metrics = trainer.val_epoch(0)
+
+    # Peers with supervised data enter the collective; skipping it here deadlocks.
+    all_reduce.assert_called_once()
+    assert "loss_epoch" not in metrics

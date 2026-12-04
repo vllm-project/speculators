@@ -38,7 +38,11 @@ from speculators.train.distributed import (
 )
 from speculators.train.graceful_shutdown import with_graceful_shutdown
 from speculators.train.optimizers import build_optimizers
-from speculators.train.recovery import BatchRecoveryCoordinator
+from speculators.train.recovery import (
+    RECOVERY_METADATA_KEY,
+    BatchRecoveryCoordinator,
+    RecoveryMetadata,
+)
 from speculators.train.utils import normalize_counted_metrics
 
 root_logger = logging.getLogger("speculators")
@@ -57,6 +61,19 @@ def _all_reduce_metrics(metrics: dict[str, torch.Tensor]) -> dict[str, torch.Ten
     stacked = torch.stack([metrics[k].float().reshape(()) for k in keys])
     dist.all_reduce(stacked, op=dist.ReduceOp.SUM)
     return dict(zip(keys, stacked, strict=True))
+
+
+def _is_locally_empty_batch(batch: dict) -> bool:
+    """Whether a validation batch carries no supervised tokens at all.
+
+    ``collate`` marks a batch whose samples all failed generation with
+    ``locally_empty=True``; the batch is padding only and its zero
+    ``loss_mask`` means the model reports loss_sum=0 with loss_total=1. Such a
+    batch carries no signal about the model, so it must not be averaged into
+    the epoch metrics (see issue #1416).
+    """
+    metadata = batch.get(RECOVERY_METADATA_KEY)
+    return isinstance(metadata, RecoveryMetadata) and metadata.locally_empty
 
 
 def _accumulate_metrics(
@@ -861,6 +878,8 @@ class Trainer:
         recovery = BatchRecoveryCoordinator("validation")
         for i, batch in enumerate(val_loader):
             self._maybe_val_sync(i)
+            # Read before recovery.consume() pops the marker from the batch.
+            locally_empty = _is_locally_empty_batch(batch)
             recovery.consume(
                 batch,
                 synchronize=_should_sync_recovery(i, num_batches - 1),
@@ -879,17 +898,36 @@ class Trainer:
                     **gpu_batch, **(self.config.val_call_kwargs or {})
                 )
 
+            if locally_empty:
+                # Padding-only batch: drop its contribution, because counting its
+                # loss_total would pull loss_epoch toward zero and could promote an
+                # epoch with no supervised tokens to checkpoint_best (issue #1416).
+                # Keep zero-valued entries instead of skipping the batch entirely:
+                # a rank whose whole epoch is empty would otherwise leave the
+                # all-reduce below while its peers enter it, hanging distributed
+                # validation.
+                metrics = {
+                    key: torch.zeros_like(value) for key, value in metrics.items()
+                }
             _accumulate_metrics(accumulated, metrics)
 
         val_metrics: dict[str, float] = {}
+        supervised_count = 0.0
         if accumulated:
             if self.is_distributed:
                 accumulated = _all_reduce_metrics(accumulated)
+            if "loss_total" in accumulated:
+                supervised_count = float(accumulated["loss_total"].item())
             val_metrics = {k: v.item() for k, v in accumulated.items()}
 
         world_size = dist.get_world_size() if self.is_distributed else 1
         val_metrics = {k: v / num_batches for k, v in val_metrics.items()}
         val_metrics = normalize_counted_metrics(val_metrics, world_size)
+        if supervised_count <= 0.0:
+            # No rank produced a supervised token in this epoch; without that count
+            # the reduced ratio is 0/0, so report no loss at all and let
+            # maybe_update_best skip the epoch instead of promoting it (#1416).
+            val_metrics.pop("loss", None)
         val_metrics = {f"{k}_epoch": v for k, v in val_metrics.items()}
 
         metric_logger.info(
