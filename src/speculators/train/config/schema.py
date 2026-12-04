@@ -257,7 +257,8 @@ class DataArgs(_Group):
         description="DNeo --simulated-memory: one masked extraction request per "
         "document holding all its branches, instead of one per branch. Needs a "
         "server whose model supports branch prefill: with hs_connectors "
-        "installed, Qwen3 targets served with --hf-overrides "
+        "installed and HS_CONNECTORS_BRANCH_PREFILL=1, Qwen3 targets served with "
+        "--hf-overrides "
         '\'{"architectures": ["Qwen3ForBranchPrefill"]}\' --attention-backend '
         "FLEX_ATTENTION.",
     )
