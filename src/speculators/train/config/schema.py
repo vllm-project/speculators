@@ -240,10 +240,11 @@ class DataArgs(_Group):
         "sequences are saved per branch.",
     )
     memory_branches: int = Field(
-        default=64,
+        default=1024,
         gt=0,
         description="DNeo --simulated-memory: rejected branches per document given "
-        "memory (a random subset); each costs one extraction request.",
+        "memory (a random subset when there are more). Serving gives memory to "
+        "every round after a rejection: keep it above the rounds per document.",
     )
     memory_concurrency: int = Field(
         default=256,
@@ -272,7 +273,7 @@ class DataArgs(_Group):
         "in the background while the previous batch trains (one step off-policy).",
     )
     max_memory_rows: int = Field(
-        default=4096,
+        default=8192,
         gt=0,
         description="DNeo --simulated-memory: memory rows per packed batch (padded).",
     )
