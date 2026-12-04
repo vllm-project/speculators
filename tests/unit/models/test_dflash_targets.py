@@ -4,6 +4,10 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 
 from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
+from speculators.models.dflash.utils import (
+    get_base_indices_for_anchored_blocks,
+    select_anchors,
+)
 
 
 def _tiny_model(sample_from_anchor: bool) -> DFlashDraftModel:
@@ -65,3 +69,37 @@ def test_targets_match_full_sequence_roll(sample_from_anchor, max_anchors):
         expected = full_logits[:, anchored_block_indices]
 
     torch.testing.assert_close(targets, expected, atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("sample_from_anchor", [False, True])
+def test_anchor_budget_is_capped_to_sequence_length(sample_from_anchor):
+    model = _tiny_model(sample_from_anchor)
+    seq_len = 16
+    hidden_states = torch.randn(1, seq_len, 2 * 16)
+    input_ids = torch.randint(0, 64, (1, seq_len))
+    loss_mask = torch.ones(1, seq_len)
+    document_ids = torch.zeros(1, seq_len, dtype=torch.long)
+
+    torch.manual_seed(0)
+    reference_anchors, _ = select_anchors(loss_mask, 64, model.block_size)
+    torch.manual_seed(0)
+    _, layout = model.prepare_backbone_inputs(
+        hidden_states,
+        input_ids,
+        loss_mask,
+        document_ids,
+        max_anchors=64,
+    )
+
+    assert layout.anchor_positions.numel() == seq_len
+    torch.testing.assert_close(
+        layout.anchor_positions, reference_anchors[:seq_len], atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        layout.block_positions,
+        get_base_indices_for_anchored_blocks(
+            reference_anchors[:seq_len], model.block_size
+        ),
+        atol=0,
+        rtol=0,
+    )
