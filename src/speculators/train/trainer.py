@@ -321,6 +321,16 @@ class Trainer:
                 f"batches per epoch ({len(train_loader)}); no optimizer step would "
                 "ever run. Lower gradient_accumulation_steps or add more data."
             )
+        self._total_training_steps: int | None = None
+        if model.requires_global_step:
+            self._total_training_steps = (
+                config.max_steps
+                or config.scheduler_total_steps
+                or config.num_epochs
+                * _optimizer_steps_per_epoch(
+                    len(train_loader), config.gradient_accumulation_steps
+                )
+            )
         self.is_distributed = is_distributed()
         self.resume_from_checkpoint = config.resume_from_checkpoint
         acc = torch.accelerator.current_accelerator()
@@ -545,8 +555,18 @@ class Trainer:
                 dist.broadcast(param.data, src=0)
             dist.barrier()
 
-        # DDP constructor broadcasts rank 0's params to all ranks
-        self.model = DistributedDataParallel(self.model)  # type: ignore[assignment]
+        broadcast_buffers = not getattr(
+            self.model, "disable_ddp_buffer_broadcast", False
+        )
+        if not broadcast_buffers:
+            # Share initialized/restored buffers once, without mutating them per step.
+            for buffer in self.model.buffers():
+                dist.broadcast(buffer, src=0)
+
+        # DDP constructor broadcasts rank 0's params to all ranks.
+        self.model = DistributedDataParallel(  # type: ignore[assignment]
+            self.model, broadcast_buffers=broadcast_buffers
+        )
 
     def setup_optimizer(self):
         # Setup optimizer(s). The "muon" option returns two optimizers (Muon for the
@@ -641,6 +661,16 @@ class Trainer:
     def _schedulers_step(self):
         for scheduler in self.schedulers:
             scheduler.step()
+
+    def _model_call_kwargs(self, configured: dict | None) -> dict:
+        kwargs = configured or {}
+        if self._total_training_steps is None:
+            return kwargs
+        return dict(
+            kwargs,
+            global_step=self.global_step,
+            total_training_steps=self._total_training_steps,
+        )
 
     def _prepare_resume_skip(self, epoch: int) -> tuple[int, int]:
         """Return completed microbatches and how many the loader must discard."""
@@ -760,7 +790,8 @@ class Trainer:
                     self.device_type, dtype=self.config.hidden_states_dtype
                 ):
                     _draft_tokens, loss, metrics = self.model(
-                        **gpu_batch, **(self.config.train_call_kwargs or {})
+                        **gpu_batch,
+                        **self._model_call_kwargs(self.config.train_call_kwargs),
                     )
                 timer.mark("fwd")
                 (loss / accum).backward()
@@ -876,7 +907,7 @@ class Trainer:
                 self.device_type, dtype=self.config.hidden_states_dtype
             ):
                 _draft_tokens, _loss, metrics = self.model(
-                    **gpu_batch, **(self.config.val_call_kwargs or {})
+                    **gpu_batch, **self._model_call_kwargs(self.config.val_call_kwargs)
                 )
 
             _accumulate_metrics(accumulated, metrics)
