@@ -334,7 +334,7 @@ def _bf16_fused_and_reference(
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_fused_bf16_error_vs_eager_reference(name, implementation):
-    """fused_linear (fp32 logits) must stay within today's measured bounds."""
+    """Every implementation must stay within today's measured bounds."""
     _skip_unsupported(name, implementation)
     loss, ref_loss, grads, ref_grads = _bf16_fused_and_reference(name, implementation)
     torch.testing.assert_close(loss, ref_loss, rtol=BF16_LOSS_RTOL, atol=0.0)
