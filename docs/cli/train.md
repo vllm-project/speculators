@@ -111,7 +111,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--lr`** (float, default: `1e-3`) Learning rate.
 
-- **`--gradient-accumulation-steps`** (int, default: `1`) Accumulate gradients over N microbatches before updating the model, giving an effective batch size of `per-microbatch batch size × N` without extra activation memory per microbatch. Must be ≥ 1. One optimizer update and one LR scheduler advance occur after each complete group of N microbatches. `global_step`, `--log-freq`, and sub-epoch `--checkpoint-freq` count these optimizer updates, not individual microbatches. An explicit `--scheduler-total-steps` also means optimizer updates and is not divided by N; a warning calls this out. Trailing microbatches that do not complete a group are dropped each epoch, and N must not change when resuming. On multi-GPU DDP and FSDP2, gradient synchronization is skipped until the final microbatch in each group. With FSDP2 this can increase peak memory because unsharded gradients are retained until that boundary.
+- **`--gradient-accumulation-steps`** (int, default: `1`) Accumulate gradients over N microbatches before updating the model, giving an effective batch size of `per-microbatch batch size × N` without extra activation memory per microbatch. Must be ≥ 1. One optimizer update and one LR scheduler advance occur after each complete group of N microbatches, unless a non-finite loss causes that window to be skipped (see Step Metrics & Training Guards below). `global_step`, `--log-freq`, and sub-epoch `--checkpoint-freq` count complete accumulation windows (including skipped non-finite windows), not individual microbatches. An explicit `--scheduler-total-steps` also means optimizer updates and is not divided by N; a warning calls this out. Trailing microbatches that do not complete a group are dropped each epoch, and N must not change when resuming. On multi-GPU DDP and FSDP2, gradient synchronization is skipped until the final microbatch in each group. With FSDP2 this can increase peak memory because unsharded gradients are retained until that boundary.
 
 - **`--train-data-ratio`** (float, default: `0.9`) Ratio of data to use for training, the rest of the provided data will be used for validation.
 
@@ -243,9 +243,9 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 
 ### Checkpoint Arguments
 
-- **`--checkpoint-freq`** (int, default: `1`) Save a checkpoint every N epochs. Must be ≥ 1.
+- **`--checkpoint-freq`** (int, default: `1`) Save a checkpoint every N epochs. Must be ≥ 1. When `--save-best` is not enabled, the final completed epoch is always checkpointed even when the cadence would skip it, including `training_state.json`, validation metrics (when a validation split is present), and `checkpoint_best` eligibility.
 
-- **`--save-best`** (flag) Save a symbolic link to the checkpoint with the lowest validation loss.
+- **`--save-best`** (flag) Save a symbolic link to the checkpoint with the lowest validation loss and keep only that best checkpoint on disk (does not force a final-epoch checkpoint).
 
 ### Learning Rate Scheduler Arguments
 
@@ -258,6 +258,12 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 - **`--scheduler-total-steps`** (int, default: `None`) Total number of optimizer updates over which the scheduler runs. With gradient accumulation, this value is not divided by `--gradient-accumulation-steps`.
 
 - **`--scheduler-num-cosine-cycles`** (float, default: `0.5`) Number of cosine cycles for cosine scheduler.
+
+## Step Metrics & Training Guards
+
+- **Gradient norm logging (`train/grad_norm`)**: Each applied optimizer step clips gradients to norm `1.0` and logs the pre-clip total gradient norm under `train/grad_norm` (reported to console and configured `--logger` backends at the logging cadence; omitted on skipped steps).
+- **Non-finite loss step skipping**: Before backward, each microbatch loss is checked with `torch.isfinite(loss)` (synchronized across ranks via `ReduceOp.MAX` all-reduce in distributed runs). If any rank observes a non-finite loss, the trainer logs a warning with `global_step` and epoch, discards accumulated gradients for the window (including FSDP2 unsharded accumulation buffers), skips the remaining microbatches and optimizer/scheduler updates for that window, and still advances `global_step`.
+- **Non-finite gradient backstop**: Gradient clipping runs with `error_if_nonfinite=True`, raising `RuntimeError` before `optimizer.step()` if a finite loss yields non-finite gradients instead of silently corrupting optimizer state.
 
 ## Examples
 
