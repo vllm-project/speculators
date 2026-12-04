@@ -228,6 +228,51 @@ class DataArgs(_Group):
         gt=0,
         description="Maximum concurrent hidden-state transfers per dataloader worker.",
     )
+    simulated_memory: bool = Field(
+        default=False,
+        description="DNeo: train rejection memory on-policy. Speculative rounds are "
+        "simulated along each rollout with the current drafter (greedy drafts "
+        "accepted while they match the rollout); the target's features at the "
+        "rejected drafts come from the extraction server (--vllm-endpoint), one "
+        "request per branch over its prefix-cached prefix. Needs --on-missing "
+        "generate; run the server with --block-size 16.",
+    )
+    memory_branches: int = Field(
+        default=64,
+        gt=0,
+        description="DNeo --simulated-memory: rejected branches per document given "
+        "memory (a random subset); each costs one extraction request.",
+    )
+    memory_concurrency: int = Field(
+        default=256,
+        gt=0,
+        description="DNeo --simulated-memory: branch extraction requests in flight "
+        "at once (the engine batches concurrent requests into one iteration).",
+    )
+    memory_masked: bool = Field(
+        default=False,
+        description="DNeo --simulated-memory: one masked extraction request per "
+        "document holding all its branches, instead of one per branch. Needs a "
+        "server whose model supports branch prefill (vLLM: --hf-overrides "
+        '\'{"architectures": ["Qwen3ForBranchPrefill"]}\' --attention-backend '
+        "FLEX_ATTENTION).",
+    )
+    memory_anchors: Literal["walk", "sampled"] = Field(
+        default="walk",
+        description="DNeo --simulated-memory: 'walk' drafts at every anchor and walks "
+        "each document's rounds; 'sampled' drafts only at --memory-branches random "
+        "anchors per document, one round each.",
+    )
+    memory_lookahead: bool = Field(
+        default=False,
+        description="DNeo --simulated-memory: extract each batch's branch features "
+        "in the background while the previous batch trains (one step off-policy).",
+    )
+    max_memory_rows: int = Field(
+        default=4096,
+        gt=0,
+        description="DNeo --simulated-memory: memory rows per packed batch (padded).",
+    )
     max_anchors: int = Field(
         default=512,
         description="Maximum anchor positions for DFlash-family and P-EAGLE training "

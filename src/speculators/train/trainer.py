@@ -298,6 +298,10 @@ def _resolve_scheduler_steps(
 
 
 class Trainer:
+    # called on each training batch before the forward, with the unwrapped model
+    # (e.g. simulated rejection memory); its ``stats`` are logged
+    pre_forward: Callable | None = None
+
     def __init__(
         self,
         model: SpeculatorModel,
@@ -678,6 +682,18 @@ class Trainer:
             )
         return skip_steps, batches_to_discard
 
+    def _pre_forward(self, gpu_batch: dict, cpu_batch: dict) -> dict:
+        """``pre_forward`` on the batch, with the unwrapped model (no DDP hooks) and
+        the batch's CPU tensors (read without waiting for the device)."""
+        if self.pre_forward is None:
+            return gpu_batch
+        model = getattr(self.model, "module", self.model)
+        return self.pre_forward(model, gpu_batch, cpu_batch=cpu_batch)
+
+    def _add_pre_forward_stats(self, metrics: dict, device: torch.device) -> None:
+        for name, value in getattr(self.pre_forward, "stats", {}).items():
+            metrics[name] = torch.tensor(value, device=device)
+
     def train_epoch(
         self,
         epoch: int,
@@ -759,9 +775,11 @@ class Trainer:
                 with torch.autocast(
                     self.device_type, dtype=self.config.hidden_states_dtype
                 ):
+                    gpu_batch = self._pre_forward(gpu_batch, batch)
                     _draft_tokens, loss, metrics = self.model(
                         **gpu_batch, **(self.config.train_call_kwargs or {})
                     )
+                    self._add_pre_forward_stats(metrics, loss.device)
                 timer.mark("fwd")
                 (loss / accum).backward()
 

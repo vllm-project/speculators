@@ -799,6 +799,8 @@ def main(cfg: TrainConfig):  # noqa: C901
         max_steps=args.max_steps,
     )
     trainer = Trainer(draft_model, trainer_config, train_loader, val_loader)
+    if getattr(args, "simulated_memory", False):
+        trainer.pre_forward = _simulated_memory(args, draft_model)
 
     # Run training
     trainer.run_training()
@@ -810,3 +812,38 @@ def main(cfg: TrainConfig):  # noqa: C901
     if acc is not None:
         torch.get_device_module(acc.type).empty_cache()
     maybe_destroy_distributed()
+
+
+def _simulated_memory(args, draft_model):
+    """DNeo rejection memory from simulated speculative rounds (--simulated-memory),
+    its features from the extraction server that serves the context features."""
+    from speculators.train.rejection_memory import (  # noqa: PLC0415
+        ExtractedBranchFeatures,
+    )
+    from speculators.train.simulated_memory import SimulatedMemory  # noqa: PLC0415
+
+    if getattr(args, "speculator_type", None) != "dneo":
+        raise ValueError("--simulated-memory is DNeo's")
+    if getattr(args, "on_missing", None) != "generate":
+        raise ValueError(
+            "--simulated-memory extracts branch features from the vLLM server: "
+            "--on-missing generate"
+        )
+    if getattr(args, "fsdp_shard", False):
+        raise ValueError("--simulated-memory drafts with the whole model: no FSDP")
+    draft_model.config.rejection_memory = True  # checkpoints declare it
+    features = ExtractedBranchFeatures(
+        args.vllm_endpoint,
+        args.verifier_name_or_path,
+        len(draft_model.target_layer_ids),
+        concurrency=args.memory_concurrency,
+        masked=args.memory_masked,
+    )
+    return SimulatedMemory(
+        features,
+        max_rows=args.max_memory_rows,
+        max_branches=args.memory_branches,
+        anchors=args.memory_anchors,
+        lookahead=args.memory_lookahead,
+        seed=args.seed + (dist.get_rank() if dist.is_initialized() else 0),
+    )
