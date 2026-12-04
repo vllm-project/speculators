@@ -177,9 +177,14 @@ class Eagle3Converter:
             mlp_bias=eagle_config.get("mlp_bias", False),
             tie_word_embeddings=False,
             head_dim=eagle_config.get("head_dim"),
-            **build_llama_config_rope_kwargs(
-                rope_theta=eagle_config.get("rope_theta", 10000.0),
-                rope_scaling=eagle_config.get("rope_scaling"),
+            # transformers >= 5 checkpoints store a single rope_parameters dict
+            **(
+                {"rope_parameters": eagle_config["rope_parameters"]}
+                if "rope_parameters" in eagle_config
+                else build_llama_config_rope_kwargs(
+                    rope_theta=eagle_config.get("rope_theta", 10000.0),
+                    rope_scaling=eagle_config.get("rope_scaling"),
+                )
             ),
             **build_llama_config_dtype_kwarg(
                 eagle_config.get("torch_dtype") or eagle_config.get("dtype")
