@@ -337,6 +337,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
             "fused_linear": fused_linear,
+            "fused_linear_grad_mode": kwargs.get("fused_linear_grad_mode", "auto"),
         }
         return dict(shared), dict(shared)
 
@@ -541,6 +542,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         materialize_logits: bool = True,
         *,
         fused_linear: bool = False,
+        fused_linear_grad_mode: str = "auto",
         correction_kwargs=None,
         loss_kwargs=None,
         **backbone_kwargs,
@@ -572,6 +574,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             layout,
             correction,
             fused_linear=fused_linear,
+            fused_linear_grad_mode=fused_linear_grad_mode,
             loss_config=loss_config,
             gamma=gamma,
             per_position_loss_weight=per_position_loss_weight,
@@ -592,6 +595,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         correction,  # noqa: ARG002 - plain DFlash has no correction output
         *,
         fused_linear: bool = False,
+        fused_linear_grad_mode: str = "auto",
         loss_config: LossConfig | None,
         gamma: float,
         per_position_loss_weight: str,
@@ -614,6 +618,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
                 layout.loss_mask,
                 self.block_size,
                 target_weight=self.verifier_lm_head.weight,
+                grad_mode=fused_linear_grad_mode,
                 **metric_kwargs,
             )
 

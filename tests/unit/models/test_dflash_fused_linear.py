@@ -6,10 +6,13 @@ logits), both configured through ``get_trainer_kwargs`` as the trainer does.
 The loss, every metric and every trainable parameter's gradient must agree.
 """
 
+from unittest import mock
+
 import pytest
 import torch
 from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 
+from speculators.losses import fused_linear as fl
 from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
 
@@ -97,12 +100,14 @@ def _step(
     implementation,
     weighting,
     max_anchors=MAX_ANCHORS,
+    **kwargs,
 ):
     train_kwargs, _ = DFlashDraftModel.get_trainer_kwargs(
         loss_fn=spec,
         loss_implementation=implementation,
         per_position_loss_weight=weighting,
         max_anchors=max_anchors,
+        **kwargs,
     )
     model.zero_grad(set_to_none=True)
     torch.manual_seed(2)  # anchor sampling
@@ -171,6 +176,23 @@ def test_training_step_matches_fused_eager(
     model = _model(sample_from_anchor, torch.float32)
     with torch.compiler.set_stance("force_eager"):
         _compare(model, _inputs(torch.float32), spec, weighting, 1e-5, 1e-3)
+
+
+@requires_gpu
+def test_grad_mode_reaches_fused_linear(monkeypatch):
+    spy = mock.Mock(wraps=fl.fused_linear_compound)
+    monkeypatch.setattr(fl, "fused_linear_compound", spy)
+    model, inputs = _model(False, torch.float32), _inputs(torch.float32)
+    with torch.compiler.set_stance("force_eager"):
+        _step(
+            model,
+            inputs,
+            "kl_div",
+            "fused_linear",
+            "fixed-exp-decay",
+            fused_linear_grad_mode="recompute",
+        )
+    assert spy.call_args.kwargs["grad_mode"] == "recompute"
 
 
 @requires_gpu

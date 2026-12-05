@@ -299,3 +299,7 @@ def test_dflash_fused_linear_options(monkeypatch):
     train_kw, val_kw = DFlashDraftModel.get_trainer_kwargs(**vars(args))
     assert train_kw["fused_linear"]
     assert val_kw["fused_linear"]
+    assert train_kw["fused_linear_grad_mode"] == "auto"
+    args = _parse(monkeypatch, ["--fused-linear-grad-mode", "recompute"])
+    train_kw, _ = DFlashDraftModel.get_trainer_kwargs(**vars(args))
+    assert train_kw["fused_linear_grad_mode"] == "recompute"
