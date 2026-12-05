@@ -75,40 +75,47 @@ def list_checkpoint_keys(checkpoint_dir: str | Path) -> list[str]:
     :return: List of tensor key names present in the checkpoint.
     """
     checkpoint_dir = Path(checkpoint_dir)
+    if not checkpoint_dir.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory not found: {checkpoint_dir}")
 
-    index_path = checkpoint_dir / "model.safetensors.index.json"
-    if index_path.exists():
-        with index_path.open() as f:
+    try:
+        index_path = _resolve_file(
+            checkpoint_dir,
+            "model.safetensors.index.json",
+            fallback_glob="*.safetensors.index.json",
+        )
+        with index_path.open(encoding="utf-8") as f:
             return list(json.load(f)["weight_map"].keys())
-
-    single = checkpoint_dir / "model.safetensors"
-    if single.exists():
+    except FileNotFoundError:
+        single = _resolve_file(
+            checkpoint_dir,
+            "model.safetensors",
+            fallback_glob="*.safetensors",
+        )
         with safe_open(str(single), framework="pt") as f:
             return list(f.keys())
-
-    raise FileNotFoundError(
-        f"No safetensors checkpoint found at {checkpoint_dir}. "
-        "Expected model.safetensors.index.json or model.safetensors."
-    )
 
 
 def load_model_layers(
     layer_names: list[str], model_path: str
 ) -> dict[str, torch.Tensor]:
     """
-    Load one or more named tensors from a HF repo using safetensors shards.
-    Supports both exact keys and suffix pattern matching.
+    Load one or more named tensors from a local directory or HF repo using
+    safetensors checkpoints. Supports both exact keys and suffix pattern matching.
 
     :param layer_names: list of tensor names or suffix patterns to load, e.g.
     ["model.embed_tokens.weight", "lm_head.weight"]
-    :param model_path: either a local directory of huggingface model
-    containing model.safetensors.index
+    :param model_path: local checkpoint directory or HuggingFace repo id
     :return: dict mapping input names/patterns to loaded tensors
     """
     # download the index file or build weight map for single-file models
     try:
-        index_file = _resolve_file(model_path, "model.safetensors.index.json")
-        with Path(index_file).open() as f:
+        index_file = _resolve_file(
+            model_path,
+            "model.safetensors.index.json",
+            fallback_glob="*.safetensors.index.json",
+        )
+        with Path(index_file).open(encoding="utf-8") as f:
             index = json.load(f)
         weight_map: dict[str, str] = index["weight_map"]
     except (FileNotFoundError, EntryNotFoundError):
@@ -116,10 +123,17 @@ def load_model_layers(
             "`model.safetensors.index.json` file not found. "
             "Checking for `model.safetensors` instead."
         )
-        model_file = _resolve_file(model_path, "model.safetensors")
+        model_file = _resolve_file(
+            model_path,
+            "model.safetensors",
+            fallback_glob="*.safetensors",
+        )
+        single_file_name = (
+            model_file.name if Path(model_path).is_dir() else "model.safetensors"
+        )
         # Build virtual weight map for single-file models
         with safe_open(model_file, framework="pt", device="cpu") as f:
-            weight_map = dict.fromkeys(f.keys(), "model.safetensors")
+            weight_map = dict.fromkeys(f.keys(), single_file_name)
 
     # Resolve names: try exact match, then suffix match, then known aliases
     name_to_key = {}  # Maps input name to actual checkpoint key
@@ -149,22 +163,52 @@ def load_model_layers(
     return out
 
 
-def _resolve_file(model_path: str, file_name: str) -> Path:
+def _resolve_file(
+    model_path: str | Path,
+    file_name: str,
+    fallback_glob: str | None = None,
+) -> Path:
     """
-    If model_path is a local directory, return path/<filename> if it exists.
-    Otherwise treat model_path as a HF repo_id and download with hf_hub_download.
+    Resolve a file from a local directory or HuggingFace Hub repo.
+
+    For local directories, checks ``file_name`` first and, when absent and
+    ``fallback_glob`` is provided, falls back to matching that glob pattern
+    (requiring a single match; zero matches raise ``FileNotFoundError`` and
+    multiple matches raise ``ValueError``). For HuggingFace Hub repos,
+    downloads ``file_name`` directly so offline cache resolution is preserved.
 
     :param model_path: local directory or HF repo_id
-    :param file_name: filename to look for or download
+    :param file_name: exact filename to look for or download
+    :param fallback_glob: optional local-only glob pattern tried when
+        ``file_name`` is missing
     :return: local path to the resolved file
     """
     model_path_obj = Path(model_path)
     if model_path_obj.is_dir():
         logger.info("Loading from local directory: {}", model_path)
         p = model_path_obj / file_name
-        if not p.exists():
-            raise FileNotFoundError(f"Expected local file missing: {p}")
-        return p
+        if p.is_file():
+            return p
+        if fallback_glob is not None:
+            matches = sorted(
+                m for m in model_path_obj.glob(fallback_glob) if m.is_file()
+            )
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                matched = ", ".join(str(m.relative_to(model_path_obj)) for m in matches)
+                raise ValueError(
+                    f"Multiple files matching '{fallback_glob}' found in "
+                    f"{model_path_obj}: {matched}. "
+                    "Multiple matching files are not supported."
+                )
+            raise FileNotFoundError(
+                f"Expected local file missing: {p} "
+                f"(and no file matching '{fallback_glob}' found in {model_path_obj})"
+            )
+        raise FileNotFoundError(f"Expected local file missing: {p}")
+
     # Treat as repo_id on the Hub
-    logger.info(f"Loading from huggingface directory: {model_path}: {file_name}")
-    return Path(hf_hub_download(repo_id=model_path, filename=file_name))
+    repo_id = str(model_path)
+    logger.info(f"Loading from huggingface directory: {repo_id}: {file_name}")
+    return Path(hf_hub_download(repo_id=repo_id, filename=file_name))
