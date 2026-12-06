@@ -4,6 +4,7 @@ import torch
 from speculators.losses import resolve_loss_config
 from speculators.models.xpress.metrics import compute_metrics
 from speculators.models.xpress.model_definitions import XPressRefinerHead
+from speculators.train.optimizers import split_named_params_for_muon
 
 
 def _head(block_size: int = 4, rank: int = 8) -> XPressRefinerHead:
@@ -99,6 +100,28 @@ def test_rank_must_be_positive():
             block_size=4,
             rank=0,
         )
+
+
+def test_vocab_factors_use_adamw_under_muon_optimizer():
+    head = _head()
+
+    muon, adamw = split_named_params_for_muon(head)
+    muon_names = {name for name, _ in muon}
+    adamw_names = {name for name, _ in adamw}
+
+    assert muon_names == {
+        "down_h.weight",
+        "down_g.weight",
+        "in_proj.weight",
+        "mlp_gate.weight",
+        "mlp_up.weight",
+        "mlp_down.weight",
+    }
+    assert adamw_names == {
+        "token_embed.weight",
+        "readout.weight",
+        "mix_l",
+    }
 
 
 @pytest.mark.parametrize("sample_from_anchor", [False, True])
