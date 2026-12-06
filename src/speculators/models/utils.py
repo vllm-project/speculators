@@ -4,6 +4,7 @@ from copy import deepcopy
 from functools import cache, partial
 
 import torch
+from torch import nn
 from transformers import AutoConfig, PretrainedConfig
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
@@ -32,6 +33,21 @@ GEMMA_STYLE_FINAL_NORM_MODEL_TYPES = frozenset(
         "qwen3_next",
         "recurrent_gemma",
         "step3p5",
+    )
+)
+
+# Verifier families with no final norm after the decoder stack — their last
+# hidden state feeds directly into `lm_head` (e.g. Qwen4 terminates in
+# `hyper_connection_mixer` with no trailing RMSNorm). Applying an RMSNorm before
+# `verifier_lm_head` would rescale every hidden state and corrupt teacher logits.
+NO_FINAL_NORM_MODEL_TYPES = frozenset(
+    (
+        "qwen4",
+        "qwen4_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
     )
 )
 
@@ -77,24 +93,37 @@ def _verifier_model_type(name_or_path: str) -> str | None:
     return model_type
 
 
-def uses_gemma_style_final_norm(config) -> bool:
-    """Whether the verifier's final norm applies gain ``1 + w`` (not ``w``)."""
+def _config_verifier_model_type(config) -> str | None:
     verifier = getattr(getattr(config, "speculators_config", None), "verifier", None)
     name_or_path = getattr(verifier, "name_or_path", None)
     if not name_or_path:
-        return False
-    model_type = _verifier_model_type(name_or_path)
+        return None
+    return _verifier_model_type(name_or_path)
+
+
+def uses_gemma_style_final_norm(config) -> bool:
+    """Whether the verifier's final norm applies gain ``1 + w`` (not ``w``)."""
+    model_type = _config_verifier_model_type(config)
     return model_type is not None and model_type in GEMMA_STYLE_FINAL_NORM_MODEL_TYPES
 
 
-def resolve_verifier_norm_class(config) -> type:
-    """The RMSNorm class matching the verifier's final-norm weight convention.
+def has_no_final_norm(config) -> bool:
+    """Whether the verifier omits a final norm before ``lm_head``."""
+    model_type = _config_verifier_model_type(config)
+    return model_type is not None and model_type in NO_FINAL_NORM_MODEL_TYPES
 
-    The frozen ``verifier_norm`` must apply the same gain convention the
-    verifier was trained under (`x * (1 + w)` for the Gemma, Qwen3.5,
-    Qwen3-Next and Step3.5 families, `x * w` otherwise), or the
-    reconstructed verifier targets are silently mis-scaled.
+
+def resolve_verifier_norm_class(config) -> type:
+    """The final-norm module class matching the verifier's convention.
+
+    The frozen ``verifier_norm`` must match the verifier's terminal norm:
+    ``nn.Identity`` for architectures with no final norm (Qwen4),
+    ``Gemma3RMSNorm`` (`x * (1 + w)`) for the Gemma, Qwen3.5, Qwen3-Next,
+    Step3.5 and MiniMax-M3 families, and ``Qwen3RMSNorm`` (`x * w`) otherwise,
+    or the reconstructed verifier targets are silently mis-scaled.
     """
+    if has_no_final_norm(config):
+        return nn.Identity
     if uses_gemma_style_final_norm(config):
         return Gemma3RMSNorm
     return Qwen3RMSNorm

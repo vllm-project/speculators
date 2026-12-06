@@ -120,7 +120,7 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
         self.verifier_norm = resolve_verifier_norm_class(config)(
             self.hidden_size, eps=tl_config.rms_norm_eps
         )
-        self.verifier_norm.weight.requires_grad = False
+        self.verifier_norm.requires_grad_(False)
 
         if config.norm_before_fc:
             self.input_norm = self._model_definitions.norm_class(

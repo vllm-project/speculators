@@ -16,6 +16,7 @@ _WEIGHT_ALIASES: dict[str, list[str]] = {
     ],
     "lm_head.weight": ["output.weight", "llm.unembed.weight"],
     "model.norm.weight": [
+        "language_model.norm.weight",
         "llm.norm.weight",
         # HF Mamba-backbone final norm (NemotronH, Mamba, ...); before bare
         # norm.weight so it beats per-layer backbone.layers.N.norm.weight.
@@ -24,16 +25,53 @@ _WEIGHT_ALIASES: dict[str, list[str]] = {
     ],
 }
 
+# Module-path segments belonging to auxiliary towers, per-layer blocks, or MTP
+# heads rather than the language model's top-level final norm.
+_EXCLUDED_FINAL_NORM_SEGMENTS = frozenset(
+    {
+        "audio",
+        "blocks",
+        "layers",
+        "mm_projector",
+        "mtp",
+        "multi_modal_projector",
+        "vision",
+        "visual",
+    }
+)
+_EXCLUDED_FINAL_NORM_SEGMENT_PREFIXES = ("audio_", "mtp_", "vision_", "visual_")
+
+
+def _is_excluded_final_norm_key(key: str, candidate: str) -> bool:
+    prefix = key.removesuffix(f".{candidate}")
+    return any(
+        seg in _EXCLUDED_FINAL_NORM_SEGMENTS
+        or seg.startswith(_EXCLUDED_FINAL_NORM_SEGMENT_PREFIXES)
+        for seg in prefix.split(".")
+    )
+
 
 def _resolve_key(name: str, weight_map: dict[str, str]) -> str | None:
-    """Try exact match, then suffix match, then known aliases.
+    """Try exact match, then dot-bounded suffix match, then known aliases.
 
     When multiple keys share a suffix, the shortest key wins (most specific).
+    For ``model.norm.weight``, suffix matches inside auxiliary towers,
+    per-layer blocks, or MTP modules are ignored so they cannot hijack a
+    missing or longer-prefixed language-model final norm.
     """
+    exclude_non_final_norm = name == "model.norm.weight"
     for candidate in [name, *_WEIGHT_ALIASES.get(name, [])]:
         if candidate in weight_map:
             return candidate
-        matches = [k for k in weight_map if k.endswith(candidate)]
+        suffix = f".{candidate}"
+        matches = [
+            k
+            for k in weight_map
+            if k.endswith(suffix)
+            and not (
+                exclude_non_final_norm and _is_excluded_final_norm_key(k, candidate)
+            )
+        ]
         if matches:
             return min(matches, key=len)
     return None

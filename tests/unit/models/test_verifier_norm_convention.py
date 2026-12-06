@@ -13,20 +13,29 @@ are silently mis-scaled.
 from __future__ import annotations
 
 import json
+import warnings
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 import torch
+from safetensors.torch import save_file
+from torch import nn
 from transformers import LlamaConfig
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
-from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
+from transformers.models.qwen3.modeling_qwen3 import Qwen3Config, Qwen3RMSNorm
 
 from speculators import SpeculatorsConfig, VerifierConfig
+from speculators.losses import resolve_loss_config
 from speculators.models.dflash.core import DFlashDraftModel, DFlashSpeculatorConfig
+from speculators.models.dflash2.config import DFlash2SpeculatorConfig
+from speculators.models.dflash2.core import DFlash2DraftModel
 from speculators.models.eagle3 import Eagle3DraftModel, Eagle3SpeculatorConfig
+from speculators.models.mtp.config import MTPSpeculatorConfig
+from speculators.models.mtp.core import MTPDraftModel
 from speculators.models.utils import (
     _verifier_model_type,
+    has_no_final_norm,
     resolve_verifier_norm_class,
     uses_gemma_style_final_norm,
 )
@@ -287,3 +296,229 @@ def test_custom_code_verifier_resolves_without_trust_remote_code(
     monkeypatch.setattr("speculators.models.utils.AutoConfig.from_pretrained", _refuse)
 
     assert _verifier_model_type(str(verifier_dir)) == "gemma3"
+
+
+@pytest.mark.parametrize(
+    ("model_type", "text_model_type", "expected"),
+    [
+        ("qwen4", "", True),
+        ("qwen4", "qwen4_text", True),
+        ("qwen4_exp", "", True),
+        ("qwen4_exp", "qwen4_exp_text", True),
+        ("qwen4_moe", "", True),
+        ("qwen4_moe", "qwen4_moe_text", True),
+        ("qwen3_5_moe", "qwen3_5_moe_text", False),
+        ("qwen3", "", False),
+        ("llama", "", False),
+    ],
+    ids=[
+        "qwen4",
+        "qwen4_text_nested",
+        "qwen4_exp",
+        "qwen4_exp_text_nested",
+        "qwen4_moe",
+        "qwen4_moe_text_nested",
+        "qwen3_5_moe_negative",
+        "qwen3_negative",
+        "llama_negative",
+    ],
+)
+def test_no_final_norm_detection_by_verifier_model_type(
+    tmp_path, model_type: str, text_model_type: str, expected: bool
+):
+    """Qwen4 verifiers have no final norm and resolve verifier_norm to nn.Identity."""
+    model = _make_model(DFlashDraftModel, draft_vocab_size=64)
+    _point_at_fake_verifier(model, tmp_path, model_type, text_model_type)
+    assert has_no_final_norm(model.config) is expected
+    assert (resolve_verifier_norm_class(model.config) is nn.Identity) is expected
+    if expected:
+        assert uses_gemma_style_final_norm(model.config) is False
+
+
+def test_no_final_norm_construction_across_draft_models(tmp_path):
+    """DFlash, DFlash2, Eagle3, and MTP all initialize nn.Identity cleanly."""
+    verifier_dir = tmp_path / "qwen4_moe"
+    verifier_dir.mkdir()
+    (verifier_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_moe",
+                "text_config": {"model_type": "qwen4_moe_text"},
+            }
+        )
+    )
+    tl_cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        _attn_implementation="eager",  # type: ignore[call-arg]
+    )
+
+    def _spec_cfg(algorithm: str) -> SpeculatorsConfig:
+        return SpeculatorsConfig(
+            algorithm=algorithm,
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(name_or_path=str(verifier_dir), architectures=[]),
+        )
+
+    dflash = DFlashDraftModel(
+        DFlashSpeculatorConfig(
+            transformer_layer_config=tl_cfg,
+            draft_vocab_size=64,
+            block_size=4,
+            aux_hidden_state_layer_ids=[0, 1],
+            mask_token_id=0,
+            speculators_config=_spec_cfg("dflash"),
+        )
+    )
+    dflash2 = DFlash2DraftModel(
+        DFlash2SpeculatorConfig(
+            transformer_layer_config=tl_cfg,
+            draft_vocab_size=64,
+            block_size=4,
+            aux_hidden_state_layer_ids=[0, 1],
+            mask_token_id=0,
+            speculators_config=_spec_cfg("dflash2"),
+        )
+    )
+    eagle3 = Eagle3DraftModel(
+        Eagle3SpeculatorConfig(
+            transformer_layer_config=LlamaConfig(
+                vocab_size=64,
+                hidden_size=16,
+                intermediate_size=32,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+            ),
+            draft_vocab_size=64,
+            speculators_config=_spec_cfg("eagle3"),
+        )
+    )
+    mtp = MTPDraftModel(
+        MTPSpeculatorConfig(
+            transformer_layer_config=tl_cfg,
+            speculators_config=_spec_cfg("mtp"),
+        )
+    )
+
+    for model in (dflash, dflash2, eagle3, mtp):
+        assert type(model.verifier_norm) is nn.Identity
+
+
+@pytest.mark.parametrize("include_vision_norm", [True, False], ids=["mm", "text_only"])
+def test_qwen4_no_final_norm_load_forward_and_roundtrip(
+    tmp_path, include_vision_norm: bool
+):
+    """Synthetic Qwen4 verifier loads cleanly, skips final norm, and round-trips."""
+    torch.manual_seed(0)
+    vocab_size, hidden_size = 64, 16
+    verifier_dir = tmp_path / "qwen4_verifier"
+    verifier_dir.mkdir()
+    (verifier_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_moe",
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "hidden_size": hidden_size,
+                    "vocab_size": vocab_size,
+                },
+            }
+        )
+    )
+
+    embed_w = torch.randn(vocab_size, hidden_size)
+    lm_head_w = torch.randn(vocab_size, hidden_size)
+    checkpoint_tensors = {
+        "model.language_model.embed_tokens.weight": embed_w,
+        "lm_head.weight": lm_head_w,
+        "model.language_model.layers.0.linear_attn.norm.weight": torch.randn(8),
+        "model.language_model.hyper_connection_mixer.hc_norm.weight": torch.randn(
+            4 * hidden_size
+        ),
+        "mtp.layers.0.self_attn.q_norm.weight": torch.randn(32),
+    }
+    if include_vision_norm:
+        checkpoint_tensors["model.visual.merger.norm.weight"] = torch.randn(36)
+    save_file(checkpoint_tensors, str(verifier_dir / "model.safetensors"))
+
+    tl_cfg = Qwen3Config(
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        _attn_implementation="eager",  # type: ignore[call-arg]
+    )
+    cfg = DFlash2SpeculatorConfig(
+        transformer_layer_config=tl_cfg,
+        draft_vocab_size=vocab_size,
+        block_size=4,
+        aux_hidden_state_layer_ids=[0, 1],
+        mask_token_id=0,
+        sample_from_anchor=True,
+        selector_rank=8,
+        selector_top_k=4,
+        speculators_config=SpeculatorsConfig(
+            algorithm="dflash2",
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(name_or_path=str(verifier_dir), architectures=[]),
+        ),
+    )
+
+    model = DFlash2DraftModel(cfg)
+    assert type(model.verifier_norm) is nn.Identity
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model.load_verifier_weights()
+    assert not [w for w in caught if issubclass(w.category, UserWarning)]
+    assert torch.equal(model.embed_tokens.weight, embed_w)
+    assert torch.equal(model.lm_head.weight, lm_head_w)
+    assert torch.equal(model.verifier_lm_head.weight, lm_head_w)
+
+    # Target construction must pass verifier_last_hidden_states straight to
+    # verifier_lm_head without RMSNorm rescaling.
+    seq_len = 8
+    verifier_last = torch.randn(1, seq_len, hidden_size) * 3.0
+    block_positions = torch.arange(4, dtype=torch.long)
+    targets = model._build_targets(verifier_last, block_positions)
+    expected_targets = torch.nn.functional.linear(
+        verifier_last[:, block_positions], lm_head_w
+    )
+    torch.testing.assert_close(targets, expected_targets)
+
+    # End-to-end forward pass succeeds on CPU.
+    _, loss, _ = model(
+        hidden_states=torch.randn(1, seq_len, 2 * hidden_size),
+        input_ids=torch.randint(0, vocab_size, (1, seq_len)),
+        loss_mask=torch.ones(1, seq_len, dtype=torch.long),
+        verifier_last_hidden_states=verifier_last,
+        document_ids=torch.zeros(1, seq_len, dtype=torch.long),
+        loss_config=resolve_loss_config("kl_div", "eager"),
+    )
+    assert torch.isfinite(loss)
+
+    # save_pretrained -> from_pretrained round-trip preserves nn.Identity and
+    # reloads verifier weights without warning.
+    draft_dir = tmp_path / "draft"
+    model.save_pretrained(draft_dir)
+    with warnings.catch_warnings(record=True) as reload_warnings:
+        warnings.simplefilter("always")
+        reloaded = cast(
+            "DFlash2DraftModel",
+            DFlash2DraftModel.from_pretrained(draft_dir, local_files_only=True),
+        )
+    assert not [w for w in reload_warnings if issubclass(w.category, UserWarning)]
+    assert type(reloaded.verifier_norm) is nn.Identity
+    assert torch.equal(reloaded.embed_tokens.weight, embed_w)
+    assert torch.equal(reloaded.verifier_lm_head.weight, lm_head_w)
