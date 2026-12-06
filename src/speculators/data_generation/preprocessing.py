@@ -583,12 +583,12 @@ def _preprocess_batch(
 def _unify_conversation_column(ds: HFDataset) -> HFDataset:
     """Unifying ``messages`` and ``conversations`` from dataset, right after loading.
 
-    A dataset with only ``messages`` is renamed. When both columns exist
-    (e.g. a folder mixing the two formats), each row picks the ``messages``
-    value when non-empty and falls back to its ``conversations`` value --
-    the same row-by-row precedence regenerate-responses uses. Datasets
-    without a ``messages`` column (pretokenized rows, presets) pass through
-    untouched.
+    A dataset with only ``messages`` is renamed to ``conversations``. When
+    both columns exist, each row picks the ``messages`` value when
+    non-empty and falls back to its ``conversations`` value. Datasets
+    without a ``messages`` column (pretokenized rows, presets) pass
+    through untouched. On-disk mixes of the two formats are not supported,
+    so pass each source as a separate ``--data`` argument instead.
     """
     cols = set(ds.column_names)
     if "messages" not in cols:
