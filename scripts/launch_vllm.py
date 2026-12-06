@@ -456,12 +456,13 @@ def _build_train_cmd(args, vllm_args):
     )
     if hasattr(config, "text_config"):
         config = config.text_config
-    num_hidden_layers = config.num_hidden_layers
+    # Looped verifiers number captures by execution order.
+    capture_depth = getattr(config, "num_layer_visits", config.num_hidden_layers)
 
     if args.target_layer_ids:
         target_layer_ids = args.target_layer_ids
-        if args.include_last_layer and num_hidden_layers not in target_layer_ids:
-            target_layer_ids.append(num_hidden_layers)
+        if args.include_last_layer and capture_depth not in target_layer_ids:
+            target_layer_ids.append(capture_depth)
         warnings.warn(
             f"Using custom target layer ids {target_layer_ids}. These "
             "must also be explicitly passed into the training script.",
@@ -470,20 +471,20 @@ def _build_train_cmd(args, vllm_args):
     else:
         target_layer_ids = [
             2,
-            num_hidden_layers // 2,
-            num_hidden_layers - 3,
-            num_hidden_layers,
+            capture_depth // 2,
+            capture_depth - 3,
+            capture_depth,
         ]
-    # Layer id ``num_hidden_layers`` (the final hidden state) is valid: the
+    # Layer id ``capture_depth`` (the final hidden state) is valid: the
     # default above and --include-last-layer both emit it.
     if (
         min(target_layer_ids) < 0
-        or max(target_layer_ids) > num_hidden_layers
+        or max(target_layer_ids) > capture_depth
         or len(set(target_layer_ids)) != len(target_layer_ids)
     ):
         raise ValueError(
             f"Invalid target layer ids {target_layer_ids}; ids must be "
-            f"distinct and within [0, {num_hidden_layers}]."
+            f"distinct and within [0, {capture_depth}]."
         )
 
     speculative_config = {

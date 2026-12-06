@@ -1,5 +1,6 @@
 """launch_vllm.py rejects invalid target layer ids before building the vLLM command."""
 
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,3 +41,28 @@ def test_launch_rejects_invalid_target_layer_ids(
     else:
         with pytest.raises(ValueError, match="distinct and within"):
             launch_vllm.main()
+
+
+@pytest.mark.parametrize("ids", [[0, 41, 42, 47], [0, 41, 42, 47, 48]])
+def test_launch_uses_logical_layer_visits(ids, monkeypatch):
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        classmethod(
+            lambda *_a, **_k: SimpleNamespace(num_hidden_layers=24, num_layer_visits=48)
+        ),
+    )
+    args = SimpleNamespace(
+        model="verifier",
+        trust_remote_code=False,
+        target_layer_ids=ids.copy(),
+        include_last_layer=True,
+        hidden_states_backend="file",
+        hidden_states_path="/tmp/hidden_states",
+    )
+    with pytest.warns(UserWarning, match="Using custom target layer ids"):
+        command = launch_vllm._build_train_cmd(args, [])
+    spec = json.loads(command[command.index("--speculative_config") + 1])
+    assert spec["draft_model_config"]["hf_config"][
+        "eagle_aux_hidden_state_layer_ids"
+    ] == [0, 41, 42, 47, 48]

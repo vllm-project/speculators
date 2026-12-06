@@ -54,3 +54,15 @@ def test_explicit_out_of_bounds_ids_are_rejected(ids, monkeypatch):
     _verifier_with(28, monkeypatch)
     with pytest.raises(ValueError, match="distinct and within"):
         resolve_target_layer_ids(ids, "verifier")
+
+
+def test_explicit_ids_use_logical_layer_visits(monkeypatch):
+    monkeypatch.setattr(
+        model_utils,
+        "get_verifier_config",
+        lambda *_a, **_k: SimpleNamespace(num_hidden_layers=24, num_layer_visits=48),
+    )
+    ids = [0, 41, 42, 47, 48]
+    assert resolve_target_layer_ids(ids, "verifier") == ids
+    with pytest.raises(ValueError, match=r"within \[0, 48\]"):
+        resolve_target_layer_ids([0, 49], "verifier")

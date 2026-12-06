@@ -133,10 +133,14 @@ def resolve_target_layer_ids(
     verifier_name_or_path: str,
     trust_remote_code: bool = False,
 ) -> list[int]:
-    num_layers = get_verifier_config(
+    verifier_config = get_verifier_config(
         verifier_name_or_path,
         trust_remote_code=trust_remote_code,
-    ).num_hidden_layers
+    )
+    # Looped verifiers number captures by execution order.
+    num_layers = getattr(
+        verifier_config, "num_layer_visits", verifier_config.num_hidden_layers
+    )
 
     if target_layer_ids is None:
         explicit = False
@@ -156,12 +160,12 @@ def resolve_target_layer_ids(
         if explicit:
             raise ValueError(
                 f"target_layer_ids must be distinct and within [0, {num_layers}] "
-                f"for a verifier with {num_layers} hidden layers, "
+                f"for a verifier with capture depth {num_layers}, "
                 f"got {target_layer_ids}"
             )
         raise ValueError(
             f"Default target layer ids {target_layer_ids} are invalid for a verifier "
-            f"with {num_layers} hidden layers; pass --target-layer-ids explicitly."
+            f"with capture depth {num_layers}. Pass --target-layer-ids explicitly."
         )
 
     if not explicit:
