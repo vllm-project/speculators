@@ -702,7 +702,8 @@ def _load_hf_dataset(spec: str) -> tuple[HFDataset, None]:
 
     Returns:
         Tuple of (raw_dataset, None). No normalize_fn is applied: the dataset
-        must already be in conversations format.
+        must already be in conversations or messages format (unified to
+        ``conversations`` right after loading).
 
     Raises:
         ValueError: If the spec is malformed or the loaded dataset has no
