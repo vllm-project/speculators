@@ -167,14 +167,10 @@ def create_transformer_layer_config(  # noqa: C901
         )
 
     config_class = DRAFT_ARCH_CONFIGS[draft_arch]
-    verifier_config = AutoConfig.from_pretrained(
+    verifier_config = get_verifier_config(
         verifier_name_or_path,
         trust_remote_code=trust_remote_code,
     )
-
-    # For multimodal models (Qwen3VL, etc.), extract text_config
-    if hasattr(verifier_config, "text_config"):
-        verifier_config = verifier_config.text_config
 
     if getattr(verifier_config, "is_heterogeneous", False) and hasattr(
         verifier_config, "allow_global_per_layer_attribute_access"
@@ -454,12 +450,10 @@ def _resolve_vocab_mappings(args: argparse.Namespace):
         )
 
     logger.info("No --draft-vocab-size given; using the full verifier vocab")
-    verifier_config = AutoConfig.from_pretrained(
+    verifier_config = get_verifier_config(
         args.verifier_name_or_path,
         trust_remote_code=args.trust_remote_code,
     )
-    if hasattr(verifier_config, "text_config"):
-        verifier_config = verifier_config.text_config
     return (None, None, verifier_config.vocab_size), None
 
 

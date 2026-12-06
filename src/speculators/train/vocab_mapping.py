@@ -7,7 +7,8 @@ from pathlib import Path
 import torch
 from datasets import Dataset as HFDataset
 from tqdm import tqdm  # type: ignore[import-untyped]
-from transformers import AutoConfig
+
+from speculators.models.utils import get_verifier_config
 
 logger = logging.getLogger("speculators")
 
@@ -147,13 +148,8 @@ def get_target_vocab_size(
         # it cannot narrow through the has_model boolean.
         raise ValueError("Must specify either target-vocab-size or target-model-path")
 
-    config = AutoConfig.from_pretrained(
+    config = get_verifier_config(
         target_model_path,
         trust_remote_code=trust_remote_code,
     )
-
-    # For multimodal models (Qwen3VL, etc.), extract text_config
-    if hasattr(config, "text_config"):
-        config = config.text_config
-
     return config.vocab_size

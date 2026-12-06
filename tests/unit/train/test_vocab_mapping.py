@@ -1,10 +1,13 @@
 """Tests for speculators.train.vocab_mapping."""
 
+import json
+
 import torch
 
 from speculators.train.vocab_mapping import (
     build_vocab_mappings_from_distribution,
     combine_token_frequency_distributions,
+    get_target_vocab_size,
     save_token_frequency_distribution,
 )
 
@@ -101,3 +104,21 @@ def test_save_token_frequency_distribution_reuses_existing_file(tmp_path):
 
     assert result == out
     assert torch.load(out, weights_only=True) == {9: 9}
+
+
+def test_get_target_vocab_size_unrecognized_model_type_raw_fallback(tmp_path):
+    model_dir = tmp_path / "unrecognized_vlm"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "unrecognized_vlm",
+                "text_config": {
+                    "model_type": "unrecognized_vlm_text",
+                    "vocab_size": 248320,
+                },
+            }
+        )
+    )
+
+    assert get_target_vocab_size(None, model_dir) == 248320

@@ -445,18 +445,79 @@ def _save_vllm_provenance(
             _warn(f"could not save {artifact}: {exc}")
 
 
-def _build_train_cmd(args, vllm_args):
-    from transformers import AutoConfig  # noqa: PLC0415
-
-    config = AutoConfig.from_pretrained(
-        args.model,
-        trust_remote_code=args.trust_remote_code,
+def _resolve_capture_depth(model: str, *, trust_remote_code: bool = False) -> int:
+    """Resolve logical layer capture depth via AutoConfig with raw JSON fallback."""
+    # Standalone copy of speculators.models.utils.get_verifier_config fallback:
+    # launch_vllm.py runs in vLLM containers without speculators installed.
+    from transformers import AutoConfig, PretrainedConfig  # noqa: PLC0415
+    from transformers.models.auto.configuration_auto import (  # noqa: PLC0415
+        CONFIG_MAPPING,
     )
-    if hasattr(config, "text_config"):
-        config = config.text_config
+
+    try:
+        config = AutoConfig.from_pretrained(
+            model,
+            trust_remote_code=trust_remote_code,
+        )
+    except ValueError as err:
+        try:
+            config_dict, _ = PretrainedConfig.get_config_dict(model)
+        except (OSError, ValueError):
+            raise err from None
+
+        model_type = config_dict.get("model_type")
+        has_remote_code = (
+            isinstance(config_dict.get("auto_map"), dict)
+            and "AutoConfig" in config_dict["auto_map"]
+        )
+        if (
+            not isinstance(model_type, str)
+            or not model_type
+            or has_remote_code
+            or model_type in CONFIG_MAPPING
+        ):
+            raise
+
+        text_config = config_dict.get("text_config")
+        target = (
+            text_config
+            if isinstance(text_config, dict) and text_config
+            else config_dict
+        )
+        # Looped Transformers configs expose logical depth separately.
+        capture_depth = target.get("total_num_hidden_layers") or target.get(
+            "num_hidden_layers"
+        )
+        if capture_depth is None:
+            raise
+        _warn(
+            f"Transformers does not recognize model_type '{model_type}' for "
+            f"'{model}'; reading capture depth from raw config.json."
+        )
+        return int(capture_depth)
+
+    text_config = getattr(config, "text_config", None)
+    if isinstance(text_config, dict):
+        if text_config:
+            # Looped Transformers configs expose logical depth separately.
+            capture_depth = (
+                text_config.get("total_num_hidden_layers")
+                or text_config["num_hidden_layers"]
+            )
+            return int(capture_depth)
+    elif text_config is not None:
+        config = text_config
     # Looped Transformers configs expose logical depth separately.
     capture_depth = (
         getattr(config, "total_num_hidden_layers", None) or config.num_hidden_layers
+    )
+    return int(capture_depth)
+
+
+def _build_train_cmd(args, vllm_args):
+    capture_depth = _resolve_capture_depth(
+        args.model,
+        trust_remote_code=args.trust_remote_code,
     )
 
     if args.target_layer_ids:

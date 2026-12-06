@@ -208,9 +208,7 @@ def test_create_layer_config_layer_types(
     """full_attention_indices selects per-layer attention; sliding window stays
     enabled unless every layer opts into full attention."""
     verifier = _make_verifier_namespace()
-    with patch(
-        "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
-    ):
+    with patch("speculators.train.cli.get_verifier_config", return_value=verifier):
         config = create_transformer_layer_config(
             "target",
             num_layers=num_layers,
@@ -228,9 +226,7 @@ def test_create_layer_config_rejects_out_of_range_indices(bad_indices):
     """full_attention_indices outside [0, num_layers) is a hard error."""
     verifier = _make_verifier_namespace()
     with (
-        patch(
-            "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
-        ),
+        patch("speculators.train.cli.get_verifier_config", return_value=verifier),
         pytest.raises(ValueError, match="valid draft layer ids"),
     ):
         create_transformer_layer_config(
@@ -244,9 +240,7 @@ def test_create_layer_config_rejects_out_of_range_indices(bad_indices):
 
 
 def _layer_config_for(verifier):
-    with patch(
-        "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
-    ):
+    with patch("speculators.train.cli.get_verifier_config", return_value=verifier):
         return create_transformer_layer_config(
             "target",
             num_layers=1,
@@ -651,9 +645,7 @@ def test_build_draft_model_routing(
 
 
 def _create_layer_config_for(verifier: SimpleNamespace):
-    with patch(
-        "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
-    ):
+    with patch("speculators.train.cli.get_verifier_config", return_value=verifier):
         return create_transformer_layer_config(
             "target",
             num_layers=2,
@@ -804,3 +796,56 @@ def test_hetero_verifier_rejects_inconsistent_geometry():
     )
     with pytest.raises(ValueError, match="Inconsistent draft attention geometry"):
         _create_layer_config_for(verifier)
+
+
+def test_create_layer_config_unrecognized_model_type_raw_fallback(tmp_path: Path):
+    """Unrecognized verifier model_type falls back to raw JSON."""
+    verifier_dir = tmp_path / "unrecognized_vlm"
+    verifier_dir.mkdir()
+    (verifier_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["UnrecognizedVlmForConditionalGeneration"],
+                "model_type": "unrecognized_vlm",
+                "tie_word_embeddings": False,
+                "text_config": {
+                    "model_type": "unrecognized_vlm_text",
+                    "hidden_size": 2048,
+                    "vocab_size": 248320,
+                    "num_hidden_layers": 40,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "hidden_act": "silu",
+                    "max_position_embeddings": 262144,
+                    "initializer_range": 0.02,
+                    "rms_norm_eps": 1e-6,
+                    "rope_parameters": {
+                        "mrope_interleaved": True,
+                        "mrope_section": [11, 11, 10],
+                        "partial_rotary_factor": 0.25,
+                        "rope_theta": 10000000,
+                        "rope_type": "default",
+                    },
+                },
+            }
+        )
+    )
+
+    with pytest.warns(UserWarning, match="3 x hidden_size"):
+        config = create_transformer_layer_config(
+            verifier_name_or_path=str(verifier_dir),
+            num_layers=5,
+            draft_arch="qwen3",
+            hidden_act=None,
+            sliding_window=2048,
+            full_attention_indices=[],
+        )
+
+    assert isinstance(config, Qwen3Config)
+    assert config.hidden_size == 2048
+    assert config.vocab_size == 248320
+    assert config.intermediate_size == 6144
+    assert isinstance(config.rope_parameters, dict)
+    assert config.rope_parameters.get("mrope_section") == [44, 44, 40]
+    assert config.rope_parameters.get("partial_rotary_factor") == 1.0

@@ -2,9 +2,12 @@ import logging
 import warnings
 from copy import deepcopy
 from functools import cache, partial
+from pathlib import Path
+from typing import Any
 
 import torch
 from transformers import AutoConfig, PretrainedConfig
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
@@ -108,16 +111,78 @@ def conditional_torch_compile(func=None, *args, **kwargs):
     return func
 
 
+class _RawPretrainedConfig(PretrainedConfig):
+    """PretrainedConfig preserving an instance ``model_type`` on serialization."""
+
+    def to_dict(self) -> dict[str, Any]:
+        output = super().to_dict()
+        if self.model_type:
+            output["model_type"] = self.model_type
+        return output
+
+
+def _config_from_raw_dict(config_dict: dict[str, Any]) -> PretrainedConfig:
+    model_type = config_dict.get("model_type")
+    if isinstance(model_type, str) and model_type in CONFIG_MAPPING:
+        return CONFIG_MAPPING[model_type].from_dict(config_dict)
+    return _RawPretrainedConfig.from_dict(config_dict)
+
+
 def get_verifier_config(
-    verifier_name_or_path: str,
+    verifier_name_or_path: str | Path,
     trust_remote_code: bool = False,
 ) -> PretrainedConfig:
-    verifier_config = AutoConfig.from_pretrained(
-        verifier_name_or_path,
-        trust_remote_code=trust_remote_code,
-    )
-    if hasattr(verifier_config, "text_config"):
-        verifier_config = verifier_config.text_config
+    try:
+        verifier_config = AutoConfig.from_pretrained(
+            verifier_name_or_path,
+            trust_remote_code=trust_remote_code,
+        )
+    except ValueError as err:
+        try:
+            config_dict, _ = PretrainedConfig.get_config_dict(verifier_name_or_path)
+        except (OSError, ValueError):
+            raise err from None
+
+        model_type = config_dict.get("model_type")
+        has_remote_code = (
+            isinstance(config_dict.get("auto_map"), dict)
+            and "AutoConfig" in config_dict["auto_map"]
+        )
+        if (
+            not isinstance(model_type, str)
+            or not model_type
+            or has_remote_code
+            or model_type in CONFIG_MAPPING
+        ):
+            raise
+
+        text_config = config_dict.get("text_config")
+        if isinstance(text_config, dict) and text_config:
+            target_dict = dict(text_config)
+            if "tie_word_embeddings" not in target_dict and isinstance(
+                config_dict.get("tie_word_embeddings"), bool
+            ):
+                target_dict["tie_word_embeddings"] = config_dict["tie_word_embeddings"]
+            if not target_dict.get("model_type"):
+                target_dict["model_type"] = model_type
+        else:
+            target_dict = dict(config_dict)
+
+        logger.warning(
+            "Transformers does not recognize model_type '%s' for verifier '%s'; "
+            "falling back to raw config.json.",
+            model_type,
+            verifier_name_or_path,
+        )
+        return _config_from_raw_dict(target_dict)
+
+    text_config = getattr(verifier_config, "text_config", None)
+    if isinstance(text_config, dict):
+        if text_config:
+            return _config_from_raw_dict(text_config)
+        return verifier_config
+    if text_config is not None:
+        return text_config
     return verifier_config
 
 
