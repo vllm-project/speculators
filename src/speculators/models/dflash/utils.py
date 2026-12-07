@@ -26,6 +26,9 @@ def select_anchors(
     loss_mask: torch.Tensor,  # shape: [1, total_seq_len]
     num_anchors: int,
     block_size: int,
+    min_followups_supervised: int = 0,
+    min_position: int = 0,
+    document_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Randomly select anchor positions from valid tokens in sequence.
 
@@ -33,6 +36,15 @@ def select_anchors(
         loss_mask: Binary mask indicating valid positions [1, total_seq_len]
         n: Number of anchors to select per batch item
         block_size: Block size (last block_size positions excluded)
+        min_followups_supervised: Require the next N positions after the
+            anchor to be supervised too (D-MTP layouts require T1 and T2 so
+            each sampled block carries both a real fused T1 and at least one
+            trained slot, matching the official SpecForge anchor validity).
+        min_position: Smallest admissible anchor index. D-MTP layouts pass 1
+            so the T1-predicting MTP hidden at ``anchor - 1`` never clamps to
+            a misaligned row 0.
+        document_ids: Packed document IDs. When supplied, the MTP predictor
+            and the entire sampled draft block must belong to one document.
 
     Returns:
         tuple: (anchors, anchor_valid)
@@ -47,6 +59,15 @@ def select_anchors(
 
     valid_mask = loss_mask.bool().clone()
     valid_mask[:, -block_size:] = False
+    for offset in range(1, min_followups_supervised + 1):
+        valid_mask[:, :-offset] &= loss_mask.bool()[:, offset:]
+    if min_position > 0:
+        valid_mask[:, :min_position] = False
+    if document_ids is not None:
+        # Document IDs are contiguous. Check both endpoints of [A-1, A+B-1].
+        same_doc = document_ids[:, :-block_size] == document_ids[:, block_size:]
+        valid_mask[:, 1 : 1 + same_doc.size(1)] &= same_doc
+        valid_mask &= document_ids >= 0
 
     valid_indices = torch.nonzero(valid_mask.squeeze(0), as_tuple=False).squeeze(
         -1
@@ -88,6 +109,7 @@ def block_positions_and_loss_decay(
     per_position_loss_weight: str,
     dpace_alpha: float,
     sample_from_anchor: bool,
+    first_pred_slot: int = 1,
 ):
     """Build slot indices and the configured loss-decay function."""
     pos_idx = (
@@ -102,6 +124,9 @@ def block_positions_and_loss_decay(
         )
     else:
         decay_fn = partial(
-            dflash_loss_decay, gamma=gamma, sample_from_anchor=sample_from_anchor
+            dflash_loss_decay,
+            gamma=gamma,
+            sample_from_anchor=sample_from_anchor,
+            first_pred_slot=first_pred_slot,
         )
     return pos_idx, decay_fn

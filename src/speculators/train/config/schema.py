@@ -541,13 +541,33 @@ class DFlash2Args(_Group):
         ge=0.0,
         description="DFlash2: weight of the candidate-selector K-way CE term.",
     )
-    selector_miss_policy: Literal["replace", "strict"] = Field(
-        default="replace",
+    selector_miss_policy: Literal["replace", "strict"] | None = Field(
+        default=None,
         description=(
             "DFlash2 selector target-miss policy. 'replace' inserts the gold token "
             "into the training candidates; 'strict' leaves top-K unchanged and "
-            "excludes that position from selector CE. Unary loss remains active."
+            "excludes that position from selector CE (official SpecForge behavior). "
+            "Unary loss remains active. Unset picks the per-model default: "
+            "'replace' for DFlash2, 'strict' for D-MTP2."
         ),
+    )
+
+
+class DMTPArgs(_Group):
+    """D-MTP / D-MTP2 first-token knobs (v1.5 joint MTP training)."""
+
+    dmtp_train_mtp: bool | None = Field(
+        default=None,
+        description="D-MTP(2) v1.5 joint training: unfreeze the MTP block and "
+        "add the T1 LogTV term. With --from-pretrained, overrides the "
+        "checkpoint config's train_mtp when set; unset keeps the checkpoint "
+        "value (fresh builds default to frozen MTP).",
+    )
+    t1_loss_alpha: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="D-MTP(2): weight of the T1 LogTV term during joint MTP "
+        "training (only active when train_mtp is enabled).",
     )
 
 
@@ -660,6 +680,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "logging": LoggingArgs,
     "dflash": DFlashArgs,
     "dflash2": DFlash2Args,
+    "dmtp": DMTPArgs,
     "dspark": DSparkArgs,
     "xpress": XPressArgs,
     "peagle": PEagleArgs,
@@ -672,6 +693,7 @@ _GROUPS: dict[str, type[_Group]] = {
 # falls back to the generic default below.
 _DEFAULT_LOSS_FN: dict[str, str] = {
     "dflash": "ce",
+    "dmtp": "ce",
     "xpress": '{"ce": 0.1, "tv": 0.9}',
 }
 _DEFAULT_BLOCK_SIZE: dict[str, int] = {"dflash": 16, "xpress": 16}
@@ -758,8 +780,8 @@ class TrainConfig(BaseSettings):
 
     speculator_type: str = Field(
         default="eagle3",
-        description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp).",
+        description="Type of speculator model to train (eagle3, dflash, "
+        "dflash2, dmtp, dmtp2, dspark, xpress, peagle, mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -785,6 +807,7 @@ class TrainConfig(BaseSettings):
     logging: LoggingArgs = Field(default_factory=LoggingArgs)
     dflash: DFlashArgs = Field(default_factory=DFlashArgs)
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
+    dmtp: DMTPArgs = Field(default_factory=DMTPArgs)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
@@ -825,6 +848,8 @@ class TrainConfig(BaseSettings):
         is_dflash = self.speculator_type == "dflash"
         is_dflash_family = self.speculator_type in {
             "dflash",
+            "dmtp",
+            "dmtp2",
             "dspark",
             "dflash2",
             "xpress",
@@ -836,7 +861,10 @@ class TrainConfig(BaseSettings):
         if self.draft.norm_output is None:
             self.draft.norm_output = is_eagle3
         if self.draft.sliding_window_non_causal is None:
-            self.draft.sliding_window_non_causal = self.speculator_type == "dflash2"
+            self.draft.sliding_window_non_causal = self.speculator_type in {
+                "dflash2",
+                "dmtp2",
+            }
         if self.optimizer.muon_lr is None:
             self.optimizer.muon_lr = self.optimizer.lr
         if self.draft.num_layers is None:

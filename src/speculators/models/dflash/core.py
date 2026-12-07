@@ -44,6 +44,8 @@ _compiled_create_block_mask = torch.compile(create_block_mask)
 class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig  # type: ignore[misc]
     supports_gradient_checkpointing = True  # noqa: D003  # Qwen3DFlashDecoderLayer inherits GradientCheckpointingLayer
+    _anchor_min_followups_supervised = 0
+    _anchor_min_position = 0
     _no_split_modules = ["Qwen3DFlashDecoderLayer"]
     _keys_to_ignore_on_load_missing: ClassVar[list[str]] = [  # type: ignore[misc]
         "embed_tokens.weight",
@@ -276,7 +278,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             if sample_from_anchor_arg is None
             else sample_from_anchor_arg
         )
-        default_non_causal = algorithm == "dflash2"
+        default_non_causal = algorithm in {"dflash2", "dmtp2"}
         non_causal_arg = kwargs.get("sliding_window_non_causal")
         sliding_window_non_causal = (
             default_non_causal if non_causal_arg is None else non_causal_arg
@@ -387,7 +389,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         total_seq_len = loss_mask.shape[1]
 
         anchor_positions, anchor_valid = select_anchors(
-            loss_mask, max_anchors, self.block_size
+            loss_mask,
+            max_anchors,
+            self.block_size,
+            min_followups_supervised=self._anchor_min_followups_supervised,
+            min_position=self._anchor_min_position,
+            document_ids=document_ids if self._anchor_min_position else None,
         )
 
         full_attn_mask = None
@@ -440,6 +447,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
                 verifier_logits = torch.roll(verifier_logits, 1, dims=1)
             return verifier_logits[:, block_positions]
 
+    def _build_noise_embedding(self, mask_token_ids, **_kwargs):
+        return self.embed_tokens(mask_token_ids)
+
     def prepare_backbone_inputs(
         self,
         hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
@@ -448,6 +458,8 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         document_ids: torch.Tensor,  # [1, total_seq_len]
         position_ids: torch.Tensor | None = None,  # [1, total_seq_len]
         max_anchors: int = 512,
+        *,
+        verifier_last_hidden_states: torch.Tensor | None = None,
     ) -> tuple[BackboneInputs, BlockLayout]:
         """Prepare embeddings, positions, and masks for the backbone."""
         device = hidden_states.device
@@ -471,7 +483,13 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             device=device,
         )  # shape: [1, num_anchors*block_size]
         mask_token_ids[:, :: self.block_size] = input_ids[:, anchor_positions]
-        noise_embedding = self.embed_tokens(mask_token_ids)
+        noise_embedding = self._build_noise_embedding(
+            mask_token_ids,
+            input_ids=input_ids,
+            anchor_positions=anchor_positions,
+            verifier_last_hidden_states=verifier_last_hidden_states,
+            position_ids=position_ids,
+        )
         # shape: [1, num_anchors*block_size, hidden_size]
 
         mask_position_ids = get_base_indices_for_anchored_blocks(
