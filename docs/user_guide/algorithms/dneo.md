@@ -72,13 +72,13 @@ What follows comes from training Qwen3-4B DNeo drafters from scratch, measured i
 
 **Give every round memory.** Serving gives memory to every block that follows a rejection, so training should too: keep `--memory-branches` above the rounds per document (the default, 1024, covers documents of several thousand tokens) and `--max-memory-rows` at 8192. With memory on only 64 branches per document (~15% of rounds) and 2,000 steps from a drafter never trained with memory, memory lowered acceptance (3.99 with, 4.06 without).
 
-**Memory takes long to learn.** Learned last (the final ~10% of training: live on-policy runs, then 8,000 simulated-memory steps), memory added +0.25 (4.42 vs 4.17); the release's adds +0.47. Starting memory earlier, or training it on far more rollouts, is the likely way to close that gap; it has not been established.
+**Start memory early.** Memory can train alongside the base drafter from early on without costing it anything. From an early drafter (3.60 with memory off), 10,000 steps with `--simulated-memory` reached 3.88 with memory and 3.64 without; the same 10,000 steps without memory reached 3.65. The gain (+0.24) matches what memory learned last added to the best drafter (+0.25, 4.42 vs 4.17: live on-policy runs, then 8,000 simulated-memory steps), in a fraction of the training. The release's +0.47 has not been reached; longer runs with memory from the start are the likely way there.
 
 **Fine-tuning a trained drafter.** 2,000 more steps (Muon 2.5e-4, AdamW 5e-5, cosine) on a converged drafter kept its memory gain (+0.25) but lowered acceptance by 0.04-0.06 with memory on and off alike; use a lower learning rate or fewer steps when only adjusting a trained drafter.
 
 **Measure in serving, memory on and off.** Trainer validation tracks served acceptance only roughly and, without memory, says nothing about it. Serve the checkpoint with `rejection_memory` true and false, back to back on one machine: per-set acceptance moves by about ±0.1 between runs, so treat smaller differences as noise.
 
-**Throughput.** Put the extraction server on its own GPU and pass `--memory-lookahead`: extraction then hides behind training. For Qwen3 targets, `--memory-masked` makes it 2-4x cheaper for the server. Expect simulated rounds to add to the step time (~0.67 s per step with 64 branches per document and ~0.92 s with every round, against ~0.47 s without memory, Qwen3-4B on one RTX PRO 6000).
+**Throughput.** Put the extraction server on its own GPU and pass `--memory-lookahead`: extraction then hides behind training. For Qwen3 targets, `--memory-masked` makes it 2-4x cheaper for the server. Expect simulated rounds to add to the step time (~0.86 s per step with every round, against ~0.47 s without memory, Qwen3-4B on one RTX PRO 6000).
 
 ## Serving
 
