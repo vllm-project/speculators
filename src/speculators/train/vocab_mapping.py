@@ -13,9 +13,12 @@ logger = logging.getLogger("speculators")
 
 __all__ = [
     "build_vocab_mappings_from_distribution",
+    "build_vocab_mappings_with_language_shares",
     "combine_token_frequency_distributions",
     "get_target_vocab_size",
+    "language_token_coverage",
     "save_token_frequency_distribution",
+    "select_tokens_with_language_shares",
 ]
 
 
@@ -107,6 +110,104 @@ def build_vocab_mappings_from_distribution(
     target_to_draft[selected_token_ids] = True
 
     return draft_to_target, target_to_draft
+
+
+def select_tokens_with_language_shares(
+    token_freqs: dict[str, dict[int, int]],
+    draft_vocab_size: int,
+    reserved_fraction: float = 0.25,
+    reserved_tokens: dict[str, int] | None = None,
+) -> list[int]:
+    """Choose draft token ids so that every language keeps its own frequent tokens.
+
+    Selecting the global top ``draft_vocab_size`` tokens of pooled counts drops the
+    tokens of languages that are a small share of the data. Here each language first
+    gets its own most frequent tokens not already chosen, then the rest is filled
+    from the pooled counts.
+
+    :param token_freqs: Token counts per language, e.g. ``{"en": {...}, "ja": {...}}``.
+    :param draft_vocab_size: Number of tokens in the draft vocabulary.
+    :param reserved_fraction: Share of ``draft_vocab_size`` reserved for the
+        languages, split evenly between them.
+    :param reserved_tokens: Optional per-language number of reserved tokens, which
+        replaces the even split for the languages it names.
+    :return: Sorted token ids, at most ``draft_vocab_size`` of them.
+    """
+    if not 0.0 <= reserved_fraction <= 1.0:
+        raise ValueError(f"reserved_fraction must be in [0, 1], got {reserved_fraction}")
+    reserved_tokens = reserved_tokens or {}
+    unknown = set(reserved_tokens) - set(token_freqs)
+    if unknown:
+        raise ValueError(f"reserved_tokens names unknown languages: {sorted(unknown)}")
+    even_share = int(reserved_fraction * draft_vocab_size / max(len(token_freqs), 1))
+    quotas = {lang: reserved_tokens.get(lang, even_share) for lang in token_freqs}
+    if sum(quotas.values()) > draft_vocab_size:
+        raise ValueError(
+            f"Reserved tokens ({sum(quotas.values())}) exceed draft_vocab_size "
+            f"({draft_vocab_size})."
+        )
+
+    pooled: Counter[int] = Counter()
+    for counts in token_freqs.values():
+        pooled.update(counts)
+
+    chosen: set[int] = set()
+    for lang in sorted(token_freqs):
+        counts = token_freqs[lang]
+        taken = 0
+        for tid in sorted(counts, key=lambda t: (-counts[t], t)):
+            if taken >= quotas[lang]:
+                break
+            if tid not in chosen:
+                chosen.add(tid)
+                taken += 1
+    for tid in sorted(pooled, key=lambda t: (-pooled[t], t)):
+        if len(chosen) >= draft_vocab_size:
+            break
+        chosen.add(tid)
+    return sorted(chosen)
+
+
+def build_vocab_mappings_with_language_shares(
+    token_freqs: dict[str, dict[int, int]],
+    draft_vocab_size: int,
+    target_vocab_size: int,
+    reserved_fraction: float = 0.25,
+    reserved_tokens: dict[str, int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build ``(d2t, t2d)`` from per-language token counts.
+
+    See :func:`select_tokens_with_language_shares`. With a single language, or with
+    ``reserved_fraction=0``, the result equals
+    :func:`build_vocab_mappings_from_distribution` on the pooled counts.
+    """
+    selected = select_tokens_with_language_shares(
+        token_freqs, draft_vocab_size, reserved_fraction, reserved_tokens
+    )
+    return build_vocab_mappings_from_distribution(
+        dict.fromkeys(selected, 1), draft_vocab_size, target_vocab_size
+    )
+
+
+def language_token_coverage(
+    token_freqs: dict[str, dict[int, int]], target_to_draft: torch.Tensor
+) -> dict[str, float]:
+    """Per language, the share of its counted tokens that are in the draft vocabulary.
+
+    A low value means the draft cannot propose most of that language's tokens.
+    This is the training-side view of the ``tokens`` column of
+    ``vllm bench draft-coverage``; that command also reports character-start
+    coverage and the acceptance ceiling on real text.
+    """
+    in_draft = target_to_draft.bool()
+    coverage = {}
+    for lang, counts in token_freqs.items():
+        total = sum(counts.values())
+        covered = sum(
+            c for tid, c in counts.items() if tid < len(in_draft) and in_draft[tid]
+        )
+        coverage[lang] = covered / total if total else 0.0
+    return coverage
 
 
 def get_target_vocab_size(

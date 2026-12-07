@@ -29,6 +29,7 @@ from pydantic import (
     Field,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 from transformers import AutoConfig, PretrainedConfig
@@ -153,6 +154,21 @@ class SpeculatorsConfig(ReloadableBaseModel):
             "compatibility for a new verifier, if needed."
         ),
     )
+    languages: list[str] | None = Field(
+        default=None,
+        description=(
+            "BCP 47 tags (e.g. 'en', 'zh-Hans') of the languages the training data "
+            "and draft vocabulary were built for. Set only when the trainer declares "
+            "them; unset means unknown. Not written to the config when unset."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_languages(self, handler) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("languages") is None:
+            data.pop("languages", None)
+        return data
 
     @model_validator(mode="after")
     def check_default_proposal_method(self) -> "SpeculatorsConfig":

@@ -256,6 +256,27 @@ def test_speculators_config_marshalling(
     )
 
 
+@pytest.mark.smoke
+def test_speculators_config_languages(
+    sample_token_proposal_config, sample_verifier_config
+):
+    kwargs = {
+        "algorithm": "test_algorithm",
+        "proposal_methods": [sample_token_proposal_config],
+        "default_proposal_method": "test_proposal",
+        "verifier": sample_verifier_config,
+    }
+
+    unset = SpeculatorsConfig(**kwargs)
+    assert unset.languages is None
+    assert "languages" not in unset.model_dump()
+
+    declared = SpeculatorsConfig(**kwargs, languages=["en", "zh-Hans"])
+    dumped = declared.model_dump()
+    assert dumped["languages"] == ["en", "zh-Hans"]
+    assert SpeculatorsConfig.model_validate(dumped).languages == ["en", "zh-Hans"]
+
+
 # ===== SpeculatorModelConfig Tests =====
 
 
