@@ -43,13 +43,16 @@ def test_launch_rejects_invalid_target_layer_ids(
             launch_vllm.main()
 
 
-@pytest.mark.parametrize("ids", [[0, 41, 42, 47], [0, 41, 42, 47, 48]])
-def test_launch_uses_logical_layer_visits(ids, monkeypatch):
+@pytest.mark.parametrize("depth_field", ["num_layer_visits", "total_num_hidden_layers"])
+@pytest.mark.parametrize("ids", [[0, 41, 42, 47], [0, 41, 42, 47, 48], [0, 49]])
+def test_launch_uses_logical_layer_visits(ids, depth_field, monkeypatch):
     monkeypatch.setattr(
         transformers.AutoConfig,
         "from_pretrained",
         classmethod(
-            lambda *_a, **_k: SimpleNamespace(num_hidden_layers=24, num_layer_visits=48)
+            lambda *_a, **_k: SimpleNamespace(
+                text_config=SimpleNamespace(num_hidden_layers=24, **{depth_field: 48})
+            )
         ),
     )
     args = SimpleNamespace(
@@ -60,6 +63,13 @@ def test_launch_uses_logical_layer_visits(ids, monkeypatch):
         hidden_states_backend="file",
         hidden_states_path="/tmp/hidden_states",
     )
+    if 49 in ids:
+        with (
+            pytest.warns(UserWarning, match="Using custom target layer ids"),
+            pytest.raises(ValueError, match=r"within \[0, 48\]"),
+        ):
+            launch_vllm._build_train_cmd(args, [])
+        return
     with pytest.warns(UserWarning, match="Using custom target layer ids"):
         command = launch_vllm._build_train_cmd(args, [])
     spec = json.loads(command[command.index("--speculative_config") + 1])

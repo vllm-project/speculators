@@ -56,13 +56,33 @@ def test_explicit_out_of_bounds_ids_are_rejected(ids, monkeypatch):
         resolve_target_layer_ids(ids, "verifier")
 
 
-def test_explicit_ids_use_logical_layer_visits(monkeypatch):
+@pytest.mark.parametrize("depth_field", ["num_layer_visits", "total_num_hidden_layers"])
+def test_explicit_ids_use_logical_layer_visits(monkeypatch, depth_field):
     monkeypatch.setattr(
         model_utils,
         "get_verifier_config",
-        lambda *_a, **_k: SimpleNamespace(num_hidden_layers=24, num_layer_visits=48),
+        lambda *_a, **_k: SimpleNamespace(num_hidden_layers=24, **{depth_field: 48}),
     )
     ids = [0, 41, 42, 47, 48]
     assert resolve_target_layer_ids(ids, "verifier") == ids
     with pytest.raises(ValueError, match=r"within \[0, 48\]"):
         resolve_target_layer_ids([0, 49], "verifier")
+
+
+def test_native_inkling_loop_config_accepts_final_capture(tmp_path):
+    native = pytest.importorskip(
+        "transformers.models.inkling2_loop.configuration_inkling2_loop"
+    )
+    config = native.Inkling2LoopConfig(
+        text_config=native.Inkling2LoopTextConfig(
+            num_hidden_layers=24,
+            loop_layer_index_start=6,
+            loop_layer_index_end=18,
+            loop_num_passes=3,
+        )
+    )
+    config.save_pretrained(tmp_path)
+
+    assert resolve_target_layer_ids([0, 48], str(tmp_path)) == [0, 48]
+    with pytest.raises(ValueError, match=r"within \[0, 48\]"):
+        resolve_target_layer_ids([0, 49], str(tmp_path))

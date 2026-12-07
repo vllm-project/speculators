@@ -456,8 +456,12 @@ def _build_train_cmd(args, vllm_args):
     )
     if hasattr(config, "text_config"):
         config = config.text_config
-    # Looped verifiers number captures by execution order.
-    capture_depth = getattr(config, "num_layer_visits", config.num_hidden_layers)
+    # vLLM and Transformers expose logical capture depth under different names.
+    capture_depth = (
+        getattr(config, "num_layer_visits", None)
+        or getattr(config, "total_num_hidden_layers", None)
+        or config.num_hidden_layers
+    )
 
     if args.target_layer_ids:
         target_layer_ids = args.target_layer_ids

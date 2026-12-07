@@ -137,9 +137,11 @@ def resolve_target_layer_ids(
         verifier_name_or_path,
         trust_remote_code=trust_remote_code,
     )
-    # Looped verifiers number captures by execution order.
-    num_layers = getattr(
-        verifier_config, "num_layer_visits", verifier_config.num_hidden_layers
+    # vLLM and Transformers expose logical capture depth under different names.
+    num_layers = (
+        getattr(verifier_config, "num_layer_visits", None)
+        or getattr(verifier_config, "total_num_hidden_layers", None)
+        or verifier_config.num_hidden_layers
     )
 
     if target_layer_ids is None:
