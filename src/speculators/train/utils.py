@@ -29,6 +29,11 @@ def resolve_mask_token_id(
         4. Fallback to pad/eos/unk token
     """
     if mask_token_id is not None:
+        if not 0 <= mask_token_id < vocab_size:
+            raise ValueError(
+                "Explicit mask_token_id must be within the verifier vocabulary: "
+                f"got {mask_token_id}, expected 0 <= id < {vocab_size}."
+            )
         logger.info(f"Using explicit mask_token_id={mask_token_id}")
         return mask_token_id
 
