@@ -186,9 +186,12 @@ class TestRemapWeights:
         weights["fc.weight"] = wide_fc
 
         remapped = DFlashConverter()._remap_weights(weights, config, model)
-        assert remapped["fc.weight"].shape[1] == model.backbone.fc.in_features
+        assert (
+            remapped["fc.weight"].shape[1] == model.backbone.context_encoder.in_features
+        )
         assert torch.equal(
-            remapped["fc.weight"], wide_fc[:, : model.backbone.fc.in_features]
+            remapped["fc.weight"],
+            wide_fc[:, : model.backbone.context_encoder.in_features],
         )
 
     def test_passthrough_when_no_fused_qkv(self):

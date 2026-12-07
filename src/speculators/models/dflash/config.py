@@ -79,6 +79,16 @@ class DFlashSpeculatorConfig(SpeculatorModelConfig):
         ),
     )
 
+    context_encoder: str = Field(
+        default="dense",
+        description=(
+            "How the draft reads the target's auxiliary hidden states: 'dense' "
+            "(a linear projection of their concatenation) or 'mofa' (a softmax "
+            "mixture of the normalized layers). See speculators.models."
+            "context_encoders."
+        ),
+    )
+
     @property
     def target_vocab_size(self) -> int:
         """Get target vocabulary size from transformer config."""

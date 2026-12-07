@@ -10,6 +10,7 @@ from speculators.losses import LossConfig, resolve_loss_config
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
 from speculators.models.components import BackboneInputs, BlockLayout
+from speculators.models.context_encoders import context_encoder_class
 from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
 from speculators.models.dflash.backbone import DFlashBackbone
@@ -24,15 +25,23 @@ from speculators.models.dflash.utils import (
 )
 from speculators.models.utils import (
     conditional_torch_compile,
+    get_verifier_config,
     resolve_target_layer_ids,
     resolve_verifier_norm_class,
+    uses_gemma_style_final_norm,
 )
+from speculators.utils.loading import load_model_layers
 
 logger = logging.getLogger(__name__)
 
+# Flat checkpoint name -> module path. The dense context encoder keeps its
+# historical ``fc`` / ``hidden_norm`` names; other encoders save under ``fc``.
 _BACKBONE_CHECKPOINT_PREFIXES = {
-    name: f"backbone.{name}"
-    for name in ("layers", "fc", "hidden_norm", "norm", "rotary_emb")
+    "layers": "backbone.layers",
+    "hidden_norm": "backbone.context_encoder.hidden_norm",
+    "fc": "backbone.context_encoder",
+    "norm": "backbone.norm",
+    "rotary_emb": "backbone.rotary_emb",
 }
 
 # Compile so the mask builds block-sparse instead of materializing DFlash's huge
@@ -66,7 +75,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
     def _make_backbone(self, config: DFlashSpeculatorConfig) -> DFlashBackbone:
         return DFlashBackbone(
-            config.transformer_layer_config, len(self.target_layer_ids)
+            config.transformer_layer_config,
+            len(self.target_layer_ids),
+            context_encoder_factory=context_encoder_class(config.context_encoder),
         )
 
     def __init__(
@@ -201,6 +212,24 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             overwrite_embed_tokens=True,
             overwrite_lm_head=not self.use_draft_vocab,
         )
+        self._load_context_encoder_verifier_weights()
+
+    def _load_context_encoder_verifier_weights(self) -> None:
+        encoder = self.backbone.context_encoder
+        verifier = self.config.speculators_config
+        path = None if verifier is None else verifier.verifier.name_or_path
+        if not encoder.reads_verifier_weights or path is None:
+            return
+        num_layers = get_verifier_config(path).num_hidden_layers
+        names = encoder.verifier_weight_names(self.target_layer_ids, num_layers)
+        weights = load_model_layers(names, path)
+        missing = [name for name in names if name not in weights]
+        if missing:
+            raise ValueError(f"verifier {path} has no weights {missing}")
+        encoder.load_verifier_weights(
+            [weights[name] for name in names],
+            norm_gain_offset=1.0 if uses_gemma_style_final_norm(self.config) else 0.0,
+        )
 
     @classmethod
     def from_training_args(
@@ -295,6 +324,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "mask_token_id": kwargs.get("mask_token_id"),
             "sliding_window_non_causal": sliding_window_non_causal,
             "sample_from_anchor": sample_from_anchor,
+            "context_encoder": kwargs.get("context_encoder") or "dense",
             "speculators_config": SpeculatorsConfig(
                 algorithm=algorithm,
                 proposal_methods=[

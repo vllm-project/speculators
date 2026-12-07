@@ -29,6 +29,15 @@ The sampling mode affects both training (which targets are used and which slots 
 
 **Training:** Use the `--sample-from-anchor` / `--no-sample-from-anchor` flags to override the algorithm-specific default.
 
+### Context Encoder
+
+The context encoder turns the target's auxiliary hidden states into the context features the draft layers attend to. It is chosen with the `context_encoder` config field (`--context-encoder`) and applies to every DFlash-family algorithm:
+
+- **`dense` (default)**: a linear projection of the concatenated layers, followed by RMSNorm.
+- **`mofa`**: Mixture-of-Features Attention from [DNeo](https://arxiv.org/abs/2611.21925). Each layer is normalized with the verifier's own attention-input norm gain, and the layers are mixed with one learned softmax weight per layer. It adds `num_target_layers` parameters instead of a `num_target_layers * hidden_size * hidden_size` projection, and requires the target's hidden size to equal the draft's.
+
+Both save their weights under `fc.*` (the dense encoder also saves `hidden_norm.*`). MoFA stores the effective gain, so `1 + w` for Gemma-style verifiers. vLLM's DFlash model loads only the dense encoder today. New encoders subclass `ContextEncoder` from `speculators.models.context_encoders` and register with `@ContextEncoder.register(name)`; the backbone receives one through `context_encoder_factory`.
+
 ## Pretrained Models
 
 Pretrained DFlash speculator models are available on HuggingFace from the [RedHatAI speculator models collection](https://huggingface.co/collections/RedHatAI/speculator-models):

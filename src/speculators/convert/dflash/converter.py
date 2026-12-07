@@ -11,9 +11,11 @@ before saving.
 """
 
 from pathlib import Path
+from typing import cast
 
 import torch
 from loguru import logger
+from torch import nn
 from transformers import PretrainedConfig
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
@@ -194,7 +196,9 @@ class DFlashConverter:
             elif ".g_proj." in key or key.startswith("aux_hidden_norms."):
                 dropped.append(key)
             elif key == "fc.weight":
-                model_fc_dim = model.backbone.fc.in_features
+                model_fc_dim = cast(
+                    "nn.Linear", model.backbone.context_encoder
+                ).in_features
                 if tensor.shape[1] > model_fc_dim:
                     logger.info(
                         f"Slicing fc.weight from {tensor.shape[1]} to {model_fc_dim}"

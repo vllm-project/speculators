@@ -185,6 +185,8 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--block-size`** (int, default: `16` for dflash, `8` otherwise) Block size for DFlash-family models.
 
+- **`--context-encoder`** (`dense` | `mofa`, default: `dense`) How the draft reads the target's auxiliary hidden states: `dense` projects their concatenation, `mofa` mixes the normalized layers with learned per-layer softmax weights ([DNeo](https://arxiv.org/abs/2611.21925)). See [DFlash: Context Encoder](../user_guide/algorithms/dflash.md#context-encoder).
+
 - **`--sample-from-anchor`** / **`--no-sample-from-anchor`** (bool, default: algorithm-specific) Whether to sample from the anchor position. `True`: sample from anchor and all mask positions (default for dspark, produces block_size tokens). `False`: anchor is bonus token (default for dflash/dflash2, produces block_size-1 tokens).
 
 - **`--max-anchors`** (int, default: `512`) Maximum anchor positions for DFlash-family and P-EAGLE training.

@@ -6,6 +6,7 @@ from transformers import PretrainedConfig
 from speculators.losses import LossConfig, kl_div_loss, resolve_loss_config
 from speculators.model import SpeculatorModel
 from speculators.models.components import BlockLayout
+from speculators.models.context_encoders import context_encoder_class
 from speculators.models.dflash.config import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dflash2.backbone import DFlash2Backbone
@@ -36,6 +37,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         return DFlash2Backbone(
             config.transformer_layer_config,
             len(self.target_layer_ids),
+            context_encoder_factory=context_encoder_class(config.context_encoder),
             block_size=config.block_size,
             conv_kernel_size=config.conv_kernel_size,
             conv_group_size=config.conv_group_size,
