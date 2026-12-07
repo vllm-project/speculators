@@ -2,24 +2,20 @@ import logging
 from typing import ClassVar, cast
 
 import torch
-from torch import nn
 from transformers import PretrainedConfig
 
-from speculators.losses import LossConfig
 from speculators.model import SpeculatorModel
 from speculators.models.dflash.config import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
-from speculators.models.dflash.metrics import compute_metrics
+from speculators.models.dneo.backbone import DNeoBackbone
 from speculators.models.dneo.config import DNeoSpeculatorConfig
 from speculators.models.dneo.model_definitions import (
     DNeoCausalHead,
     FeatureEncoder,
-    Qwen3DNeoDecoderLayer,
     create_prefix_only_mask_mod,
     dneo_target_layer_ids,
 )
 from speculators.models.utils import (
-    conditional_torch_compile,
     get_verifier_config,
     uses_gemma_style_final_norm,
 )
@@ -58,13 +54,11 @@ class DNeoDraftModel(DFlashDraftModel):
     config_class: ClassVar[type[DNeoSpeculatorConfig]] = DNeoSpeculatorConfig  # type: ignore[misc,assignment]
     _no_split_modules = ["Qwen3DNeoDecoderLayer"]
 
-    def _make_decoder_layer(
-        self, config: DFlashSpeculatorConfig, layer_idx: int
-    ) -> nn.Module:
+    def _make_backbone(self, config: DFlashSpeculatorConfig) -> DNeoBackbone:
         assert isinstance(config, DNeoSpeculatorConfig)  # noqa: S101
-        return Qwen3DNeoDecoderLayer(
-            config.transformer_layer_config,  # type: ignore[arg-type]
-            layer_idx,
+        return DNeoBackbone(
+            config.transformer_layer_config,
+            len(self.target_layer_ids),
             block_size=config.block_size,
             conv_kernel_size=config.conv_kernel_size,
             conv_group_size=config.conv_group_size,
@@ -79,17 +73,6 @@ class DNeoDraftModel(DFlashDraftModel):
                 f"target's ({config.target_hidden_size}), got {hidden_size}"
             )
         super().__init__(config=config)
-        # post_init re-randomized the convolutions' kernel projections: start them,
-        # as DFlash2 does, as identity transforms.
-        for layer in self.layers:
-            layer.reset_convolutions()  # type: ignore[operator]
-        # Replace DFlash's dense encoder; its inputs are already normalized.
-        self.fc = FeatureEncoder(  # type: ignore[assignment]
-            len(self.target_layer_ids),
-            hidden_size,
-            eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
-        )
-        self.hidden_norm = nn.Identity()  # type: ignore[assignment]
         self.causal_head: DNeoCausalHead | None = None
         if config.causal_head_rank > 0:
             self.causal_head = DNeoCausalHead(
@@ -124,7 +107,7 @@ class DNeoDraftModel(DFlashDraftModel):
         if uses_gemma_style_final_norm(self.config):
             gains = 1.0 + gains
         with torch.no_grad():
-            cast("FeatureEncoder", self.fc).input_norm_weight.copy_(gains)
+            cast("FeatureEncoder", self.backbone.fc).input_norm_weight.copy_(gains)
 
     @classmethod
     def from_training_args(
@@ -202,65 +185,25 @@ class DNeoDraftModel(DFlashDraftModel):
             mask_mod, B=None, H=None, Q_LEN=q_len, KV_LEN=kv_len, device=device
         )
 
-    def _previous_token_ids(
-        self,
-        input_ids: torch.Tensor,  # [1, total_seq_len]
-        anchored_block_indices: torch.Tensor,  # [num_anchors*block_size]
-    ) -> torch.Tensor:
-        """Each draft slot's previous token in the ground-truth block (teacher
-        forcing), as the causal head sees the previously sampled token at
-        inference."""
-        block_tokens = input_ids[0, anchored_block_indices].view(-1, self.block_size)
-        if self.config.sample_from_anchor:
-            # slot k predicts token p+k+1; its predecessor is token p+k
-            return block_tokens
-        # slot k predicts token p+k; its predecessor is token p+k-1
-        return torch.cat([block_tokens[:, :1], block_tokens[:, :-1]], dim=1)
-
-    @conditional_torch_compile
-    def forward(
-        self,
-        hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
-        input_ids: torch.Tensor,  # [1, total_seq_len]
-        loss_mask: torch.Tensor,  # [1, total_seq_len]
-        verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
-        document_ids: torch.Tensor,  # [1, total_seq_len]
-        position_ids: torch.Tensor | None = None,  # [1, total_seq_len]
-        loss_config: LossConfig | None = None,
-        gamma: float = 4.0,
-        max_anchors: int = 512,
-        per_position_loss_weight: str = "fixed-exp-decay",
-        dpace_alpha: float = 0.5,
-        **kwargs,
+    def apply_training_correction(
+        self, hidden, logits, _targets, layout, input_ids, _document_ids, **_kwargs
     ):
-        hidden, logits, targets, aligned_loss_mask, anchored_block_indices = (
-            self._backbone_forward(
-                hidden_states,
-                input_ids,
-                loss_mask,
-                verifier_last_hidden_states,
-                document_ids,
-                position_ids,
-                max_anchors=max_anchors,
-                **kwargs,
-            )
+        """The causal head's corrected logits, teacher-forced on the block's
+        ground-truth previous tokens."""
+        if self.causal_head is None:
+            return logits
+        num_blocks = layout.anchor_positions.numel()
+        return self.causal_head(
+            layout.predecessor_ids(input_ids),
+            hidden.view(num_blocks, self.block_size, -1),
+            logits.view(num_blocks, self.block_size, -1),
+        ).view_as(logits)
+
+    def compute_loss_and_metrics(  # type: ignore[override]
+        self, _logits, targets, layout, correction, **kwargs
+    ):
+        if kwargs.get("fused_linear"):
+            raise ValueError("DNeo needs materialized logits (no fused_linear)")
+        return super().compute_loss_and_metrics(
+            correction, targets, layout, None, **kwargs
         )
-        if self.causal_head is not None:
-            num_blocks = anchored_block_indices.numel() // self.block_size
-            logits = self.causal_head(
-                self._previous_token_ids(input_ids, anchored_block_indices),
-                hidden.view(num_blocks, self.block_size, -1),
-                logits.view(num_blocks, self.block_size, -1),
-            ).view_as(logits)
-        loss, metrics = compute_metrics(
-            logits,
-            targets,
-            aligned_loss_mask,
-            self.block_size,
-            gamma=gamma,
-            loss_config=loss_config,
-            per_position_loss_weight=per_position_loss_weight,
-            dpace_alpha=dpace_alpha,
-            sample_from_anchor=self.config.sample_from_anchor,
-        )
-        return None, loss, metrics
