@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 
 from speculators.train import utils
@@ -75,9 +77,12 @@ def test_tokenizer_mask_token_id_used(use_tokenizer):
     assert resolve_mask_token_id("hf", vocab_size=8) == 5
 
 
-def test_unused_embedding_slot_gets_added_mask(use_tokenizer):
+def test_unused_embedding_slot_gets_added_mask(use_tokenizer, caplog):
     use_tokenizer(_HFTokenizer(size=8))
-    assert resolve_mask_token_id("hf", vocab_size=16) == 8
+    with caplog.at_level(logging.WARNING):
+        assert resolve_mask_token_id("hf", vocab_size=16) == 8
+    assert "may map to an untrained embedding row" in caplog.text
+    assert "--mask-token-id" in caplog.text
 
 
 def test_full_vocab_falls_back_to_eos(use_tokenizer):

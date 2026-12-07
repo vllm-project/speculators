@@ -58,7 +58,10 @@ def resolve_mask_token_id(
             added_id: int = tokenizer.mask_token_id  # type: ignore[assignment]
             logger.warning(
                 f"Added <|MASK|> to tokenizer, mask_token_id={added_id} "
-                f"(tokenizer len={len(tokenizer)}, vocab_size={vocab_size})"
+                f"(tokenizer len={len(tokenizer)}, vocab_size={vocab_size}). "
+                "This id may map to an untrained embedding row; pass "
+                "--mask-token-id explicitly if the verifier has an unused "
+                "slot that was never trained."
             )
             return added_id
 
