@@ -13,7 +13,7 @@ State:
 - speculative method, configured draft length, and adaptive-verification conditions;
 - vLLM, Speculators, and AIPerf versions;
 - hardware, GPU count, tensor parallelism, precision, and effective context length;
-- sampling settings, output cap, prefix-caching state, and selected datasets;
+- sampling settings, output cap, token-counting mode, prefix-caching state, and selected datasets;
 - comparator: native MTP or non-speculative base, including why it was selected.
 
 Describe acceptance length as accepted tokens per verification step including the verifier-contributed token. State that it is neither a percentage nor a measured speedup.
@@ -22,8 +22,10 @@ Describe acceptance length as accepted tokens per verification step including th
 
 Present one pooled request-level table per sampling condition when more than one was actually measured. Build it from `acceptance.csv`. Recommended columns:
 
-| Dataset or category | Successful requests | Acceptance length | Acceptance rate | Pos 0 | Pos 1 |   … |
-| ------------------- | ------------------: | ----------------: | --------------: | ----: | ----: | --: |
+| Dataset or category | Successful requests | Acceptance length | Acceptance rate | Mean output tokens | P99 output tokens | Pos 0 | Pos 1 |   … |
+| ------------------- | ------------------: | ----------------: | --------------: | -----------------: | ----------------: | ----: | ----: | --: |
+
+Mean and P99 output tokens are the benchmark's output token statistics. A P99 at the output cap means truncated generations, not natural output length.
 
 The adapter's internal position 1 is the first proposed draft token. If the report uses model-card-style zero-based labels, relabel internal position 1 as `Pos 0`, position 2 as `Pos 1`, and so on, and disclose that presentation mapping once.
 
@@ -68,6 +70,7 @@ Briefly document:
 
 - acceptance and speedup dataset budgets;
 - how pooled acceptance metrics were calculated;
+- how output token statistics were calculated (native summaries or pooled request records, counting mode, and output cap);
 - interactivity statistic and any offline plot transformation;
 - server matching and comparator selection;
 - failures, unsupported adaptive/MTP modes, deviations, or incomplete points.

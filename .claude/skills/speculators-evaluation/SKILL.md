@@ -1,6 +1,6 @@
 ---
 name: speculators-evaluation
-description: Evaluate draft models produced for vllm-project/speculators by serving them with vLLM, measuring acceptance and speedup with AIPerf, comparing against MTP or the base model, and preparing model-card-ready results. Use for drafter acceptance rates, acceptance length, long-context behavior, performance sweeps, plots, and evaluation reports. Does not train models.
+description: Evaluate draft models produced for vllm-project/speculators by serving them with vLLM, measuring acceptance and speedup with AIPerf, comparing against MTP or the base model, and preparing model-card-ready results. Use for drafter acceptance rates, acceptance length, output token statistics, long-context behavior, performance sweeps, plots, and evaluation reports. Does not train models.
 ---
 
 # Speculators evaluation
@@ -8,6 +8,7 @@ description: Evaluate draft models produced for vllm-project/speculators by serv
 Evaluate a Speculators drafter as a deployable speculative-decoding system. The primary outcomes are:
 
 - pooled acceptance rate, mean acceptance length, and per-position acceptance rates;
+- output token statistics per benchmark: the mean number of output tokens and the p99 highest number of output tokens;
 - long-context acceptance behavior when MRCR is selected;
 - matched throughput-versus-interactivity curves and speedup conclusions;
 - a reproducible README-style evaluation report.
@@ -63,6 +64,8 @@ Read [references/aiperf-workflow.md](references/aiperf-workflow.md) before const
 Run the selected acceptance workloads first when performing the default full evaluation, then the matched speedup sweeps. Use fresh output directories and retain AIPerf's native exports plus command and server provenance.
 
 Acceptance results must include request-derived pooled acceptance length, pooled acceptance rate, and per-position rates. SPEED-Bench category matrices are separate server-metric reports: preserve their native aggregation and do not present their arithmetic category mean as the pooled overall result. Report successful/error counts and missing speculative metrics; never assume the requested budget completed. MRCR results also require prompt-length bins, maximum successful prompt length, and context-limit failures.
+
+Every benchmark must also produce output token statistics: the mean number of output tokens and the p99 highest number of output tokens, calculated from that benchmark's successful requests. Record them with the run's summaries and carry them into the final report.
 
 Speedup conclusions must use matched measurement points. State the exact x/y statistics in every graph and do not conflate acceptance length, task accuracy, output throughput, or latency-derived interactivity. A plot existing is not sufficient validation: inspect its statistic, grouping, completed requests, and configuration labels.
 

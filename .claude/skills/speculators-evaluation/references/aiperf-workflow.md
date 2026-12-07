@@ -117,6 +117,16 @@ aiperf speed-bench-report output/categories/speed_bench_* \
 
 These commands read each category run's `server_metrics_export.json`. Keep server metrics enabled and ensure the vLLM `/metrics` endpoint is reachable; collection is enabled by default. Native category acceptance rates are fractions from 0 to 1. The matrix's `Overall` column is the arithmetic mean of category values, not a request-weighted pooled statistic. It can therefore differ from the request-derived pooled results in `acceptance.csv`. Per-position rates for each category remain in that category run's `acceptance.csv` row. Do not invent a custom category join or relabel the category mean as the pooled overall result.
 
+## Output token statistics
+
+Every benchmark must also report output token statistics: the mean number of output tokens and the p99 highest number of output tokens. Produce one pair per benchmark — per dataset in acceptance mode, and per matched configuration and dataset in speedup mode.
+
+- A benchmark that is a single native run (each acceptance dataset or SPEED-Bench category) can read the pair from that run's `profile_export_aiperf.json` `output_sequence_length` block: `avg` is the mean and `p99` is the 99th-percentile highest value. Output sequence length is the request's completion token count and includes reasoning tokens; with the wrapper's server token counts it is server-reported. Disclose the counting mode.
+- When a benchmark spans several native runs, or its native summary lacks the block, pool the benchmark's successful requests from its `profile_export.jsonl` profiling-phase records (`metrics.output_sequence_length.value`), then take the mean and the 99th percentile with linear interpolation between order statistics, matching AIPerf's convention. A speedup sweep's concurrency points and profile runs pool into that configuration's pair. Label offline values as such.
+- Errored requests carry no output sequence length; exclude them from the statistics and include them in the disclosed request/error totals, matching the acceptance counters.
+- State the output cap in effect (`max_completion_tokens`, 32768 by default). A p99 at or near the cap indicates truncated generations rather than natural output length.
+- Record the pair beside the acceptance CSVs, for example `output_tokens.csv` at the output-artifact root with one row per benchmark: benchmark name, successful requests, mean output tokens, p99 output tokens. Link that file from the report.
+
 ## Speedup execution and comparators
 
 Run every requested dataset separately for each matched server configuration. Example for one configuration:
