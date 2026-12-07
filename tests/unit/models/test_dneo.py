@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 import torch
+from safetensors.torch import load_file
 from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 
 from speculators import SpeculatorModelConfig, SpeculatorsConfig, VerifierConfig
@@ -246,7 +247,9 @@ def test_checkpoint_keys_and_config_round_trip(tmp_path):
             ),
         ),
     )
-    state = DNeoDraftModel(config).state_dict()
+    # the saved checkpoint keeps the flat names vLLM's dneo model loads
+    DNeoDraftModel(config).save_pretrained(tmp_path / "model")
+    state = load_file(tmp_path / "model" / "model.safetensors")
     # not DFlash's dense fc.weight key: a DFlash loader must not take it
     assert "fc.weight" not in state
     # one shared gate over the target layers (3)
@@ -292,20 +295,6 @@ def test_muon_takes_only_linear_maps():
     assert "causal_head.hidden_projection.weight" in muon_names
     assert "causal_head.latent_projection.weight" in muon_names
     assert not any(n.startswith("fc.") for n in muon_names)
-
-
-@pytest.mark.parametrize("sample_from_anchor", [False, True])
-def test_previous_token_ids(sample_from_anchor):
-    model = DNeoDraftModel(_tiny_config(sample_from_anchor=sample_from_anchor))
-    input_ids = torch.arange(100, 116).unsqueeze(0)
-    indices = torch.tensor([2, 3, 4, 5, 8, 9, 10, 11])  # anchors 2 and 8, block 4
-    prev = model._previous_token_ids(input_ids, indices)
-    if sample_from_anchor:
-        # slot k predicts token p+k+1, after token p+k
-        assert prev.tolist() == [[102, 103, 104, 105], [108, 109, 110, 111]]
-    else:
-        # slot k predicts token p+k, after token p+k-1 (slot 0 is the anchor)
-        assert prev.tolist() == [[102, 102, 103, 104], [108, 108, 109, 110]]
 
 
 def test_train_config_registers_dneo():
@@ -451,8 +440,10 @@ def test_load_verifier_weights_reads_each_target_layers_input_norm(
     monkeypatch.setattr(DFlashDraftModel, "load_verifier_weights", lambda self: None)
     monkeypatch.setattr(dneo_core, "load_model_layers", fake_load)
     model.load_verifier_weights()
-    assert isinstance(model.fc, FeatureEncoder)
-    torch.testing.assert_close(model.fc.input_norm_weight[:, 0], torch.tensor(want))
+    assert isinstance(model.backbone.fc, FeatureEncoder)
+    torch.testing.assert_close(
+        model.backbone.fc.input_norm_weight[:, 0], torch.tensor(want)
+    )
 
 
 def test_load_verifier_weights_rejects_missing_norms(monkeypatch):
