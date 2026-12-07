@@ -73,9 +73,13 @@ cleanup() {
 trap cleanup EXIT
 
 echo "Waiting for vLLM server to be ready..."
-until curl -sf "http://localhost:${VLLM_PORT}/health" > /dev/null 2>&1; do
+for _ in $(seq 900); do  # up to 30 minutes
+    curl -sf "http://localhost:${VLLM_PORT}/health" > /dev/null 2>&1 && break
+    kill -0 "$VLLM_PID" 2>/dev/null || { echo "vLLM server exited" >&2; exit 1; }
     sleep 2
 done
+curl -sf "http://localhost:${VLLM_PORT}/health" > /dev/null 2>&1 \
+    || { echo "vLLM server not ready after 30 minutes" >&2; exit 1; }
 echo "vLLM server ready."
 
 # Step 2: Train DNeo against the live vLLM server
@@ -83,6 +87,7 @@ echo "=== Step 2: Training (rejection memory: $REJECTION_MEMORY) ==="
 CUDA_VISIBLE_DEVICES="$TRAIN_GPUS" python -m speculators train \
     --speculator-type "$SPECULATOR_TYPE" \
     --verifier-name-or-path "$MODEL" \
+    --target-layer-ids $TARGET_LAYER_IDS \
     --data-path "$DATA_PATH" \
     --vllm-endpoint "http://localhost:${VLLM_PORT}/v1" \
     --on-missing generate \

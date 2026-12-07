@@ -459,6 +459,7 @@ def test_load_verifier_weights_reads_each_target_layers_input_norm(
         return {n: verifier[n] for n in names if n in verifier}
 
     monkeypatch.setattr(DFlashDraftModel, "load_verifier_weights", lambda self: None)
+    monkeypatch.setattr(dneo_core, "uses_gemma_style_final_norm", lambda _: False)
     monkeypatch.setattr(dneo_core, "load_model_layers", fake_load)
     model.load_verifier_weights()
     assert isinstance(model.backbone.fc, FeatureEncoder)
@@ -485,6 +486,7 @@ def test_load_verifier_weights_rejects_missing_norms(monkeypatch):
     model = DNeoDraftModel(config)
     present = {"layers.0.input_layernorm.weight", "model.norm.weight"}
     monkeypatch.setattr(DFlashDraftModel, "load_verifier_weights", lambda self: None)
+    monkeypatch.setattr(dneo_core, "uses_gemma_style_final_norm", lambda _: False)
     monkeypatch.setattr(
         dneo_core,
         "load_model_layers",
@@ -619,7 +621,7 @@ def test_greedy_drafts_teacher_forcing_and_select_are_exact():
     args[1] = ids
     _, full = model.greedy_drafts(*args, anchors)
     torch.testing.assert_close(full[1], drafts[1])
-    seen = {}
+    seen: dict[int, int] = {}
 
     def select(at, accepted):
         seen.update(zip(at.tolist(), accepted.tolist(), strict=True))

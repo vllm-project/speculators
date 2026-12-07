@@ -4,6 +4,7 @@ to a batch. The contract and the broken-replay checks follow
 seongyun1104/dneo-rejection-memory."""
 
 import time
+from typing import cast
 
 import pytest
 import torch
@@ -18,7 +19,7 @@ from speculators.train.rejection_memory import (
     _server_max_model_len,
     branches_from_trace,
 )
-from speculators.train.simulated_memory import SimulatedMemory, walk_rounds
+from speculators.train.simulated_memory import SimulatedMemory, _visited, walk_rounds
 from tests.unit.models.test_dneo import _fake_verifier_weights, _inputs, _tiny_config
 from tests.unit.train import _replay_reference as reference
 
@@ -197,7 +198,10 @@ def test_branch_features_equal_independent_forwards(target, tmp_path, honor_dump
         assert got.shape == (len(branch.token_ids), len(_LAYERS), 32)
         torch.testing.assert_close(got, _oracle(target, _SEQ, branch))
     # one request per branch: the committed prefix then the branch, saved from fork
-    assert features.transport.requests[0] == (_SEQ[:4] + [11, 12], {"dump_from": 4})
+    assert cast("_Server", features.transport).requests[0] == (
+        _SEQ[:4] + [11, 12],
+        {"dump_from": 4},
+    )
     # dumps were consumed
     assert not list(tmp_path.glob("*.safetensors"))
 
@@ -217,8 +221,8 @@ def test_masked_branch_features_equal_independent_forwards(
     for branch, got in zip(_BRANCHES, rows, strict=True):
         torch.testing.assert_close(got, _oracle(target, _SEQ, branch))
     # one request: the committed tokens up to the last fork, then every branch
-    prompt, params = features.transport.requests[0]
-    assert len(features.transport.requests) == 1
+    prompt, params = cast("_Server", features.transport).requests[0]
+    assert len(cast("_Server", features.transport).requests) == 1
     assert prompt == _SEQ[:7] + [11, 12, 50, 51, 52, 53]
     assert params == {"dump_from": 7, "branches": [[4, 2], [7, 1], [7, 3]]}
 
@@ -236,7 +240,7 @@ def test_masked_requests_fit_the_prompt_budget(target, tmp_path):
     rows = features(_SEQ, _BRANCHES)
     for branch, got in zip(_BRANCHES, rows, strict=True):
         torch.testing.assert_close(got, _oracle(target, _SEQ, branch))
-    prompts = [prompt for prompt, _ in features.transport.requests]
+    prompts = [prompt for prompt, _ in cast("_Server", features.transport).requests]
     assert prompts == [_SEQ[:7] + [11, 12, 50], _SEQ[:7] + [51, 52, 53]]
     with pytest.raises(ValueError, match="prompt budget"):
         ExtractedBranchFeatures(
@@ -401,7 +405,7 @@ def test_process_transport_against_an_http_stand_in(tmp_path):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: PLC0415
 
     seen = []
-    dropped = []
+    dropped: list = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -495,3 +499,10 @@ def test_dead_transport_process_fails_fast():
     with pytest.raises(RuntimeError, match="transport process exited"):
         transport.fetch([([1, 2], {"dump_from": 1})])
     assert time.monotonic() - start < 30
+
+
+def test_no_visited_anchors_is_a_boolean_mask():
+    empty = torch.zeros(0, dtype=torch.long)
+    keep = _visited(empty, empty, [(0, 1, 8)])
+    assert keep.dtype == torch.bool
+    assert not (keep & (empty < 3)).numel()

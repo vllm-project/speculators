@@ -38,3 +38,9 @@ def test_branch_prefill_matches_the_reference_masked_prefill():
             kv,
         )
         assert torch.equal(allowed & (kv <= q), dense[0, 0] == 0)
+
+
+def test_forks_past_the_committed_tokens_are_rejected():
+    _layout(8, [[5, 2], [5, 1]])  # 5 committed tokens
+    with pytest.raises(ValueError, match="bad branches"):
+        _layout(8, [[5, 2], [7, 1]])  # fork 7 would read the first branch

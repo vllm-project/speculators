@@ -184,6 +184,7 @@ class ExtractedBranchFeatures:
     ) -> list[torch.Tensor]:
         """One ``[len(branch), num_layers, hidden]`` tensor per branch, in order."""
         if not branches:
+            self.timings = []
             return []
         if self.masked:
             groups = self._masked_groups(branches)
@@ -193,11 +194,15 @@ class ExtractedBranchFeatures:
             requests = [self._request(sequence, b) for b in branches]
         results = self.transport.fetch(requests)
         out, timings = [], []
-        for group, (prompt, _), (path, t_resp, t_ready) in zip(
-            groups, requests, results, strict=True
+        for k, (group, (prompt, _), (path, t_resp, t_ready)) in enumerate(
+            zip(groups, requests, results, strict=True)
         ):
             t0 = time.perf_counter()
-            hidden = self._read(group, prompt, Path(path))
+            try:
+                hidden = self._read(group, prompt, Path(path))
+            except Exception:
+                _remove([later for later, _, _ in results[k + 1 :]])  # not read
+                raise
             out += hidden.split([len(b.token_ids) for b in group])
             timings.append((t_resp, t_ready, time.perf_counter() - t0))
         self.timings = timings
@@ -317,6 +322,12 @@ def _transport_main(endpoint, model, concurrency, timeout, jobs, results) -> Non
     asyncio.run(_transport_loop(endpoint, model, concurrency, timeout, jobs, results))
 
 
+def _remove(paths: list[str]) -> None:
+    for path in paths:
+        with contextlib.suppress(OSError):
+            Path(path).unlink()
+
+
 async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, results):
     import httpx  # noqa: PLC0415
 
@@ -363,11 +374,16 @@ async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, r
                 return str(path), t1 - t0, time.perf_counter() - t1
 
         async def run(job, requests):
-            try:
-                out = await asyncio.gather(*(one(p, d) for p, d in requests))
+            out = await asyncio.gather(
+                *(one(p, d) for p, d in requests), return_exceptions=True
+            )
+            errors = [r for r in out if isinstance(r, BaseException)]
+            if not errors:
                 results.put((job, out))
-            except Exception as e:  # noqa: BLE001 - reported to the trainer
-                results.put((job, f"{type(e).__name__}: {e}"))
+                return
+            # the job fails: remove the dumps its other requests wrote
+            _remove([r[0] for r in out if not isinstance(r, BaseException)])
+            results.put((job, f"{type(errors[0]).__name__}: {errors[0]}"))
 
         tasks = set()
         while True:

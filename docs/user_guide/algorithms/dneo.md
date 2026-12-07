@@ -6,7 +6,7 @@ DNeo is a [DFlash](dflash.md)-family block drafter. It encodes the target's cont
 
 ### Feature Encoder
 
-DNeo reads the input of each attention layer it taps (the residual after that layer's input norm) at the target's hidden size, and mixes those layers per token (a mixture of feature attention, MoFA) instead of projecting a concatenation. The drafter's hidden size must equal the target's. By default the protocol taps 7 layers: the first layer's input plus 6 from the second half of the target (`0 17 21 24 28 31 35` for Qwen3-4B); the extraction server must capture the same layers.
+DNeo captures the residual stream entering each target layer it taps, before that layer's input norm, then applies that layer's own RMSNorm and gain (so it reads what the layer's attention reads) at the target's hidden size, and mixes those layers per token (a mixture of feature attention, MoFA) instead of projecting a concatenation. The drafter's hidden size must equal the target's. By default the protocol taps 7 layers: the first layer's input plus 6 from the second half of the target (`0 17 21 24 28 31 35` for Qwen3-4B); the extraction server must capture the same layers.
 
 ### Prefix-Only Attention
 
@@ -53,7 +53,7 @@ Serve with `scripts/launch_vllm.py`, which needs [`hs_connectors`](https://githu
 | `--num-target-layers`     | 7       | Layers the protocol taps when `--target-layer-ids` is unset                                |
 | `--simulated-memory`      | off     | Train rejection memory on-policy (needs `--on-missing generate`)                           |
 | `--memory-masked`         | off     | Masked extraction requests (a document's branches together)                                |
-| `--memory-lookahead`      | off     | Overlap a batch's extraction with the previous step's training                             |
+| `--memory-lookahead`      | off     | Overlap a batch's extraction with the previous step's training (a mid-epoch resume skips the batch that was pending) |
 | `--memory-branches`       | 1024    | Rejected branches per document given memory                                                |
 | `--memory-anchors`        | `walk`  | `walk`: simulate every round of each rollout; `sampled`: `--memory-branches` random rounds |
 | `--max-memory-rows`       | 8192    | Memory rows per packed batch                                                               |

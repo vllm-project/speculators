@@ -831,6 +831,10 @@ def _simulated_memory(args, draft_model):
         )
     if getattr(args, "fsdp_shard", False):
         raise ValueError("--simulated-memory drafts with the whole model: no FSDP")
+    if draft_model.config.sample_from_anchor:
+        raise ValueError(
+            "--simulated-memory drafts with slot 0 as the anchor: no sample_from_anchor"
+        )
     draft_model.config.rejection_memory = True  # checkpoints declare it
     features = ExtractedBranchFeatures(
         args.vllm_endpoint,
@@ -838,6 +842,7 @@ def _simulated_memory(args, draft_model):
         len(draft_model.target_layer_ids),
         concurrency=args.memory_concurrency,
         masked=args.memory_masked,
+        timeout=args.request_timeout,
     )
     return SimulatedMemory(
         features,

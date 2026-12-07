@@ -77,7 +77,9 @@ def _visited(anchors: torch.Tensor, accepted: torch.Tensor, documents) -> torch.
         while a < e - 1 and a in acc:
             seen.add(a)
             a += 1 + min(acc[a], e - 1 - a)
-    return torch.tensor([a in seen for a in acc], device=anchors.device)
+    return torch.tensor(
+        [a in seen for a in acc], dtype=torch.bool, device=anchors.device
+    )
 
 
 class SimulatedMemory:
@@ -291,12 +293,13 @@ class SimulatedMemory:
             # previous step's training did not hide)
             "sim/features_wait_ms": (time.perf_counter() - t1) * 1000,
         }
-        timings = getattr(self.features, "timings", None)
-        if timings:  # the features client's per-request breakdown (ms)
-            for i, name in enumerate(("response", "dump_ready", "read")):
-                values = sorted(t[i] for t in timings)
-                self.stats[f"sim/req_{name}_p50_ms"] = 1000 * values[len(values) // 2]
-                self.stats[f"sim/req_{name}_max_ms"] = 1000 * values[-1]
+        # the features client's per-request breakdown (ms); the same keys every
+        # step (0 without requests), as ranks all-reduce them together
+        timings = getattr(self.features, "timings", None) or []
+        for i, name in enumerate(("response", "dump_ready", "read")):
+            values = sorted(t[i] for t in timings) or [0.0]
+            self.stats[f"sim/req_{name}_p50_ms"] = 1000 * values[len(values) // 2]
+            self.stats[f"sim/req_{name}_max_ms"] = 1000 * values[-1]
         if not packed["n"]:
             return batch
         device = batch["input_ids"].device

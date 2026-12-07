@@ -28,9 +28,9 @@ def _layout(prompt_len: int, branches: list[list[int]]):
     positions = np.arange(prompt_len)
     fork_of = np.full(prompt_len, _NO_FORK, dtype=np.int32)
     branch_of = np.full(prompt_len, -1, dtype=np.int32)
-    start = prompt_len - sum(n for _, n in branches)
+    committed = start = prompt_len - sum(n for _, n in branches)
     for b, (fork, n) in enumerate(branches):
-        if not 0 < fork <= start or n <= 0:
+        if not 0 < fork <= committed or n <= 0:
             raise ValueError(f"bad branches {branches} for {prompt_len} tokens")
         positions[start : start + n] = np.arange(fork, fork + n)
         fork_of[start : start + n] = fork
