@@ -163,6 +163,17 @@ class SpeculatorsConfig(ReloadableBaseModel):
         ),
     )
 
+    @field_validator("languages")
+    @classmethod
+    def _check_languages(cls, value: list[str] | None) -> list[str] | None:
+        # vLLM ignores an empty list or empty tags as malformed, so refuse to write them.
+        if value is not None and (not value or not all(tag.strip() for tag in value)):
+            raise ValueError(
+                "languages must be None or a non-empty list of non-empty BCP 47 "
+                f"tags such as ['en', 'zh-Hans'], got {value!r}"
+            )
+        return value
+
     @model_serializer(mode="wrap")
     def _omit_unset_languages(self, handler) -> Any:
         data = handler(self)

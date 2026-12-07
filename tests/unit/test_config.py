@@ -277,6 +277,20 @@ def test_speculators_config_languages(
     assert SpeculatorsConfig.model_validate(dumped).languages == ["en", "zh-Hans"]
 
 
+@pytest.mark.parametrize("languages", [[], [""], ["en", " "], ["en", 1], "en"])
+def test_speculators_config_languages_rejects_malformed(
+    sample_token_proposal_config, sample_verifier_config, languages
+):
+    with pytest.raises(ValidationError):
+        SpeculatorsConfig(
+            algorithm="test_algorithm",
+            proposal_methods=[sample_token_proposal_config],
+            default_proposal_method="test_proposal",
+            verifier=sample_verifier_config,
+            languages=languages,
+        )
+
+
 # ===== SpeculatorModelConfig Tests =====
 
 
