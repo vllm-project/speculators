@@ -66,6 +66,20 @@ def walk_rounds(
     return trace
 
 
+def _visited(anchors: torch.Tensor, accepted: torch.Tensor, documents) -> torch.Tensor:
+    """Which ``anchors`` the documents' rounds visit, as ``walk_rounds`` walks them:
+    from each round's anchor ``a``, the next is ``a + 1 + accepted`` (capped at
+    the document's end)."""
+    acc = dict(zip(anchors.tolist(), accepted.tolist(), strict=True))
+    seen = set()
+    for _, start, e in documents:
+        a = start
+        while a < e - 1 and a in acc:
+            seen.add(a)
+            a += 1 + min(acc[a], e - 1 - a)
+    return torch.tensor([a in seen for a in acc], device=anchors.device)
+
+
 class SimulatedMemory:
     """Attaches simulated on-policy rejection memory to a training batch.
 
@@ -86,7 +100,8 @@ class SimulatedMemory:
             drafts are then one optimizer step old. The first batch trains once
             without memory as well; the last one is left out.
         chunk: anchors drafted per forward (``"walk"``; ``"sampled"`` drafts
-            ``max_branches`` at a time).
+            ``max_branches`` at a time). Larger chunks draft faster and take
+            more memory (~``chunk * block_size`` hidden rows per forward).
     """
 
     def __init__(
@@ -97,7 +112,7 @@ class SimulatedMemory:
         max_branches: int = 1024,
         anchors: str = "walk",
         lookahead: bool = False,
-        chunk: int = 256,
+        chunk: int = 2048,
         seed: int = 0,
     ):
         if anchors not in ("walk", "sampled"):
@@ -170,6 +185,10 @@ class SimulatedMemory:
             candidates.to(input_ids.device),
             position_ids=batch.get("position_ids"),
             chunk=self.chunk,
+            # drafts are completed only at the anchors the walks visit
+            select=(lambda at, acc: _visited(at, acc, documents))
+            if self.anchors == "walk"
+            else None,
         )
         drafts_at = dict(zip(anchors.tolist(), drafts.tolist(), strict=True))
         if self.anchors == "walk":

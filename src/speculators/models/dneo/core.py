@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import ClassVar, cast
 
@@ -383,20 +384,24 @@ class DNeoDraftModel(DFlashDraftModel):
         document_ids: torch.Tensor,  # [1, total_seq_len]
         anchors: torch.Tensor,  # [A] positions (sorted, unique)
         position_ids: torch.Tensor | None = None,
-        chunk: int = 256,
+        chunk: int = 2048,
+        select: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """What serving drafts at each anchor: the block's greedy draft tokens
         ``[A, block_size - 1]`` (target vocabulary) for positions ``anchor + 1 ..``,
         the causal head applied left to right on its own drafts, as vLLM's
         sequential sampling does. Returns ``(anchors drafted, drafts)``: anchors
-        without a full block of context are left out."""
+        without a full block of context are left out.
+
+        While the drafts equal the sequence's next tokens, the head's previous
+        token is the sequence's own, so each anchor's drafts are first computed
+        only up to the first that differs (``accepted`` = the count before it).
+        ``select(anchors, accepted)`` then names the anchors whose drafts are
+        completed (default: all); the others hold -1 past that first draft."""
         if self.config.sample_from_anchor:
             raise NotImplementedError("greedy drafts assume slot 0 is the anchor")
-        out_anchors, out_drafts = [], []
-        head = self.causal_head
-        weight = self.lm_head.weight
-        if head is not None:  # one GEMM per slot: base and correction together
-            weight = torch.cat([weight, head.markov_w2.weight.to(weight.dtype)], dim=1)
+        b = self.block_size
+        drafted, hiddens, tokens = [], [], []
         try:
             for start in range(0, anchors.numel(), chunk):
                 part = anchors[start : start + chunk]
@@ -414,36 +419,70 @@ class DNeoDraftModel(DFlashDraftModel):
                 )
                 hidden = self.backbone(*inputs)
                 block_indices = layout.block_positions
-                b = self.block_size
-                drafted = block_indices.view(-1, b)[:, 0]
+                at = block_indices.view(-1, b)[:, 0]
                 # the requested anchors the mask kept come first; the rest are
                 # filler or padding blocks (padding repeats anchor 0)
-                valid = torch.arange(drafted.numel(), device=drafted.device)
-                valid = valid < self._kept_anchors
-                hidden = hidden.view(-1, b, hidden.shape[-1])
-                prev = input_ids[0, block_indices].view(-1, b)[:, 0]  # the anchor
-                drafts = torch.empty(
-                    prev.shape[0], b - 1, dtype=torch.long, device=prev.device
-                )
-                for k in range(1, b):  # slot k drafts after slot k-1's draft
-                    h = hidden[:, k]
-                    if head is None:
-                        x = h
-                    else:  # [scale * h, latent] . [W_lm, W2]^T = corrected logits
-                        latent = head.step_latent(prev, h, k)
-                        x = torch.cat(
-                            [head.base_scale(k).to(h.dtype) * h, latent.to(h.dtype)], 1
-                        )
-                    token = (x.to(weight.dtype) @ weight.T).argmax(-1)
-                    d2t = getattr(self, "d2t", None)
-                    if d2t is not None:  # draft vocabulary -> target ids
-                        token = token + d2t[token]
-                    drafts[:, k - 1] = token
-                    prev = token
-                out_anchors.append(drafted[valid])
-                out_drafts.append(drafts[valid])
+                valid = torch.arange(at.numel(), device=at.device) < self._kept_anchors
+                drafted.append(at[valid])
+                hiddens.append(hidden.view(-1, b, hidden.shape[-1])[valid])
+                tokens.append(input_ids[0, block_indices].view(-1, b)[valid])
         finally:
             self._forced_anchors = None
-        if not out_anchors:
-            return anchors.new_empty(0), anchors.new_empty(0, self.block_size - 1)
-        return torch.cat(out_anchors), torch.cat(out_drafts)
+        if not drafted:
+            return anchors.new_empty(0), anchors.new_empty(0, b - 1)
+        at, hidden, seq = torch.cat(drafted), torch.cat(hiddens), torch.cat(tokens)
+        weight = self.lm_head.weight
+        if self.causal_head is not None:  # one GEMM per slot: base and correction
+            w2 = self.causal_head.markov_w2.weight
+            weight = torch.cat([weight, w2.to(weight.dtype)], dim=1)
+        drafts = torch.full((at.numel(), b - 1), -1, dtype=torch.long, device=at.device)
+        # up to the first draft that differs from the sequence: previous tokens are
+        # the sequence's (slot 0 is the anchor), only rows still matching
+        rows = torch.arange(at.numel(), device=at.device)
+        accepted = torch.zeros_like(rows)
+        for k in range(1, b):
+            token = self._draft_step(weight, hidden[rows, k], seq[rows, k - 1], k)
+            drafts[rows, k - 1] = token
+            match = token == seq[rows, k]
+            accepted[rows[match]] += 1
+            rows = rows[match]
+            if not rows.numel():
+                break
+        # the selected rows' remaining drafts, after their own (rejected) drafts
+        keep = (
+            torch.ones_like(at, dtype=torch.bool)
+            if select is None
+            else select(at, accepted)
+        )
+        rows = torch.nonzero(keep & (accepted < b - 1)).flatten()
+        first = accepted[rows] + 1  # slot of each row's first rejected draft
+        for k in range(2, b):
+            live = rows[first < k]
+            if live.numel():
+                drafts[live, k - 1] = self._draft_step(
+                    weight, hidden[live, k], drafts[live, k - 2], k
+                )
+        return at, drafts
+
+    def _draft_step(
+        self, weight: torch.Tensor, hidden: torch.Tensor, prev: torch.Tensor, slot: int
+    ) -> torch.Tensor:
+        """Greedy draft tokens (target vocabulary) at one block slot: ``weight``
+        is the LM head, with the causal head's ``W2`` appended when it has one."""
+        head = self.causal_head
+        if head is None:
+            x = hidden
+        else:  # [scale * h, latent] . [W_lm, W2]^T = the corrected logits
+            latent = head.step_latent(prev, hidden, slot)
+            x = torch.cat(
+                [
+                    head.base_scale(slot).to(hidden.dtype) * hidden,
+                    latent.to(hidden.dtype),
+                ],
+                1,
+            )
+        token = (x.to(weight.dtype) @ weight.T).argmax(-1)
+        d2t = getattr(self, "d2t", None)
+        if d2t is not None:  # draft vocabulary -> target ids
+            token = token + d2t[token]
+        return token

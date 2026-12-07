@@ -336,6 +336,33 @@ def test_simulated_memory_attaches_each_rejection_to_the_next_round(max_branches
     assert torch.isfinite(loss)
 
 
+def test_simulated_rounds_equal_those_of_fully_completed_drafts():
+    model = _model()
+    inputs = _inputs(model, "cpu", torch.float32, seq_len=32)
+    inputs["loss_mask"][0, :6] = 0
+    sim = SimulatedMemory(lambda ids, branches: [], max_rows=64)
+    # a rollout accepting the first round's drafts: the walk skips anchors
+    _, (first,) = model.greedy_drafts(
+        inputs["hidden_states"],
+        inputs["input_ids"],
+        inputs["loss_mask"],
+        inputs["document_ids"],
+        torch.tensor([6]),
+    )
+    inputs["input_ids"][0, 7 : 7 + first.numel()] = first
+    tokens = inputs["input_ids"][0].tolist()
+    documents = sim._documents(inputs["document_ids"], inputs["loss_mask"])
+    traces = sim._traces(model, inputs, tokens, documents)
+    assert traces[0][0]["accepted"] == first.numel()
+    complete = model.greedy_drafts
+
+    def every_anchor_completed(*args, select=None, **kwargs):
+        return complete(*args, **kwargs)
+
+    model.greedy_drafts = every_anchor_completed
+    assert sim._traces(model, inputs, tokens, documents) == traces
+
+
 @pytest.mark.parametrize("anchors", ["walk", "sampled"])
 def test_lookahead_returns_each_batch_one_call_late_with_its_memory(anchors):
     model = _model()

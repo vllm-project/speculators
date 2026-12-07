@@ -599,6 +599,42 @@ def test_greedy_drafts_of_a_few_anchors_use_a_full_chunk():
     torch.testing.assert_close(one[0], full[full_anchors.tolist().index(11)])
 
 
+def test_greedy_drafts_teacher_forcing_and_select_are_exact():
+    model = _eval_model()
+    inputs = _inputs(model, "cpu", torch.float32, seq_len=40)
+    keys = (
+        "hidden_states",
+        "input_ids",
+        "loss_mask",
+        "document_ids",
+    )
+    args = [inputs[k] for k in keys]
+    anchors = torch.tensor([5, 11, 20])
+    _, drafts = model.greedy_drafts(*args, anchors)
+    # a rollout continuing anchor 11's drafts for a few tokens, then leaving them:
+    # drafts are computed teacher-forced up to there, then from their own tokens
+    ids = inputs["input_ids"].clone()
+    ids[0, 12:14] = drafts[1, :2]
+    ids[0, 14] = (drafts[1, 2] + 1) % model.config.draft_vocab_size
+    args[1] = ids
+    _, full = model.greedy_drafts(*args, anchors)
+    torch.testing.assert_close(full[1], drafts[1])
+    seen = {}
+
+    def select(at, accepted):
+        seen.update(zip(at.tolist(), accepted.tolist(), strict=True))
+        return at == 11
+
+    _, part = model.greedy_drafts(*args, anchors, select=select)
+    assert seen[11] == 2
+    torch.testing.assert_close(part[1], full[1])
+    # the others stop at their first draft that differs from the rollout
+    for row, a in ((0, 5), (2, 20)):
+        k = seen[a] + 1
+        torch.testing.assert_close(part[row, :k], full[row, :k])
+        assert (part[row, k:] == -1).all()
+
+
 def test_rejection_memory_is_a_config_field():
     assert _tiny_config(rejection_memory=True).to_dict()["rejection_memory"] is True
     assert _tiny_config().to_dict()["rejection_memory"] is False
