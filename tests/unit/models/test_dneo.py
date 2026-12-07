@@ -602,3 +602,62 @@ def test_greedy_drafts_of_a_few_anchors_use_a_full_chunk():
 def test_rejection_memory_is_a_config_field():
     assert _tiny_config(rejection_memory=True).to_dict()["rejection_memory"] is True
     assert _tiny_config().to_dict()["rejection_memory"] is False
+
+
+def test_greedy_drafts_with_a_pruned_draft_vocabulary():
+    torch.manual_seed(0)
+    model = _fake_verifier_weights(DNeoDraftModel(_tiny_config(draft_vocab_size=16)))
+    # a non-identity mapping: draft id j is target id 4 * j + 1
+    targets = torch.arange(16) * 4 + 1
+    t2d = torch.zeros(64, dtype=torch.bool)
+    t2d[targets] = True
+    model.load_vocab_mappings(t2d, targets - torch.arange(16))
+    with torch.no_grad():
+        model.causal_head.context_scale.normal_()
+    model.eval()
+    inputs = _inputs(model, "cpu", torch.float32, seq_len=32)
+    args = [inputs[k] for k in ("hidden_states", "input_ids", "loss_mask")]
+    args.append(inputs["document_ids"])
+    anchors = torch.tensor([5, 11, 20])
+    drafted, drafts = model.greedy_drafts(*args, anchors)
+    assert drafted.tolist() == anchors.tolist()
+    # an independent chain: draft-vocabulary argmax, mapped to target ids, which
+    # are the next slot's predecessors
+    head, b = model.causal_head, model.block_size
+    with torch.no_grad():
+        model._forced_anchors = anchors
+        backbone_inputs, layout = model.prepare_backbone_inputs(*args, max_anchors=3)
+        model._forced_anchors = None
+        hidden = model.backbone(*backbone_inputs).view(3, b, -1)
+        at = layout.block_positions.view(3, b)[:, 0]
+        for row, anchor in enumerate(anchors.tolist()):
+            r = at.tolist().index(anchor)
+            # the block's predecessors: the anchor, then each slot's own draft
+            prev = inputs["input_ids"][0, anchor].repeat(1, b)
+            for k in range(1, b):
+                logits = head(prev, hidden[r][None], model.lm_head(hidden[r])[None])
+                token = logits[0, k].argmax()
+                prev[0, k:] = token + model.d2t[token]
+                assert drafts[row, k - 1] == prev[0, k]
+    assert set(drafts.flatten().tolist()) <= set(targets.tolist())
+
+
+def test_greedy_drafts_skip_a_requested_anchor_the_mask_rejects():
+    model = _eval_model()
+    inputs = _inputs(model, "cpu", torch.float32, seq_len=32)
+    # few trainable positions, so the chunk is filled with padding blocks
+    inputs["loss_mask"].zero_()
+    inputs["loss_mask"][0, [0, 5]] = 1
+    args = [inputs[k] for k in ("hidden_states", "input_ids", "loss_mask")]
+    args.append(inputs["document_ids"])
+    # anchor 0 has no context (prefix-only attention); padding blocks repeat it
+    drafted, drafts = model.greedy_drafts(*args, torch.tensor([0, 5]), chunk=8)
+    assert drafted.tolist() == [5]
+    assert drafts.shape == (1, model.block_size - 1)
+
+
+def test_unsorted_target_layer_ids_are_rejected():
+    with pytest.raises(ValueError, match="sorted target layer ids"):
+        DNeoDraftModel.from_training_args(
+            _tiny_config().transformer_layer_config, target_layer_ids=[2, 0, 3]
+        )

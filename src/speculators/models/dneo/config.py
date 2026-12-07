@@ -38,7 +38,7 @@ class DNeoSpeculatorConfig(DFlashSpeculatorConfig):
         default=False,
         description=(
             "Whether the drafter attends, K/V only, to the verifier's features at the "
-            "previous round's rejected positions (trained with --simulated-memory); "
+            "previous round's rejected positions (trained with memory inputs); "
             "read by inference runtimes to serve it."
         ),
     )

@@ -63,7 +63,6 @@ class DNeoDraftModel(DFlashDraftModel):
     Rejection memory: given the verifier's features at the previous round's
     rejected positions (``memory_*`` inputs), the blocks anchored where those
     rounds left off also attend to them, K/V only (``rejection_memory``).
-    ``speculators.train.simulated_memory`` produces them during training.
     """
 
     config_class: ClassVar[type[DNeoSpeculatorConfig]] = DNeoSpeculatorConfig  # type: ignore[misc,assignment]
@@ -98,8 +97,10 @@ class DNeoDraftModel(DFlashDraftModel):
                 block_size=config.block_size,
             )
         self._memory: _RejectionMemory | None = None
-        # anchors drafted first (simulated speculative rounds)
+        # anchors drafted first (simulated speculative rounds), and how many of
+        # the memory's and these anchors the last mask kept (its first blocks)
         self._forced_anchors: torch.Tensor | None = None
+        self._kept_anchors = 0
 
     def load_verifier_weights(self):
         """DFlash's verifier weights, plus the attention-input norm gains of the
@@ -140,7 +141,12 @@ class DNeoDraftModel(DFlashDraftModel):
         Without ``target_layer_ids`` the DNeo protocol picks them: the first
         target layer's input plus ``num_target_layers - 1`` from its second half.
         """
-        if kwargs.get("target_layer_ids") is None:
+        ids = kwargs.get("target_layer_ids")
+        if ids is not None and list(ids) != sorted(ids):
+            # the server returns features in layer order; the encoder's frozen
+            # norm gains follow these ids
+            raise ValueError(f"DNeo needs sorted target layer ids, got {list(ids)}")
+        if ids is None:
             num_layers = get_verifier_config(
                 kwargs["verifier_name_or_path"],
                 trust_remote_code=kwargs.get("trust_remote_code", False),
@@ -230,6 +236,7 @@ class DNeoDraftModel(DFlashDraftModel):
         trainable[-self.block_size :] = False  # as select_anchors
         anchors = anchors[(anchors >= 0) & (anchors < total_seq_len)]
         anchors = anchors[trainable[anchors]][:max_anchors]
+        self._kept_anchors = anchors.numel()
         rest_mask = loss_mask.clone()
         rest_mask[0, anchors] = 0
         rest, rest_valid = select_anchors(
@@ -409,7 +416,10 @@ class DNeoDraftModel(DFlashDraftModel):
                 block_indices = layout.block_positions
                 b = self.block_size
                 drafted = block_indices.view(-1, b)[:, 0]
-                valid = torch.isin(drafted, part)  # not the filler anchors
+                # the requested anchors the mask kept come first; the rest are
+                # filler or padding blocks (padding repeats anchor 0)
+                valid = torch.arange(drafted.numel(), device=drafted.device)
+                valid = valid < self._kept_anchors
                 hidden = hidden.view(-1, b, hidden.shape[-1])
                 prev = input_ids[0, block_indices].view(-1, b)[:, 0]  # the anchor
                 drafts = torch.empty(
