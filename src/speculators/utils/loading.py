@@ -21,6 +21,8 @@ _WEIGHT_ALIASES: dict[str, list[str]] = {
         # HF Mamba-backbone final norm (NemotronH, Mamba, ...); before bare
         # norm.weight so it beats per-layer backbone.layers.N.norm.weight.
         "backbone.norm_f.weight",
+        # RecurrentGemma / Inkling final norm (`self.final_norm`).
+        "final_norm.weight",
         "norm.weight",
     ],
 }

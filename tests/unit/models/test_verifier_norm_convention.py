@@ -522,3 +522,187 @@ def test_qwen4_no_final_norm_load_forward_and_roundtrip(
     assert type(reloaded.verifier_norm) is nn.Identity
     assert torch.equal(reloaded.embed_tokens.weight, embed_w)
     assert torch.equal(reloaded.verifier_lm_head.weight, lm_head_w)
+
+
+class _Qwen4GatedResidualMixer(nn.Module):
+    """Mirror HF Qwen4MoeTextGatedResidual(use_combine=False) for target tests."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        hc_count: int = 4,
+        hc_lowrank: int = 8,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.hc_count = hc_count
+        self.eps = eps
+        hc_hidden_size = hc_count * hidden_size
+        self.hc_norm_weight = nn.Parameter(torch.randn(hc_hidden_size))
+        self.input_mix_weight_down = nn.Linear(hc_hidden_size, hc_lowrank, bias=False)
+        self.input_mix_weight_up = nn.Linear(hc_lowrank, hc_hidden_size, bias=False)
+
+    def forward(self, hyper_input: torch.Tensor) -> torch.Tensor:
+        streams = hyper_input.unflatten(-1, (self.hc_count, self.hidden_size)).float()
+        inv_rms = torch.rsqrt(streams.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        norm_weight = self.hc_norm_weight.unflatten(
+            -1, (self.hc_count, self.hidden_size)
+        ).float()
+        normed_streams = (streams * inv_rms) * (1.0 + norm_weight)
+        normed = normed_streams.flatten(-2).to(hyper_input.dtype)
+        lowrank = torch.nn.functional.silu(
+            self.input_mix_weight_down(normed) / self.hc_count
+        )
+        gate = torch.sigmoid(self.input_mix_weight_up(lowrank)).unflatten(
+            -1, (self.hc_count, self.hidden_size)
+        )
+        return (gate * normed.unflatten(-1, (self.hc_count, self.hidden_size))).mean(
+            dim=-2
+        )
+
+
+def test_qwen4_targets_match_hyper_connection_mixer_not_hc_mean(tmp_path):
+    """With a non-trivial hyper_connection_mixer, Identity matches block_input
+    (post-mixer sample_hidden_states) and diverges from hc_mean (pre-mixer mean)."""
+    torch.manual_seed(7)
+    vocab_size, hidden_size, hc_count, seq_len = 64, 16, 4, 8
+    verifier_dir = tmp_path / "qwen4_mixer_verifier"
+    verifier_dir.mkdir()
+    (verifier_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_moe",
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "hidden_size": hidden_size,
+                    "vocab_size": vocab_size,
+                    "hc_count": hc_count,
+                },
+            }
+        )
+    )
+    embed_w = torch.randn(vocab_size, hidden_size)
+    lm_head_w = torch.randn(vocab_size, hidden_size)
+    mixer = _Qwen4GatedResidualMixer(hidden_size=hidden_size, hc_count=hc_count)
+    mixer_prefix = "model.language_model.hyper_connection_mixer"
+    save_file(
+        {
+            "model.language_model.embed_tokens.weight": embed_w,
+            "lm_head.weight": lm_head_w,
+            f"{mixer_prefix}.hc_norm.weight": mixer.hc_norm_weight.detach(),
+            f"{mixer_prefix}.input_mix_weight_down.weight": (
+                mixer.input_mix_weight_down.weight.detach()
+            ),
+            f"{mixer_prefix}.input_mix_weight_up.weight": (
+                mixer.input_mix_weight_up.weight.detach()
+            ),
+        },
+        str(verifier_dir / "model.safetensors"),
+    )
+
+    tl_cfg = Qwen3Config(
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        _attn_implementation="eager",  # type: ignore[call-arg]
+    )
+    cfg = DFlash2SpeculatorConfig(
+        transformer_layer_config=tl_cfg,
+        draft_vocab_size=vocab_size,
+        block_size=4,
+        aux_hidden_state_layer_ids=[0, 1],
+        mask_token_id=0,
+        sample_from_anchor=True,
+        selector_rank=8,
+        selector_top_k=4,
+        speculators_config=SpeculatorsConfig(
+            algorithm="dflash2",
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(name_or_path=str(verifier_dir), architectures=[]),
+        ),
+    )
+    model = DFlash2DraftModel(cfg)
+    model.load_verifier_weights()
+    assert type(model.verifier_norm) is nn.Identity
+
+    # Construct an asymmetric 4-stream pre-mixer state [1, seq_len, hc_count * H].
+    multi_stream = torch.randn(1, seq_len, hc_count * hidden_size)
+    multi_stream[..., :hidden_size] *= 4.0
+    multi_stream[..., hidden_size : 2 * hidden_size] -= 2.5
+
+    with torch.no_grad():
+        # Ground-truth Qwen4 verifier: hyper_connection_mixer -> lm_head.
+        post_mixer = mixer(multi_stream)
+        verifier_logits = torch.nn.functional.linear(post_mixer, lm_head_w)
+        # Pre-mixer hc_mean tap (vLLM's default without aux_hidden_state="block_input").
+        hc_mean = multi_stream.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)
+
+    block_positions = torch.arange(4, dtype=torch.long)
+
+    # Post-mixer tap (block_input) with nn.Identity matches ground-truth logits.
+    targets_post_mixer = model._build_targets(post_mixer, block_positions)
+    torch.testing.assert_close(targets_post_mixer, verifier_logits[:, block_positions])
+
+    # Pre-mixer hc_mean tap diverges, proving block_input extraction is required.
+    targets_hc_mean = model._build_targets(hc_mean, block_positions)
+    assert not torch.allclose(
+        targets_hc_mean, verifier_logits[:, block_positions], atol=1e-2, rtol=1e-2
+    )
+
+    # Applying an extra trailing RMSNorm on post-mixer states also corrupts logits.
+    plain_norm = Qwen3RMSNorm(hidden_size)
+    with torch.no_grad():
+        misnormed_logits = torch.nn.functional.linear(
+            plain_norm(post_mixer[:, block_positions]), lm_head_w
+        )
+    assert not torch.allclose(
+        misnormed_logits, verifier_logits[:, block_positions], atol=1e-2, rtol=1e-2
+    )
+
+
+def test_recurrent_gemma_final_norm_loads_into_gemma_rmsnorm(tmp_path):
+    """RecurrentGemma stores its final norm at model.final_norm.weight and must
+    load verbatim into Gemma3RMSNorm without warning."""
+    torch.manual_seed(0)
+    vocab_size, hidden_size = 64, 16
+    verifier_dir = tmp_path / "recurrent_gemma_verifier"
+    verifier_dir.mkdir()
+    (verifier_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "recurrent_gemma",
+                "hidden_size": hidden_size,
+                "vocab_size": vocab_size,
+            }
+        )
+    )
+    embed_w = torch.randn(vocab_size, hidden_size)
+    lm_head_w = torch.randn(vocab_size, hidden_size)
+    final_norm_w = torch.randn(hidden_size)
+    save_file(
+        {
+            "model.embed_tokens.weight": embed_w,
+            "lm_head.weight": lm_head_w,
+            "model.layers.0.temporal_pre_norm.weight": torch.randn(hidden_size),
+            "model.layers.0.channel_pre_norm.weight": torch.randn(hidden_size),
+            "model.final_norm.weight": final_norm_w,
+        },
+        str(verifier_dir / "model.safetensors"),
+    )
+
+    model = _make_model(DFlashDraftModel, draft_vocab_size=vocab_size)
+    model.config.speculators_config.verifier.name_or_path = str(verifier_dir)
+    rebuilt = DFlashDraftModel(cast("DFlashSpeculatorConfig", model.config))
+    assert type(rebuilt.verifier_norm) is Gemma3RMSNorm
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rebuilt.load_verifier_weights()
+    assert not [w for w in caught if issubclass(w.category, UserWarning)]
+    assert torch.equal(rebuilt.verifier_norm.weight, final_norm_w)

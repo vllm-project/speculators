@@ -36,10 +36,13 @@ GEMMA_STYLE_FINAL_NORM_MODEL_TYPES = frozenset(
     )
 )
 
-# Verifier families with no final norm after the decoder stack — their last
-# hidden state feeds directly into `lm_head` (e.g. Qwen4 terminates in
-# `hyper_connection_mixer` with no trailing RMSNorm). Applying an RMSNorm before
-# `verifier_lm_head` would rescale every hidden state and corrupt teacher logits.
+# Verifier families with no trailing RMSNorm before `lm_head`. Qwen4 terminates
+# in a learned multi-stream `hyper_connection_mixer` (`[hc_count * H] -> [H]`)
+# whose output feeds directly into `lm_head`. `verifier_norm` is therefore
+# `nn.Identity`, assuming hidden states are extracted with
+# `aux_hidden_state="block_input"` (set by `scripts/launch_vllm.py`) so the
+# final-layer tap captures the post-mixer `sample_hidden_states` rather than
+# the pre-mixer `hc_mean` stream average.
 NO_FINAL_NORM_MODEL_TYPES = frozenset(
     (
         "qwen4",
@@ -117,10 +120,12 @@ def resolve_verifier_norm_class(config) -> type:
     """The final-norm module class matching the verifier's convention.
 
     The frozen ``verifier_norm`` must match the verifier's terminal norm:
-    ``nn.Identity`` for architectures with no final norm (Qwen4),
-    ``Gemma3RMSNorm`` (`x * (1 + w)`) for the Gemma, Qwen3.5, Qwen3-Next,
-    Step3.5 and MiniMax-M3 families, and ``Qwen3RMSNorm`` (`x * w`) otherwise,
-    or the reconstructed verifier targets are silently mis-scaled.
+    ``nn.Identity`` for architectures with no trailing norm (Qwen4, whose
+    ``hyper_connection_mixer`` output is captured via ``aux_hidden_state="block_input"``
+    in ``scripts/launch_vllm.py``), ``Gemma3RMSNorm`` (``x * (1 + w)``) for the
+    Gemma, Qwen3.5, Qwen3-Next, Step3.5 and MiniMax-M3 families, and
+    ``Qwen3RMSNorm`` (``x * w``) otherwise, or the reconstructed verifier
+    targets are silently mis-scaled.
     """
     if has_no_final_norm(config):
         return nn.Identity

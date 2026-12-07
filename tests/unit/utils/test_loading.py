@@ -222,6 +222,7 @@ def test_resolve_key_enforces_dot_segment_boundary():
         "mtp.layers.0.self_attn.q_norm.weight": "s0.safetensors",
         "model.language_model.hyper_connection_mixer.hc_norm.weight": "s0.safetensors",
         "model.layers.0.input_layernorm.weight": "s0.safetensors",
+        "model.custom_norm.weight": "s0.safetensors",
         "model.audio.final_norm.weight": "s0.safetensors",
         "model.custom_embed_tokens.weight": "s0.safetensors",
         "model.custom_lm_head.weight": "s0.safetensors",
@@ -229,6 +230,40 @@ def test_resolve_key_enforces_dot_segment_boundary():
     assert _resolve_key("model.norm.weight", wm) is None
     assert _resolve_key("embed_tokens.weight", wm) is None
     assert _resolve_key("lm_head.weight", wm) is None
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("wm", "expected"),
+    [
+        # RecurrentGemma layout: model.final_norm.weight alongside per-layer norms.
+        (
+            {
+                "model.layers.0.temporal_pre_norm.weight": "s0.safetensors",
+                "model.layers.0.channel_pre_norm.weight": "s0.safetensors",
+                "model.final_norm.weight": "s1.safetensors",
+            },
+            "model.final_norm.weight",
+        ),
+        # Unprefixed final_norm.weight exact alias match.
+        (
+            {"final_norm.weight": "s0.safetensors"},
+            "final_norm.weight",
+        ),
+        # Auxiliary audio final_norm must not hijack top-level model.final_norm.
+        (
+            {
+                "model.audio.final_norm.weight": "s0.safetensors",
+                "model.final_norm.weight": "s1.safetensors",
+            },
+            "model.final_norm.weight",
+        ),
+    ],
+    ids=["recurrent_gemma", "bare_final_norm", "prefers_text_over_audio_final_norm"],
+)
+def test_resolve_key_final_norm_alias(wm, expected):
+    """RecurrentGemma/Inkling ``final_norm.weight`` resolves while excluding aux."""
+    assert _resolve_key("model.norm.weight", wm) == expected
 
 
 @pytest.mark.smoke

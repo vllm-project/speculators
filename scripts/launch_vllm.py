@@ -80,6 +80,24 @@ DEFAULT_RENDER_THREAD_ENV = {
     "RAYON_NUM_THREADS": "2",
 }
 
+# Verifier model types whose lm_head consumes the output of a final
+# hyper-connection mixer rather than a trailing RMSNorm (mirrors
+# speculators.models.utils.NO_FINAL_NORM_MODEL_TYPES; kept local because
+# launch_vllm.py runs inside the vLLM virtualenv without speculators).
+# vLLM's Qwen4Exp aux-hidden-state extraction defaults to "hc_mean" (pre-mixer
+# stream average), so extraction must request "block_input" to capture the
+# post-mixer sample_hidden_states at num_hidden_layers.
+_BLOCK_INPUT_AUX_MODEL_TYPES = frozenset(
+    (
+        "qwen4",
+        "qwen4_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+    )
+)
+
 
 def _usable_cpu_count() -> int:
     """Return the CPUs available to this process, respecting affinity."""
@@ -452,12 +470,29 @@ def _build_train_cmd(args, vllm_args):
         args.model,
         trust_remote_code=args.trust_remote_code,
     )
-    if hasattr(config, "text_config"):
-        config = config.text_config
-    # Looped Transformers configs expose logical depth separately.
-    capture_depth = (
-        getattr(config, "total_num_hidden_layers", None) or config.num_hidden_layers
-    )
+    outer_model_type = str(getattr(config, "model_type", "") or "").lower()
+    text_config = getattr(config, "text_config", None)
+    if isinstance(text_config, dict):
+        model_type = (
+            str(text_config.get("model_type", "") or "").lower() or outer_model_type
+        )
+        # Looped Transformers configs expose logical depth separately.
+        capture_depth = (
+            text_config.get("total_num_hidden_layers")
+            or text_config.get("num_hidden_layers")
+            or getattr(config, "total_num_hidden_layers", None)
+            or getattr(config, "num_hidden_layers", None)
+        )
+    else:
+        if text_config is not None:
+            config = text_config
+        model_type = (
+            str(getattr(config, "model_type", "") or "").lower() or outer_model_type
+        )
+        # Looped Transformers configs expose logical depth separately.
+        capture_depth = (
+            getattr(config, "total_num_hidden_layers", None) or config.num_hidden_layers
+        )
 
     if args.target_layer_ids:
         target_layer_ids = args.target_layer_ids
@@ -487,12 +522,16 @@ def _build_train_cmd(args, vllm_args):
             f"distinct and within [0, {capture_depth}]."
         )
 
+    draft_hf_config: dict[str, object] = {
+        "eagle_aux_hidden_state_layer_ids": target_layer_ids,
+    }
+    if model_type in _BLOCK_INPUT_AUX_MODEL_TYPES:
+        draft_hf_config["aux_hidden_state"] = "block_input"
+
     speculative_config = {
         "method": "extract_hidden_states",
         "num_speculative_tokens": 1,
-        "draft_model_config": {
-            "hf_config": {"eagle_aux_hidden_state_layer_ids": target_layer_ids}
-        },
+        "draft_model_config": {"hf_config": draft_hf_config},
     }
     backend_cls = _backend_registry[args.hidden_states_backend]
     kv_transfer_config = backend_cls.build_kv_transfer_config(args)
