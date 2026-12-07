@@ -642,7 +642,35 @@ class MTPArgs(_Group):
     step_weight_beta: float = Field(
         default=0.6,
         description="Exponential decay factor for MTP step weights; higher weights "
-        "earlier prediction steps more. Only used with MTP.",
+        "earlier prediction steps more. Used by MTP and G-MTP.",
+    )
+
+
+class GMTPArgs(_Group):
+    """G-MTP-exclusive knobs (distillation and clustered vocabulary projection)."""
+
+    distill_weight: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="G-MTP: weight of the total-variation distillation head loss. "
+        "The head loss is (1 - w) * NTP_CE + w * TVD; the paper uses 1.0.",
+    )
+    use_clustered_vocab: bool = Field(
+        default=False,
+        description="G-MTP: use the two-stage top-k clustered vocabulary projection "
+        "instead of full-vocabulary logits.",
+    )
+    num_clusters: int | None = Field(
+        default=None,
+        description="G-MTP: number of vocabulary clusters (None derives it from the "
+        "vocabulary size and cluster token size).",
+    )
+    cluster_token_size: int = Field(
+        default=128, description="G-MTP: number of vocabulary tokens per cluster."
+    )
+    top_k_clusters: int = Field(
+        default=32, description="G-MTP: number of top clusters scored per token."
     )
 
 
@@ -664,6 +692,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "xpress": XPressArgs,
     "peagle": PEagleArgs,
     "mtp": MTPArgs,
+    "g_mtp": GMTPArgs,
 }
 
 
@@ -759,7 +788,7 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp, g_mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -789,6 +818,7 @@ class TrainConfig(BaseSettings):
     xpress: XPressArgs = Field(default_factory=XPressArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
     mtp: MTPArgs = Field(default_factory=MTPArgs)
+    g_mtp: GMTPArgs = Field(default_factory=GMTPArgs)
 
     @model_validator(mode="after")
     def _resolve_derived_defaults(self) -> "TrainConfig":
@@ -840,7 +870,10 @@ class TrainConfig(BaseSettings):
         if self.optimizer.muon_lr is None:
             self.optimizer.muon_lr = self.optimizer.lr
         if self.draft.num_layers is None:
-            self.draft.num_layers = 5 if is_dflash_family else 1
+            if self.speculator_type == "g_mtp":
+                self.draft.num_layers = 4
+            else:
+                self.draft.num_layers = 5 if is_dflash_family else 1
         if self.dflash.per_position_loss_weight is None:
             self.dflash.per_position_loss_weight = (
                 "dpace" if is_dflash else "fixed-exp-decay"
