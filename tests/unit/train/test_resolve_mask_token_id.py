@@ -70,6 +70,12 @@ def test_explicit_mask_token_id_wins(use_tokenizer):
     assert resolve_mask_token_id("mistral", vocab_size=131072, mask_token_id=30) == 30
 
 
+@pytest.mark.parametrize("bad_id", [-1, 131072])
+def test_explicit_mask_token_id_out_of_range_raises(bad_id):
+    with pytest.raises(ValueError, match="within the verifier vocabulary"):
+        resolve_mask_token_id("mistral", vocab_size=131072, mask_token_id=bad_id)
+
+
 def test_tokenizer_mask_token_id_used(use_tokenizer):
     use_tokenizer(_HFTokenizer(mask_token_id=5))
     assert resolve_mask_token_id("hf", vocab_size=8) == 5
