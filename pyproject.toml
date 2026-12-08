@@ -154,7 +154,6 @@ issues = "https://github.com/vllm-project/speculators/issues"
 
 [tool.mypy]
 files = ["src/speculators", "tests"]
-python_version = "3.10"
 warn_redundant_casts = true
 warn_unused_ignores = false
 show_error_codes = true
@@ -168,6 +167,12 @@ follow_imports = 'silent'
 [[tool.mypy.overrides]]
 module = ["datasets.*", "transformers.*", "setuptools.*", "setuptools_git_versioning.*", "vllm.*", "triton.*", "hs_connectors.*", "mooncake.*"]
 ignore_missing_imports=true
+
+# NumPy >=2.5.5 stubs use PEP 695 `type` aliases that older mypy targets reject.
+# Skip them so uncapped installs do not break `make quality`.
+[[tool.mypy.overrides]]
+module = ["numpy", "numpy.*"]
+follow_imports = "skip"
 
 [tool.ruff]
 line-length = 88
