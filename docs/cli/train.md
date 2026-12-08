@@ -199,8 +199,6 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 LiLiCorr builds on DFlash, so all DFlash-specific arguments apply as well. It defaults to five draft layers, block size 16, CE loss, and the full verifier vocabulary (reduced draft vocabularies are not servable in vLLM).
 
-- **`--loss-chunk-anchors`** (int, default: `None`) Checkpoint head projections and losses in chunks of this many anchor blocks to reduce memory use. Only used with `--speculator-type lilicorr`.
-
 ### DFlash2-Specific Arguments
 
 DFlash2 builds on DFlash, so all DFlash-specific arguments apply as well. It defaults to five draft layers, block size 8, and KL loss.
