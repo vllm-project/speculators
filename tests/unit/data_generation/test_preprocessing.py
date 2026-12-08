@@ -72,6 +72,27 @@ def test_server_render_replays_template_kwargs(monkeypatch):
     )
 
 
+def test_malformed_sampling_params_shape_warns_once(caplog, monkeypatch):
+    """A malformed metadata shape warns once and degrades to defaults."""
+    import logging
+
+    preprocessing._render_param_warns.clear()
+    with caplog.at_level(logging.WARNING, logger="speculators"):
+        for _ in range(3):
+            result, calls = _run(
+                monkeypatch,
+                {
+                    "conversations": [CONV],
+                    "metadata": [{"sampling_params": "not-a-dict"}],
+                },
+            )
+
+    assert len(result["input_ids"]) == 2
+    assert all(params is None for _, params in calls)
+    warns = [r for r in caplog.records if "sampling_params is not a dict" in r.message]
+    assert len(warns) == 1  # once per shape, not per row
+
+
 def test_server_render_omits_settings_without_metadata(monkeypatch):
     """Rows without metadata render with no replayed settings."""
 
