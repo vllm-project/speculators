@@ -40,7 +40,10 @@ from speculators.train.logger import (
     setup_root_logger,
 )
 from speculators.train.trainer import Trainer, TrainerConfig
-from speculators.train.utils import resolve_mask_token_id
+from speculators.train.utils import (
+    resolve_mask_token_id,
+    warn_if_mask_token_embedding_is_dead,
+)
 from speculators.train.vocab_mapping import (
     build_vocab_mappings_from_distribution,
     get_target_vocab_size,
@@ -695,6 +698,13 @@ def main(cfg: TrainConfig):  # noqa: C901
     model_class = registry[args.speculator_type]
 
     draft_model = build_draft_model(args, model_class, t2d, d2t, draft_vocab_size)
+
+    if args.mask_token_id is not None:
+        embed_tokens = getattr(draft_model, "embed_tokens", None)
+        if embed_tokens is not None and hasattr(embed_tokens, "weight"):
+            warn_if_mask_token_embedding_is_dead(
+                embed_tokens.weight, args.mask_token_id
+            )
 
     # Get target layer IDs from the model (resolved at model level)
     num_target_layers = len(draft_model.target_layer_ids)  # type: ignore[arg-type]
