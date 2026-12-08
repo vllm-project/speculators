@@ -504,6 +504,16 @@ def _passthrough_pretokenized(
     return results
 
 
+_render_param_warns: set[str] = set()
+
+
+def _warn_render_param(reason: str, detail: str) -> None:
+    """Warn once per malformed-metadata shape; later rows stay quiet."""
+    if reason not in _render_param_warns:
+        _render_param_warns.add(reason)
+        log.warning(f"{detail}; rendering with the template default")
+
+
 def _row_render_params(metadata: object) -> dict:
     """Collect the prompt-affecting settings to replay on renders.
 
@@ -517,18 +527,37 @@ def _row_render_params(metadata: object) -> dict:
     - ``chat_template_kwargs``: model-specific template variables
       (e.g. ``enable_thinking``) passed through verbatim, so a new
       per-request template variable needs no code change.
+
+    A present-but-malformed ``metadata.sampling_params`` shape warns once
+    (per shape) and degrades to the template default; absent metadata is
+    legitimate and stays silent.
     """
     if not isinstance(metadata, dict):
         return {}
     params: dict = {}
     sp = metadata.get("sampling_params")
     if not isinstance(sp, dict):
+        _warn_render_param(
+            "sampling_params-type",
+            f"metadata.sampling_params is not a dict ({type(sp).__name__})",
+        )
         return params
     v = sp.get("reasoning_effort")
-    if isinstance(v, str) and v:
+    if v is not None and not isinstance(v, str):
+        _warn_render_param(
+            "reasoning_effort-type",
+            f"sampling_params.reasoning_effort is not a str ({type(v).__name__})",
+        )
+    elif isinstance(v, str) and v:
         params["reasoning_effort"] = v
     ctk = sp.get("chat_template_kwargs")
-    if isinstance(ctk, dict) and ctk:
+    if ctk is not None and not isinstance(ctk, dict):
+        _warn_render_param(
+            "chat_template_kwargs-type",
+            f"sampling_params.chat_template_kwargs is not a dict "
+            f"({type(ctk).__name__})",
+        )
+    elif isinstance(ctk, dict) and ctk:
         params["chat_template_kwargs"] = dict(ctk)
     return params
 
