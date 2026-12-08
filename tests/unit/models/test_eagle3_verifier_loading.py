@@ -22,17 +22,18 @@ HIDDEN = 32
 
 
 def _make_model(verifier_path: Path, hidden_size: int = HIDDEN) -> Eagle3DraftModel:
+    tl_config = LlamaConfig(
+        vocab_size=VOCAB,
+        hidden_size=hidden_size,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=hidden_size // 4,
+    )
+    tl_config._attn_implementation = "eager"
     config = Eagle3SpeculatorConfig(
-        transformer_layer_config=LlamaConfig(
-            vocab_size=VOCAB,
-            hidden_size=hidden_size,
-            intermediate_size=64,
-            num_hidden_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=4,
-            head_dim=hidden_size // 4,
-            _attn_implementation="eager",  # type: ignore[call-arg]
-        ),
+        transformer_layer_config=tl_config,
         draft_vocab_size=VOCAB,
         norm_before_residual=False,
         speculators_config=SpeculatorsConfig(
