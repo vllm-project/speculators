@@ -248,8 +248,8 @@ def _tiny_config(**overrides) -> DFlash2SpeculatorConfig:
         num_key_value_heads=1,
         head_dim=8,
         vocab_size=64,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    transformer_config._attn_implementation = "eager"
     values: dict[str, Any] = {
         "transformer_layer_config": transformer_config,
         "draft_vocab_size": 64,
