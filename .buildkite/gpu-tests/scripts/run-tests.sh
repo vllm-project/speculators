@@ -45,7 +45,8 @@ if [ "${TEST_TYPE}" = "smoke" ]; then
   echo "--- Setting up vLLM environment"
   uv venv vllm_venv --python "${PYTHON_VERSION}"
   VLLM_VENV_PYTHON="$PWD/vllm_venv/bin/python"
-  UV_TORCH_BACKEND=cu130 uv pip install --python "${VLLM_VENV_PYTHON}" vllm
+  # pin vllm version to match downstream release testing
+  UV_TORCH_BACKEND=cu130 uv pip install --python "${VLLM_VENV_PYTHON}" vllm==0.28.0
   export VLLM_PYTHON="${VLLM_VENV_PYTHON}"
 
   # This image has no CUDA toolkit (nvcc), so FlashInfer can't JIT-compile its

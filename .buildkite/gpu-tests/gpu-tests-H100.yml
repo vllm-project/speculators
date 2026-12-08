@@ -66,10 +66,11 @@ steps:
                     emptyDir:
                       medium: Memory
 
+        # pin transformers to match release testing
         matrix:
           setup:
             python: ["3.10", "3.13"]
-            transformers: ["latest"]
+            transformers: ["==5.16.1"]
 
   - group: ":test_tube: Integration Tests (H100)"
     notify:
@@ -141,7 +142,7 @@ steps:
         matrix:
           setup:
             python: ["3.10", "3.13"]
-            transformers: ["latest"]
+            transformers: ["==5.16.1"]
 
   - block: ":vertical_traffic_light: Run Smoke Tests (H100)?"
     key: "block-smoke-tests-h100"
