@@ -483,6 +483,30 @@ def test_processor_multimodal_rows_carry_render_params(monkeypatch):
     assert "render_params" not in items[1]
 
 
+def test_processor_render_params_column_is_string_typed(monkeypatch):
+    """render_params serializes to JSON strings, "" when absent.
+
+    A mixed None/dict column would let the first all-None batch fix the
+    feature as null, and a later batch carrying a dict would then fail to
+    cast (datasets' per-shard feature inference).
+    """
+
+    image = {"type": "image", "url": "http://x/a.png", "text": None}
+    text = {"type": "text", "url": None, "text": "what is this?"}
+    conv = [
+        {"role": "user", "content": [image, text]},
+        {"role": "assistant", "content": [{**text, "text": "a cat"}]},
+    ]
+    dataset = _build_with_processor(
+        monkeypatch,
+        [conv, conv],
+        metadata=[{"sampling_params": {"reasoning_effort": "high"}}, None],
+    )
+    column = dataset["render_params"]
+    assert column == ['{"reasoning_effort": "high"}', ""]
+    assert all(isinstance(value, str) for value in column)
+
+
 def test_processor_text_part_lists_do_not_store_messages(monkeypatch):
     # Content given as a list of text parts carries no media either.
     conv = [
