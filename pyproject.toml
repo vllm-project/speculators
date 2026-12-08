@@ -182,7 +182,8 @@ indent-style = "space"
 
 [tool.ruff.lint]
 ignore = [
-    "PLR0913",
+    "PLR0913", # allow functions with many arguments
+    "PLR0917", # allow functions with many positional arguments
     "TC001",
     "COM812",
     "ISC001",

@@ -1,4 +1,4 @@
-import datetime
+import datetime as dt
 import importlib.metadata
 import logging
 import os
@@ -144,7 +144,7 @@ def save_train_command(save_path: str, argv: list[str] | None = None) -> None:
 
     header = "\n".join(
         [
-            f"# Timestamp: {datetime.datetime.now(datetime.UTC).isoformat()}",
+            f"# Timestamp: {dt.datetime.now(dt.UTC).isoformat()}",
             f"# Git SHA: {sha}",
             f"# World size: {os.environ.get('WORLD_SIZE', '1')}",
             *pkg_versions,
