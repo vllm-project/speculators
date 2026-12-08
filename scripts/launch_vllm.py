@@ -1,5 +1,5 @@
 import argparse
-import datetime
+import datetime as dt
 import hashlib
 import json
 import os
@@ -317,7 +317,7 @@ def _save_vllm_command(
         sha_label = f"{sha} (diff unavailable)"
     else:
         sha_label = f"{sha} (dirty)" if diff else sha
-    ts = datetime.datetime.now(tz=datetime.UTC).isoformat()
+    ts = dt.datetime.now(tz=dt.UTC).isoformat()
     header = "\n".join(
         [
             f"# Timestamp: {ts}",
