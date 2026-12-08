@@ -18,6 +18,7 @@ Classes:
         compatibility
 """
 
+import logging
 import os
 from importlib.metadata import version
 from typing import Any, ClassVar
@@ -36,6 +37,8 @@ from transformers import AutoConfig, PretrainedConfig
 
 from speculators.proposals import TokenProposalConfig
 from speculators.utils import PydanticClassRegistryMixin, ReloadableBaseModel
+
+logger = logging.getLogger("speculators")
 
 __all__ = [
     "SpeculatorModelConfig",
@@ -163,16 +166,23 @@ class SpeculatorsConfig(ReloadableBaseModel):
         ),
     )
 
-    @field_validator("languages")
+    @field_validator("languages", mode="before")
     @classmethod
-    def _check_languages(cls, value: list[str] | None) -> list[str] | None:
-        # vLLM ignores an empty list or empty tags as malformed, so refuse to write them.
-        if value is not None and (not value or not all(tag.strip() for tag in value)):
-            raise ValueError(
-                "languages must be None or a non-empty list of non-empty BCP 47 "
-                f"tags such as ['en', 'zh-Hans'], got {value!r}"
-            )
-        return value
+    def _normalize_languages(cls, value: Any) -> list[str] | None:
+        # Strip tags. Treat malformed values as unset, as vLLM does: metadata must
+        # never block loading a checkpoint, and unset is not written back.
+        if value is None:
+            return None
+        if isinstance(value, list) and all(isinstance(tag, str) for tag in value):
+            tags = [tag.strip() for tag in value]
+            if tags and all(tags):
+                return tags
+        logger.warning(
+            "Ignoring speculators_config.languages=%r: expected a non-empty list of "
+            "BCP 47 tags such as ['en', 'zh-Hans'].",
+            value,
+        )
+        return None
 
     @model_serializer(mode="wrap")
     def _omit_unset_languages(self, handler) -> Any:

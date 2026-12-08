@@ -277,18 +277,37 @@ def test_speculators_config_languages(
     assert SpeculatorsConfig.model_validate(dumped).languages == ["en", "zh-Hans"]
 
 
-@pytest.mark.parametrize("languages", [[], [""], ["en", " "], ["en", 1], "en"])
-def test_speculators_config_languages_rejects_malformed(
+def _config_with_languages(proposal, verifier, languages):
+    return SpeculatorsConfig(
+        algorithm="test_algorithm",
+        proposal_methods=[proposal],
+        default_proposal_method="test_proposal",
+        verifier=verifier,
+        languages=languages,
+    )
+
+
+@pytest.mark.parametrize(
+    "languages", [[], [""], ["en", " "], ["en", 1], "en", {"en": 1}]
+)
+def test_speculators_config_languages_malformed_is_unset(
     sample_token_proposal_config, sample_verifier_config, languages
 ):
-    with pytest.raises(ValidationError):
-        SpeculatorsConfig(
-            algorithm="test_algorithm",
-            proposal_methods=[sample_token_proposal_config],
-            default_proposal_method="test_proposal",
-            verifier=sample_verifier_config,
-            languages=languages,
-        )
+    config = _config_with_languages(
+        sample_token_proposal_config, sample_verifier_config, languages
+    )
+    assert config.languages is None
+    assert "languages" not in config.model_dump()
+
+
+def test_speculators_config_languages_strips_tags(
+    sample_token_proposal_config, sample_verifier_config
+):
+    config = _config_with_languages(
+        sample_token_proposal_config, sample_verifier_config, [" en ", "zh-Hans\n"]
+    )
+    assert config.languages == ["en", "zh-Hans"]
+    assert config.model_dump()["languages"] == ["en", "zh-Hans"]
 
 
 # ===== SpeculatorModelConfig Tests =====
