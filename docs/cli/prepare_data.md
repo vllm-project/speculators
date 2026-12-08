@@ -30,7 +30,7 @@ speculators prepare-data \
 
 `--render-endpoint` is not needed when every input row already contains `input_ids` and `loss_mask`. For conversation inputs, launch the rendering vLLM server with `--max-model-len` greater than `prepare-data --seq-length` so the render endpoint has room for an output token. If the server reports `max_tokens must be at least 1`, increase `--max-model-len`, relaunch vLLM, and rerun `prepare-data`.
 
-### Replaying Per-sample Render Settings
+### Replaying Per-sample Rendering Settings
 
 Input rows that carry `metadata.sampling_params` have their prompt-affecting settings replayed on every render request: `reasoning_effort` as the top-level request field, and any `sampling_params.chat_template_kwargs` verbatim as the request's template kwargs. The server then applies the same mapping it used at generation time, so templates that encode these settings in the prompt render the exact token stream the target model saw instead of the template default. Rows without the fields render with the template default.
 

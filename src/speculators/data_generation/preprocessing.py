@@ -451,7 +451,11 @@ def _append_boundary_rows(
                 messages = _adapt_conv_for_vllm(row["conv"])
                 results["messages"].append(messages)
                 results["is_multimodal"].append(has_multimodal_content(messages))
-                results["render_params"].append(render_params)
+                # Serialize to a JSON string column to support mixed type of
+                # None and dict.
+                results["render_params"].append(
+                    json.dumps(render_params) if render_params else ""
+                )
 
     return num_kept, num_unsupervised, num_maybe_truncated
 

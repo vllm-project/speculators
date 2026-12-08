@@ -1,10 +1,22 @@
 """Shared data structures for the training data pipeline."""
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import torch
+
+
+def _parse_render_params(value: object) -> dict | None:
+    """Decode the JSON-string ``render_params`` column; "" means absent."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 @dataclass(frozen=True)
@@ -29,7 +41,7 @@ class DatasetRecord:
             seq_len=int(row["seq_len"]),
             storage_index=storage_index,
             messages=row.get("messages"),
-            render_params=row.get("render_params"),
+            render_params=_parse_render_params(row.get("render_params")),
         )
 
 
