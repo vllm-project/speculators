@@ -12,4 +12,4 @@ Lattice supervision covers the prefix whose observed tokens remain in the candid
 
 Use `--speculator-type lilicorr` with the [training tutorial](../tutorials/train.md). The model uses the DFlash backbone and defaults to five draft layers, block size 16, and CE loss. It requires the full verifier vocabulary and `sample_from_anchor=False`.
 
-`--loss-chunk-anchors` checkpoints head projections and losses over groups of anchor blocks to reduce memory use while preserving the loss and gradients. Head geometry is stored in `LiLiCorrSpeculatorConfig`.
+Head geometry is stored in `LiLiCorrSpeculatorConfig`.
