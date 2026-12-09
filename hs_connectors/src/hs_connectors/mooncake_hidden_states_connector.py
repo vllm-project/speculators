@@ -9,6 +9,7 @@ be used with the ``extract_hidden_states`` speculative method.
 
 from __future__ import annotations
 
+import os
 import re
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -46,6 +47,18 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+# Chunking activates for sequences above the chunk size; at or below that
+# the original single-op path runs unchanged. The gather slice size is
+# configurable via SPECULATORS_HS_GATHER_CHUNK_TOKENS (tokens per slice),
+# defaulting to 8192 (~600 MB per slice at 6 layers x 6144 hidden bf16).
+# Keep single DtoH copies bounded: oversized copies stress pinned host
+# memory and the copy engine, so lower this if hangs appear on large puts.
+_HS_GATHER_CHUNK_TOKENS = max(
+    1, int(os.environ.get("SPECULATORS_HS_GATHER_CHUNK_TOKENS", "8192"))
+)
+_HS_GATHER_CHUNK_THRESHOLD = _HS_GATHER_CHUNK_TOKENS
 
 
 def sanitize_key(key: str) -> str:
@@ -284,17 +297,26 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         try:
             with self._device().stream(copy_stream):
                 slot_mapping = slot_mapping.to(self._kv_cache.device, non_blocking=True)
+                # One flat-index gather serves any request size. Slicing
+                # below only bounds the DtoH chunks handed to the store.
                 hidden_states = extract_from_kv_cache(
                     self._kv_cache,
                     slot_mapping,
                     num_tokens,
                 )
                 assert_finite("hidden_states", hidden_states)
-                # The DtoH copy into the store's registered staging buffer runs
-                # on the copy stream and completes before the put.
+                if num_tokens <= _HS_GATHER_CHUNK_THRESHOLD:
+                    payload = hidden_states
+                else:
+                    payload = [
+                        hidden_states[
+                            s : min(s + _HS_GATHER_CHUNK_TOKENS, num_tokens)
+                        ]
+                        for s in range(0, num_tokens, _HS_GATHER_CHUNK_TOKENS)
+                    ]
                 self._store.put_sample(
                     pending.transfer_manifest,
-                    {"hidden_states": hidden_states, "token_ids": pending.token_ids},
+                    {"hidden_states": payload, "token_ids": pending.token_ids},
                 )
         except Exception as exc:
             try:
