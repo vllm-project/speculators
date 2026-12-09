@@ -9,11 +9,10 @@ from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.losses import resolve_loss_config
 from speculators.models.components import BlockLayout
 from speculators.models.lilicorr import LiLiCorrDraftModel, LiLiCorrSpeculatorConfig
-from speculators.models.lilicorr.metrics import (
-    compute_dflash_metrics,
-    compute_selector_objective,
-)
+from speculators.models.lilicorr.metrics import compute_backbone_loss, compute_metrics
+from speculators.models.lilicorr.model_definitions import LatticeScores
 from speculators.proposals.greedy import GreedyTokenProposalConfig
+from speculators.train.utils import normalize_counted_metrics
 
 VOCAB = 64
 HIDDEN = 16
@@ -72,7 +71,6 @@ def _batch(seq_len: int = 32) -> dict[str, torch.Tensor]:
         "input_ids": torch.randint(0, VOCAB, (1, seq_len)),
         "loss_mask": torch.ones(1, seq_len),
         "verifier_last_hidden_states": torch.randn(1, seq_len, HIDDEN),
-        # Two packed documents, to exercise the same-document checks.
         "document_ids": torch.cat(
             [torch.zeros(1, seq_len // 2), torch.ones(1, seq_len // 2)], dim=1
         ).long(),
@@ -92,13 +90,16 @@ def test_forward_loss_metrics_and_gradients(target_source, weighting):
     )
 
     assert torch.isfinite(loss)
-    lattice = 0.25 * metrics["lilicorr_ce_sum"] + 0.25 * metrics["lilicorr_penalty_sum"]
-    torch.testing.assert_close(
-        metrics["loss_sum"], metrics["dflash_loss_sum"] + lattice
+    torch.testing.assert_close(metrics["loss_sum"], loss.detach())
+    reported = normalize_counted_metrics(
+        {name: value.item() for name, value in metrics.items()}
     )
-    for name in ("lilicorr_eal", "lilicorr_top1_eal", "lilicorr_oracle_eal"):
-        assert f"{name}_sum" in metrics
-        assert f"{name}_total" in metrics
+    assert reported["loss"] == pytest.approx(loss.item() / metrics["loss_total"].item())
+    assert reported["lilicorr_loss"] == pytest.approx(
+        0.25 * reported["lilicorr_ce"] + 0.25 * reported["lilicorr_penalty"]
+    )
+    assert reported["eal"] <= reported["lilicorr_oracle_eal"]
+    assert reported["lilicorr_top1_eal"] <= reported["lilicorr_oracle_eal"]
 
     loss.backward()
     assert all(
@@ -114,6 +115,9 @@ def test_lattice_terms_alone_reach_the_backbone(mocker):
     torch.manual_seed(0)
     model = _tiny_model()
     batch = _batch()
+    # The only fully supervised block crosses the document boundary at position 16.
+    batch["loss_mask"].zero_()
+    batch["loss_mask"][0, 14:18] = 1
     # Keep every ground-truth token in the candidate lattice, independent of
     # anchor RNG or the randomly initialized verifier's predictions.
     captured = {}
@@ -130,6 +134,8 @@ def test_lattice_terms_alone_reach_the_backbone(mocker):
         **dict(CALL_KWARGS, loss_config=resolve_loss_config('{"ce": 0.0}', "eager")),
     )
     handle.remove()
+    assert metrics["lilicorr_ce_total"] == BLOCK - 1
+    assert metrics["eal_total"] == 1
     assert metrics["lilicorr_ce_sum"] > 0
     assert metrics["dflash_loss_sum"] == 0
     loss.backward()
@@ -182,31 +188,34 @@ def test_checkpoint_round_trip_preserves_head_and_backbone(tmp_path):
 
 
 def test_observed_ce_keeps_teacher_distribution_and_accuracy():
-    logits = torch.tensor([[[0.0, 2.0], [1.0, -1.0]]], requires_grad=True)
-    teacher = torch.tensor([[[0.0, 3.0], [4.0, 0.0]]])
+    logits = torch.tensor([[[0.0, 0.0], [0.0, 2.0], [1.0, -1.0]]], requires_grad=True)
+    teacher = torch.tensor([[[0.0, 0.0], [0.0, 3.0], [4.0, 0.0]]])
     teacher_before = teacher.clone()
     labels = 1 - teacher.argmax(-1)
-    mask = torch.ones(1, 2)
+    mask = torch.tensor([[0.0, 1.0, 1.0]])
+    layout = BlockLayout(torch.tensor([0]), torch.arange(3), mask, 3, False)
     config = resolve_loss_config('{"ce": 0.25, "tv": 0.75}', "eager")
-    loss, metrics = compute_dflash_metrics(
+    out = compute_backbone_loss(
         logits,
         teacher,
-        mask,
-        1,
-        gamma=4.0,
+        layout,
+        gamma=1.0,
         loss_config=config,
-        sample_from_anchor=True,
         ce_target_ids=labels,
+        per_position_loss_weight="fixed-exp-decay",
+        dpace_alpha=0.5,
     )
     ce = torch.nn.functional.cross_entropy(
         logits.flatten(0, 1), labels.flatten(), reduction="none"
     ).reshape_as(mask)
     tv = config["tv"][0](logits, teacher)
-    expected = ((0.25 * ce + 0.75 * tv) * mask).sum()
-    torch.testing.assert_close(loss, expected)
+    weights = torch.tensor([[0.0, 1.0, math.exp(-1.0)]])
+    expected = ((0.25 * ce + 0.75 * tv) * weights).sum()
+    torch.testing.assert_close(out.token_count, mask.count_nonzero())
+    torch.testing.assert_close(out.loss, expected)
     torch.testing.assert_close(teacher, teacher_before)
-    assert metrics["full_acc_sum"] == 2
-    actual_grad = torch.autograd.grad(loss, logits, retain_graph=True)[0]
+    torch.testing.assert_close(out.target_ids, teacher.argmax(-1))
+    actual_grad = torch.autograd.grad(out.loss, logits, retain_graph=True)[0]
     expected_grad = torch.autograd.grad(expected, logits)[0]
     torch.testing.assert_close(actual_grad, expected_grad)
 
@@ -214,15 +223,15 @@ def test_observed_ce_keeps_teacher_distribution_and_accuracy():
 @pytest.mark.parametrize("target_source", ["argmax", "input_ids"])
 @pytest.mark.parametrize(
     ("case", "expected_count"),
-    [("valid", 3), ("miss", 1), ("cross_document", 0), ("masked", 0)],
+    [("valid", 3), ("miss", 1), ("masked", 0)],
 )
 def test_lattice_supervision_and_penalty(target_source, case, expected_count):
-    model = _tiny_model(lilicorr_candidate_topk=2)
-    # A zero head gives a uniform candidate distribution: CE=log(2), and
-    # the teacher gap of four contributes a distractor penalty of two per slot.
-    with torch.no_grad():
-        for parameter in model.lilicorr.parameters():
-            parameter.zero_()
+    # Uniform candidate scores give CE=log(2) and expected verifier gap=2.
+    lattice = LatticeScores(
+        torch.arange(2).expand(1, BLOCK - 1, 2),
+        torch.zeros(1, 2),
+        torch.zeros(1, BLOCK - 2, 2, 2),
+    )
     logits = torch.arange(8.0, 0.0, -1).expand(1, BLOCK, -1)
     targets = torch.zeros_like(logits)
     targets[..., 0] = 5
@@ -231,32 +240,23 @@ def test_lattice_supervision_and_penalty(target_source, case, expected_count):
     if case == "miss":
         labels[0, 2] = 7
         targets[0, 2, 7] = 10
-    documents = torch.zeros(1, BLOCK, dtype=torch.long)
-    if case == "cross_document":
-        documents[0, 2:] = 1
-    mask = (
-        torch.zeros(1, BLOCK)
-        if case == "masked"
-        else torch.tensor([[0.0, 1.0, 1.0, 1.0]])
-    )
+    mask = torch.tensor([[0.0, 1.0, 1.0, 1.0]])
+    if case == "masked":
+        mask[0, 2:] = 0
     layout = BlockLayout(torch.tensor([0]), torch.arange(BLOCK), mask, BLOCK, False)
-    result = compute_selector_objective(
-        model.lilicorr,
-        model.embed_tokens,
-        torch.zeros(1, HIDDEN),
-        torch.tensor([False]),
+    _, metrics = compute_metrics(
         logits,
         targets,
-        torch.zeros(1, BLOCK, HIDDEN),
         layout,
-        documents,
-        labels,
-        target_source,
+        lattice,
+        input_ids=labels,
+        target_source=target_source,
+        loss_config=resolve_loss_config("ce", "eager"),
     )
-    assert result.supervised_count == expected_count
-    torch.testing.assert_close(result.ce, torch.tensor(math.log(2) * expected_count))
-    torch.testing.assert_close(result.penalty, torch.tensor(2.0 * expected_count))
-    assert result.metrics["lilicorr_oracle_eal_total"] == (expected_count > 0)
+    for name, expected in (("lilicorr_ce", math.log(2)), ("lilicorr_penalty", 2.0)):
+        assert metrics[name + "_total"].item() == expected_count
+        assert metrics[name + "_sum"].item() == pytest.approx(expected * expected_count)
+    assert metrics["lilicorr_oracle_eal_total"] == (expected_count > 0)
 
 
 @pytest.mark.parametrize("head_width", [8, HIDDEN])
@@ -304,8 +304,113 @@ def test_masked_batch_has_zero_loss_and_counts():
     _, loss, metrics = model(**batch, **CALL_KWARGS)
     assert loss == 0
     assert all(value == 0 for key, value in metrics.items() if key.endswith("_sum"))
-    assert metrics["lilicorr_eal_total"] == 0
+    assert metrics["eal_total"] == 0
     loss.backward()
     assert all(
         p.grad is None or torch.count_nonzero(p.grad) == 0 for p in model.parameters()
     )
+
+
+def test_anchor_context_gathers_the_projected_rows_once(mocker):
+    model = _tiny_model()
+    batch = _batch()
+    # Include sequence start, a document boundary, a valid predecessor, and padding.
+    positions = torch.tensor([0, 16, 20, 0])
+    mocker.patch(
+        "speculators.models.dflash.core.select_anchors",
+        return_value=(positions, torch.tensor([True, True, True, False])),
+    )
+    projected = []
+    anchors = []
+    model.backbone.hidden_norm.register_forward_hook(
+        lambda _module, _args, output: projected.append(output)
+    )
+    model.lilicorr.register_forward_pre_hook(
+        lambda _module, args: anchors.append(args[-2:])
+    )
+    model(**batch, **dict(CALL_KWARGS, max_anchors=len(positions)))
+    assert len(projected) == len(anchors) == 1
+    rows, valid = anchors[0]
+    expected = projected[0][0, [0, 15, 19, 0]]
+    torch.testing.assert_close(valid, torch.tensor([False, True, True, False]))
+    torch.testing.assert_close(rows, expected)
+    weight = model.backbone.fc.weight
+    actual_grad = torch.autograd.grad(rows[valid].sum(), weight, retain_graph=True)[0]
+    expected_grad = torch.autograd.grad(expected[valid].sum(), weight)[0]
+    assert actual_grad.abs().sum() > 0
+    torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@pytest.mark.parametrize("weighting", ["fixed-exp-decay", "dpace"])
+def test_pooled_loss_and_greedy_metrics(weighting):
+    # The unary chooses rank zero. The walk starts at rank one and stays there
+    # only when it follows the row selected at the preceding slot.
+    n = 3
+    candidates = torch.tensor([0, 1]).expand(n, BLOCK - 1, 2)
+    start = torch.tensor([0.0, 4.0]).expand(n, 2)
+    pairs = torch.tensor([[2.0, 0.0], [0.0, 2.0]]).expand(n, BLOCK - 2, 2, 2)
+    draft = torch.tensor([3.0, 1.0, 0.0]).expand(n, BLOCK, 3).clone()
+    draft[1:, :, 0] += 2
+    draft.requires_grad_()
+    start.requires_grad_()
+    pairs.requires_grad_()
+    teacher = torch.tensor([1.0, 5.0, 0.0]).expand(n, BLOCK, 3)
+    observed = torch.zeros(n, BLOCK, dtype=torch.long)
+    observed[1, 1] = 1  # A verifier-preferred label contributes a nonzero penalty.
+    observed[1, 2] = 2  # Only the first slot is supervised in this prefix.
+    mask = torch.tensor([[0, 1, 1, 1], [0, 1, 1, 1], [0, 1, 0, 0]])
+    config = resolve_loss_config("ce", "eager")
+
+    def run(rows):
+        masks = mask[rows].reshape(1, -1)
+        layout = BlockLayout(
+            torch.arange(0, masks.numel(), BLOCK),
+            torch.arange(masks.numel()),
+            masks,
+            BLOCK,
+            False,
+        )
+        return compute_metrics(
+            draft[rows].reshape(1, -1, 3),
+            teacher[rows].reshape(1, -1, 3),
+            layout,
+            LatticeScores(candidates[rows], start[rows], pairs[rows]),
+            input_ids=observed[rows].reshape(1, -1),
+            loss_config=config,
+            target_source="input_ids",
+            per_position_loss_weight=weighting,
+            lilicorr_w_ce=0.4,
+            lilicorr_w_pen=0.1,
+        )
+
+    loss, combined = run(slice(None))
+    parts = [run(slice(i, i + 1)) for i in range(n)]
+    split_loss = torch.stack([part_loss for part_loss, _ in parts]).sum()
+    torch.testing.assert_close(split_loss, loss)
+    parameters = (draft, start, pairs)
+    torch.testing.assert_close(
+        torch.autograd.grad(split_loss, parameters),
+        torch.autograd.grad(loss, parameters),
+    )
+    pooled = {
+        key: torch.stack([part[key] for _, part in parts]).sum() for key in combined
+    }
+    torch.testing.assert_close(pooled, combined)
+    metrics = normalize_counted_metrics(
+        {key: value.item() for key, value in pooled.items()}
+    )
+    torch.testing.assert_close(
+        loss.detach(),
+        combined["dflash_loss_sum"]
+        + 0.4 * combined["lilicorr_ce_sum"]
+        + 0.1 * combined["lilicorr_penalty_sum"],
+    )
+    torch.testing.assert_close(combined["loss_total"], mask.count_nonzero())
+    assert metrics["loss"] == pytest.approx(loss.item() / mask.count_nonzero().item())
+    assert combined["lilicorr_ce_total"] == 4
+    torch.testing.assert_close(combined["dflash_loss_total"], mask.count_nonzero())
+    assert combined["lilicorr_penalty_sum"] > 0
+    assert metrics["eal"] == metrics["lilicorr_oracle_eal"] == BLOCK
+    assert metrics["full_acc"] == metrics["position_1_acc"] == 1
+    assert metrics["lilicorr_top1_eal"] == 1
+    assert metrics["lilicorr_observed_eal"] == 1.5
