@@ -7,6 +7,31 @@ import torch
 from speculators.losses import dflash_loss_decay, dpace_loss_decay
 
 
+@torch.no_grad()
+def first_mismatch_loss_mask(
+    pred_ids: torch.Tensor,
+    target_ids: torch.Tensor,
+    loss_mask: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    """Keep only the first eligible argmax mismatch in each block."""
+    if pred_ids.shape != loss_mask.shape or target_ids.shape != loss_mask.shape:
+        raise ValueError(
+            "pred_ids, target_ids, and loss_mask must have the same shape; got "
+            f"{pred_ids.shape}, {target_ids.shape}, and {loss_mask.shape}"
+        )
+    if loss_mask.numel() % block_size != 0:
+        raise ValueError(
+            f"loss_mask.numel() ({loss_mask.numel()}) must be divisible by "
+            f"block_size ({block_size})"
+        )
+
+    valid = loss_mask.to(torch.bool).reshape(-1, block_size)
+    mismatch = pred_ids.ne(target_ids).reshape(-1, block_size) & valid
+    first = mismatch & mismatch.cumsum(dim=-1).eq(1)
+    return first.reshape_as(loss_mask)
+
+
 def get_base_indices_for_anchored_blocks(
     anchor_positions: torch.Tensor,  # shape: [1, num_anchors]
     block_size: int,
@@ -100,8 +125,14 @@ def block_positions_and_loss_decay(
             block_size=block_size,
             dpace_alpha=dpace_alpha,
         )
-    else:
+    elif per_position_loss_weight == "first-mismatch":
+        decay_fn = None
+    elif per_position_loss_weight == "fixed-exp-decay":
         decay_fn = partial(
             dflash_loss_decay, gamma=gamma, sample_from_anchor=sample_from_anchor
+        )
+    else:
+        raise ValueError(
+            f"Unknown per-position loss weighting: {per_position_loss_weight!r}"
         )
     return pos_idx, decay_fn

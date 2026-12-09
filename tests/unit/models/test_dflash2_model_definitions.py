@@ -671,6 +671,50 @@ def test_compute_selector_loss_masks_excluded_positions_and_their_gradients():
     assert torch.count_nonzero(candidate_logits.grad[0, 2])
 
 
+def test_first_mismatch_weights_selector_from_unary_predictions():
+    """The selector follows the unary block failure, not its own first error."""
+    target_ids = torch.tensor([[0, 1, 2, 3]])
+    unary_pred_ids = torch.tensor([[0, 1, 3, 0]])
+    targets = torch.full((1, 4, 5), -10.0)
+    targets.scatter_(-1, target_ids.unsqueeze(-1), 10.0)
+    unary_logits = torch.full_like(targets, -10.0)
+    unary_logits.scatter_(-1, unary_pred_ids.unsqueeze(-1), 10.0)
+    unary_logits.requires_grad_()
+
+    # The selector is already wrong at slot 1, but the unary head's first
+    # mismatch is slot 2. Both objectives must therefore train at slot 2.
+    candidate_logits = torch.tensor(
+        [[[4.0, 0.0], [0.0, 4.0], [0.0, 4.0], [0.0, 4.0]]],
+        requires_grad=True,
+    )
+    candidate_ids = torch.stack([target_ids, (target_ids + 1) % 5], dim=-1)
+    loss_mask = torch.tensor([[0.0, 1.0, 1.0, 1.0]])
+    loss, _ = compute_dflash2_metrics(
+        unary_logits=unary_logits,
+        targets=targets,
+        correction=SelectorTrainingOutput(
+            unary_candidate_ids=candidate_ids,
+            candidate_logits=candidate_logits,
+            target_positions=torch.zeros_like(target_ids),
+            contains_target=torch.ones_like(target_ids, dtype=torch.bool),
+            selected_token_ids=target_ids,
+            target_ids=target_ids,
+        ),
+        loss_mask=loss_mask,
+        block_size=4,
+        top_k=2,
+        loss_config=resolve_loss_config("ce", "eager"),
+        per_position_loss_weight="first-mismatch",
+    )
+    loss.backward()
+
+    assert candidate_logits.grad is not None
+    row_has_gradient = candidate_logits.grad.ne(0).any(dim=-1)
+    torch.testing.assert_close(
+        row_has_gradient, torch.tensor([[False, False, True, False]])
+    )
+
+
 def test_compute_metrics_rejects_unknown_selector_miss_policy():
     (
         selector,

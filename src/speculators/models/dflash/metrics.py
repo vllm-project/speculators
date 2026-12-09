@@ -13,7 +13,10 @@ from speculators.losses import (
     compound_loss_from_hidden,
     kl_div_loss,
 )
-from speculators.models.dflash.utils import block_positions_and_loss_decay
+from speculators.models.dflash.utils import (
+    block_positions_and_loss_decay,
+    first_mismatch_loss_mask,
+)
 from speculators.models.metrics import compute_base_metrics
 
 _DEFAULT_LOSS_CONFIG: LossConfig = {"kl_div": (kl_div_loss, 1.0)}
@@ -50,9 +53,15 @@ def compute_metrics(
             - eal: Expected Accepted Length, the mean per-block accepted run
               plus the verifier's bonus token (headline metric)
     """
+    reduction_mask = loss_mask
+    if per_position_loss_weight == "first-mismatch":
+        reduction_mask = first_mismatch_loss_mask(
+            logits.argmax(dim=-1), targets.argmax(dim=-1), loss_mask, block_size
+        )
     return _compute_metrics(
         partial(compound_loss, logits, targets, with_ids=True),
         loss_mask,
+        reduction_mask=reduction_mask,
         block_size=block_size,
         gamma=gamma,
         loss_config=loss_config,
@@ -79,6 +88,11 @@ def compute_metrics_from_hidden(
     resolved with the ``"fused"`` implementation. The remaining keyword
     arguments are those of ``compute_metrics``.
     """
+    if kwargs.get("per_position_loss_weight") == "first-mismatch":
+        raise ValueError(
+            "first-mismatch weighting is not supported with fused_linear; "
+            "use loss_implementation='fused' or 'eager'"
+        )
     return _compute_metrics(
         partial(
             compound_loss_from_hidden,
@@ -96,6 +110,7 @@ def compute_metrics_from_hidden(
 def _compute_metrics(
     loss_fn: Callable[..., CompoundLossOutput],
     loss_mask: torch.Tensor,  # shape: [1, num_anchors*block_size]
+    reduction_mask: torch.Tensor | None = None,
     block_size: int = 1,
     gamma: float = 4.0,
     loss_config: LossConfig | None = None,
@@ -117,7 +132,15 @@ def _compute_metrics(
     )
 
     # The argmaxes come from the fused loss pass when the config is all fused.
-    out = loss_fn(loss_mask, pos_idx, loss_config=loss_config, decay_fn=decay_fn)
+    if reduction_mask is None:
+        reduction_mask = loss_mask
+    out = loss_fn(
+        reduction_mask,
+        pos_idx,
+        loss_config=loss_config,
+        decay_fn=decay_fn,
+        normalization_count=loss_mask.count_nonzero(),
+    )
     metrics = compute_base_metrics(
         out.loss_sum,
         out.term_loss_sums,

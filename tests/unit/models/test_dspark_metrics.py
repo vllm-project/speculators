@@ -17,7 +17,10 @@ def _ids_to_logits(ids: torch.Tensor, vocab_size: int) -> torch.Tensor:
 
 
 class TestComputeMetrics:
-    @pytest.mark.parametrize("per_position_loss_weight", ["fixed-exp-decay", "dpace"])
+    @pytest.mark.parametrize(
+        "per_position_loss_weight",
+        ["fixed-exp-decay", "dpace", "first-mismatch"],
+    )
     def test_empty_loss_mask_keeps_backward_graph_with_zero_gradients(
         self, per_position_loss_weight
     ):

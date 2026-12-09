@@ -175,7 +175,7 @@ def test_num_rows_rounds_down_to_whole_blocks():
 
 
 @pytest.mark.parametrize("model", ["dflash", "dspark"])
-@pytest.mark.parametrize("weighting", ["fixed-exp-decay", "dpace"])
+@pytest.mark.parametrize("weighting", ["fixed-exp-decay", "dpace", "first-mismatch"])
 def test_eager_loss_head_runs_on_cpu(model, weighting):
     cfg = _cfg(model=model, weighting=weighting)
     inputs = make_inputs(cfg, "cpu")
@@ -187,6 +187,12 @@ def test_eager_loss_head_runs_on_cpu(model, weighting):
     trainable = inputs.trainable()
     assert len(trainable) == (3 if model == "dspark" else 1)
     assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in trainable)
+
+
+def test_fused_linear_rejects_first_mismatch():
+    cfg = _cfg(weighting="first-mismatch", implementation="fused_linear")
+    with pytest.raises(ValueError, match="first-mismatch.*fused_linear"):
+        loss_head(cfg, make_inputs(cfg, "cpu"))
 
 
 def test_dflash_inputs_mask_the_anchor_slot():

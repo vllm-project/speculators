@@ -21,7 +21,10 @@ from speculators.losses import (
     LossConfig,
     compound_loss,
 )
-from speculators.models.dflash.utils import block_positions_and_loss_decay
+from speculators.models.dflash.utils import (
+    block_positions_and_loss_decay,
+    first_mismatch_loss_mask,
+)
 from speculators.models.metrics import (
     compute_acceptance_rate_metrics,
     compute_base_metrics,
@@ -58,16 +61,34 @@ def compute_metrics(
         sample_from_anchor=sample_from_anchor,
     )
 
-    def _term_loss(logits, term_decay_fn, *, with_acceptance=False, with_ids=False):
+    normalization_count = loss_mask.count_nonzero()
+
+    def _term_loss(
+        logits,
+        term_decay_fn,
+        *,
+        with_acceptance=False,
+        with_ids=False,
+        apply_position_weight=True,
+    ):
+        reduction_mask = loss_mask
+        if apply_position_weight and per_position_loss_weight == "first-mismatch":
+            reduction_mask = first_mismatch_loss_mask(
+                logits.argmax(dim=-1),
+                targets.argmax(dim=-1),
+                loss_mask,
+                block_size,
+            )
         return compound_loss(
             logits,
             targets,
-            loss_mask,
+            reduction_mask,
             pos_idx,
             loss_config=loss_config,
             decay_fn=term_decay_fn,
             metric_terms=("tv",) if with_acceptance else (),
             with_ids=with_ids,
+            normalization_count=normalization_count,
         )
 
     teacher_forced = _term_loss(
@@ -98,7 +119,12 @@ def compute_metrics(
 
     if base_logits is not None:
         anchor_decay_fn = None if base_anchor_full_weight else decay_fn
-        base = _term_loss(base_logits, anchor_decay_fn, with_acceptance=True)
+        base = _term_loss(
+            base_logits,
+            anchor_decay_fn,
+            with_acceptance=True,
+            apply_position_weight=not base_anchor_full_weight,
+        )
         loss_base = base.loss
         metrics.update(
             compute_acceptance_rate_metrics(

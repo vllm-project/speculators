@@ -101,8 +101,13 @@ def test_rank_must_be_positive():
         )
 
 
+@pytest.mark.parametrize(
+    "per_position_loss_weight", ["fixed-exp-decay", "first-mismatch"]
+)
 @pytest.mark.parametrize("sample_from_anchor", [False, True])
-def test_teacher_forced_metrics_compare_with_verifier(sample_from_anchor):
+def test_teacher_forced_metrics_compare_with_verifier(
+    sample_from_anchor, per_position_loss_weight
+):
     logits = torch.tensor([[[3.0, 0.0], [0.0, 3.0], [3.0, 0.0], [0.0, 3.0]]])
     targets = torch.tensor([[[3.0, 0.0], [0.0, 3.0], [0.0, 3.0], [0.0, 3.0]]])
     loss_mask = torch.tensor([[sample_from_anchor, True, True, True]])
@@ -116,6 +121,7 @@ def test_teacher_forced_metrics_compare_with_verifier(sample_from_anchor):
         block_size=4,
         loss_config=resolve_loss_config("ce", "eager"),
         sample_from_anchor=sample_from_anchor,
+        per_position_loss_weight=per_position_loss_weight,
     )
 
     assert metrics["full_acc_sum"].item() == 2 + sample_from_anchor

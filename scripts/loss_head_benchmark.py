@@ -283,7 +283,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--weighting",
         default="fixed-exp-decay",
-        help="comma list of fixed-exp-decay,dpace",
+        help=f"comma list of {','.join(WEIGHTINGS)}",
     )
     run.add_argument(
         "--implementation",

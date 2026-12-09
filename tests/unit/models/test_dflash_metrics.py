@@ -5,7 +5,11 @@ from functools import partial
 import pytest
 import torch
 
-from speculators.losses import dflash_loss_decay, loss_function, resolve_loss_config
+from speculators.losses import (
+    dflash_loss_decay,
+    loss_function,
+    resolve_loss_config,
+)
 from speculators.losses.eager import ce_loss
 from speculators.models.dflash.metrics import compute_metrics as _compute_metrics
 from speculators.models.metrics import compute_accuracy_multi_step
@@ -277,6 +281,33 @@ class TestLossFunction:
 
 
 class TestComputeMetrics:
+    def test_first_mismatch_weighting_uses_draft_and_target_argmax(self):
+        target_ids = torch.tensor([[0, 1, 2, 1, 0, 1, 2, 3]])
+        pred_ids = torch.tensor([[0, 1, 3, 1, 0, 4, 2, 4]])
+        targets = _ids_to_logits(target_ids, 5)
+        logits = _ids_to_logits(pred_ids, 5).requires_grad_()
+        loss_mask = torch.ones_like(target_ids)
+
+        loss, metrics = compute_metrics(
+            logits,
+            targets,
+            loss_mask,
+            block_size=4,
+            per_position_loss_weight="first-mismatch",
+        )
+        elementwise = ce_loss(logits, targets)
+        expected_sum = elementwise[0, 2] + elementwise[0, 5]
+        torch.testing.assert_close(metrics["loss_sum"], expected_sum)
+        assert metrics["loss_total"].item() == loss_mask.numel()
+        torch.testing.assert_close(loss, expected_sum / loss_mask.numel())
+        loss.backward()
+        assert logits.grad is not None
+        row_has_gradient = logits.grad.ne(0).any(dim=-1)
+        torch.testing.assert_close(
+            row_has_gradient,
+            torch.tensor([[False, False, True, False, False, True, False, False]]),
+        )
+
     def test_returns_loss_and_dict(self):
         B, T, V = 1, 8, 10
         logits = torch.randn(B, T, V)

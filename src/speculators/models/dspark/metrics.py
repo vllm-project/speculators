@@ -22,7 +22,10 @@ from speculators.losses import (
     compound_loss,
     dflash_loss_decay,
 )
-from speculators.models.dflash.utils import block_positions_and_loss_decay
+from speculators.models.dflash.utils import (
+    block_positions_and_loss_decay,
+    first_mismatch_loss_mask,
+)
 from speculators.models.metrics import (
     compute_analytical_block_acceptance,
     compute_base_metrics,
@@ -128,15 +131,21 @@ def compute_metrics(
     # With an all-fused config the TV behind accept_rate and both argmaxes
     # come from the loss's own kernel pass (TV as a metric-only term when the
     # loss does not use it); otherwise they are computed separately below.
+    reduction_mask = loss_mask
+    if per_position_loss_weight == "first-mismatch":
+        reduction_mask = first_mismatch_loss_mask(
+            logits.argmax(dim=-1), targets.argmax(dim=-1), loss_mask, block_size
+        )
     out = compound_loss(
         logits,
         targets,
-        loss_mask,
+        reduction_mask,
         pos_idx,
         loss_config=loss_config,
         decay_fn=decay_fn,
         metric_terms=("tv",),
         with_ids=True,
+        normalization_count=loss_mask.count_nonzero(),
     )
     loss = out.loss
 

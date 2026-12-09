@@ -508,10 +508,13 @@ class DFlashArgs(_Group):
     dflash_decay_gamma: float = Field(
         default=4.0, description="Decay gamma for DFlash-family loss weighting."
     )
-    per_position_loss_weight: Literal["fixed-exp-decay", "dpace"] | None = Field(
+    per_position_loss_weight: (
+        Literal["fixed-exp-decay", "dpace", "first-mismatch"] | None
+    ) = Field(
         default=None,
-        description="Per-position loss weight option for D-PACE support "
-        "(default: dpace for dflash, fixed-exp-decay otherwise).",
+        description="Per-position loss weighting for DFlash-family models: fixed "
+        "exponential decay, D-PACE, or only the first argmax mismatch in each "
+        "block (default: dpace for dflash, fixed-exp-decay otherwise).",
     )
     dpace_alpha: float = Field(
         default=0.5,

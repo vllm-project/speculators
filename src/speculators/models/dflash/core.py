@@ -321,14 +321,19 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         # fused_linear computes the same fused losses from hidden states; the
         # config is resolved as "fused" and forward takes the hidden-state path.
         fused_linear = implementation == "fused_linear"
+        per_position_loss_weight = kwargs.get(
+            "per_position_loss_weight", "fixed-exp-decay"
+        )
+        if fused_linear and per_position_loss_weight == "first-mismatch":
+            raise ValueError(
+                "--per-position-loss-weight=first-mismatch is not supported with "
+                "--loss-implementation=fused_linear; use fused or eager"
+            )
         loss_config = resolve_loss_config(
             kwargs["loss_fn"], "fused" if fused_linear else implementation
         )
         gamma = kwargs.get("dflash_decay_gamma", 4.0)
         max_anchors = kwargs.get("max_anchors", 512)
-        per_position_loss_weight = kwargs.get(
-            "per_position_loss_weight", "fixed-exp-decay"
-        )
         dpace_alpha = kwargs.get("dpace_alpha", 0.5)
         shared = {
             "loss_config": loss_config,

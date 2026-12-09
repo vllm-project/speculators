@@ -34,7 +34,7 @@ __all__ = [
 ]
 
 MODELS = ("dflash", "dspark")
-WEIGHTINGS = ("fixed-exp-decay", "dpace")
+WEIGHTINGS = ("fixed-exp-decay", "dpace", "first-mismatch")
 IMPLEMENTATIONS = ("fused", "eager", "fused_linear")
 # Relative noise between the draft and verifier sides in make_inputs.
 DRAFT_NOISE = 0.5

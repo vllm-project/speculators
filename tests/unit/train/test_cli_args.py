@@ -208,6 +208,30 @@ def test_dflash_explicit_flags_override_new_defaults(monkeypatch):
     assert args.block_size == 8
 
 
+def test_dflash_accepts_first_mismatch_weighting(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        ["--speculator-type", "dflash", "--per-position-loss-weight", "first-mismatch"],
+    )
+    assert args.per_position_loss_weight == "first-mismatch"
+
+
+def test_dflash_rejects_first_mismatch_with_fused_linear(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        [
+            "--speculator-type",
+            "dflash",
+            "--per-position-loss-weight",
+            "first-mismatch",
+            "--loss-implementation",
+            "fused_linear",
+        ],
+    )
+    with pytest.raises(ValueError, match="first-mismatch.*fused_linear"):
+        DFlashDraftModel.get_trainer_kwargs(**vars(args))
+
+
 def test_eagle3_num_layers_and_loss_defaults_unchanged(monkeypatch):
     args = _parse(monkeypatch, [])
     assert args.num_layers == 1

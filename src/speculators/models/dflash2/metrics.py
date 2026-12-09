@@ -15,7 +15,10 @@ from speculators.losses import (
     LossConfig,
     compound_loss,
 )
-from speculators.models.dflash.utils import block_positions_and_loss_decay
+from speculators.models.dflash.utils import (
+    block_positions_and_loss_decay,
+    first_mismatch_loss_mask,
+)
 from speculators.models.metrics import (
     compute_analytical_block_acceptance,
     compute_base_metrics,
@@ -115,13 +118,22 @@ def compute_selector_loss(
         sample_from_anchor=sample_from_anchor,
     )
 
+    reduction_mask = loss_mask
+    if per_position_loss_weight == "first-mismatch":
+        reduction_mask = first_mismatch_loss_mask(
+            candidate_logits.argmax(dim=-1),
+            target_positions,
+            loss_mask,
+            block_size,
+        )
     return _compute_weighted_selector_loss(
         candidate_logits,
         target_positions,
-        loss_mask,
+        reduction_mask,
         pos_idx,
         decay_fn,
         selector_valid_mask,
+        normalization_count=loss_mask.count_nonzero(),
     ).loss
 
 
@@ -130,8 +142,9 @@ def _compute_weighted_selector_loss(
     target_positions: torch.Tensor,
     loss_mask: torch.Tensor,
     pos_idx: torch.Tensor,
-    decay_fn: Callable[..., torch.Tensor],
+    decay_fn: Callable[..., torch.Tensor] | None,
     selector_valid_mask: torch.Tensor | None,
+    normalization_count: torch.Tensor | None = None,
 ) -> CompoundLossOutput:
     if selector_valid_mask is None:
         selector_loss_mask = loss_mask.to(torch.bool)
@@ -154,6 +167,7 @@ def _compute_weighted_selector_loss(
         pos_idx,
         loss_config={"ce": (selector_ce, 1.0)},
         decay_fn=decay_fn,
+        normalization_count=normalization_count,
     )
 
 
@@ -252,14 +266,24 @@ def compute_metrics(
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
     )
+    reduction_mask = loss_mask
+    if per_position_loss_weight == "first-mismatch":
+        reduction_mask = first_mismatch_loss_mask(
+            unary_logits.argmax(dim=-1),
+            targets.argmax(dim=-1),
+            loss_mask,
+            block_size,
+        )
+    normalization_count = loss_mask.count_nonzero()
     unary = compound_loss(
         unary_logits,
         targets,
-        loss_mask,
+        reduction_mask,
         pos_idx,
         loss_config=loss_config,
         decay_fn=decay_fn,
         metric_terms=("tv",),
+        normalization_count=normalization_count,
     )
     unary_loss = unary.loss
     metrics, _, _ = compute_analytical_block_acceptance(
@@ -276,10 +300,11 @@ def compute_metrics(
     selector = _compute_weighted_selector_loss(
         correction.candidate_logits,
         correction.target_positions,
-        loss_mask,
+        reduction_mask,
         pos_idx,
         decay_fn,
         selector_valid_mask,
+        normalization_count=normalization_count,
     )
     loss = unary_loss + selector_loss_alpha * selector.loss
 

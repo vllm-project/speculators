@@ -315,6 +315,7 @@ def compound_loss(
     with_ids: bool = False,
     *,
     chunk_rows: int = 1024,
+    normalization_count: torch.Tensor | None = None,
 ) -> CompoundLossOutput:
     """Compute a weighted sum of loss terms.
 
@@ -335,6 +336,10 @@ def compound_loss(
     ``term_loss_sums`` holds the per-term unweighted loss sums keyed as
     ``"{name}_loss"``. When the config contains a single term it is empty
     (the overall loss already captures it).
+
+    ``normalization_count`` overrides the reduction denominator and reported
+    token count. This lets callers narrow ``loss_mask`` while preserving
+    normalization by the original number of eligible tokens.
     """
     if chunk_rows < 1:
         raise ValueError(f"chunk_rows must be positive, got {chunk_rows}")
@@ -351,7 +356,11 @@ def compound_loss(
         metrics, pred_ids, target_ids = _eager_metrics(
             logits, targets, metric_terms, with_ids, chunk_rows
         )
-    token_count = loss_mask.count_nonzero()
+    token_count = (
+        loss_mask.count_nonzero()
+        if normalization_count is None
+        else normalization_count
+    )
     loss, loss_sum, term_loss_sums = _weighted_sum(
         loss_config, elementwise, loss_mask, token_count, pos_idx, decay_fn
     )
@@ -376,6 +385,7 @@ def compound_loss_from_hidden(
     decay_fn: Callable[..., torch.Tensor] | None = None,
     metric_terms: Sequence[str] = (),
     chunk_rows: int | None = None,
+    normalization_count: torch.Tensor | None = None,
 ) -> CompoundLossOutput:
     """``compound_loss`` from hidden states and the ``lm_head``
     weight, without materializing the ``[1, T, V]`` draft logits.
@@ -400,7 +410,11 @@ def compound_loss_from_hidden(
         hidden, weight, targets, names, metric_terms, chunk_rows=chunk_rows
     )
     elementwise = [out.losses[name] for name in names]
-    token_count = loss_mask.count_nonzero()
+    token_count = (
+        loss_mask.count_nonzero()
+        if normalization_count is None
+        else normalization_count
+    )
     loss, loss_sum, term_loss_sums = _weighted_sum(
         loss_config, elementwise, loss_mask, token_count, pos_idx, decay_fn
     )
