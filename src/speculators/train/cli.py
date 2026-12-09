@@ -627,6 +627,24 @@ def build_draft_model(
     )
 
 
+def _warn_if_model_mask_token_embedding_is_dead(
+    draft_model: SpeculatorModel,
+) -> None:
+    """Check the mask token the draft model will actually use.
+
+    ``args.mask_token_id`` is only set while building a draft from scratch. For
+    ``--from-pretrained`` runs the effective token lives in the loaded model
+    config, and models without a mask token (for example Eagle3) must be skipped.
+    """
+    mask_token_id = getattr(draft_model.config, "mask_token_id", None)
+    if mask_token_id is None:
+        return
+
+    embed_tokens = getattr(draft_model, "embed_tokens", None)
+    if embed_tokens is not None and hasattr(embed_tokens, "weight"):
+        warn_if_mask_token_embedding_is_dead(embed_tokens.weight, mask_token_id)
+
+
 def main(cfg: TrainConfig):  # noqa: C901
     """Build the configured model, data loaders, and trainer, then run training."""
     # Phase-1 adapter: the model layer still consumes a flat vars(args)-shaped
@@ -699,12 +717,7 @@ def main(cfg: TrainConfig):  # noqa: C901
 
     draft_model = build_draft_model(args, model_class, t2d, d2t, draft_vocab_size)
 
-    if args.mask_token_id is not None:
-        embed_tokens = getattr(draft_model, "embed_tokens", None)
-        if embed_tokens is not None and hasattr(embed_tokens, "weight"):
-            warn_if_mask_token_embedding_is_dead(
-                embed_tokens.weight, args.mask_token_id
-            )
+    _warn_if_model_mask_token_embedding_is_dead(draft_model)
 
     # Get target layer IDs from the model (resolved at model level)
     num_target_layers = len(draft_model.target_layer_ids)  # type: ignore[arg-type]
