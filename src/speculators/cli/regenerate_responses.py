@@ -233,14 +233,17 @@ def load_seen(path: str) -> set[str]:
     return seen
 
 
-async def detect_model(endpoint: str) -> str:
+async def detect_model(endpoint: str, api_key: str | None = None) -> str:
     """Automatically detect the model name from the vLLM server."""
     models_endpoint = endpoint.replace("/v1/chat/completions", "/v1/models")
 
     timeout = aiohttp.ClientTimeout(total=10)
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     try:
         async with (
-            aiohttp.ClientSession(timeout=timeout) as session,
+            aiohttp.ClientSession(timeout=timeout, headers=headers) as session,
             session.get(models_endpoint) as response,
         ):
             data = await response.json()
@@ -267,6 +270,9 @@ def build_detokenizer(model: str) -> Callable[[list[int]], str]:
     ``<think>``, ``<|im_end|>``) visible. Pass a tokenizer path as ``--model``
     (the checkpoint, not a ``--served-model-name`` alias).
     """
+    if not Path(model).exists() and "/" not in model:
+        raise ValueError(f"'{model}' is not a local path or hub repo id "
+                         "for loading a tokenizer")
     typer.echo(f"Loading tokenizer: {model}")
     tokenizer = AutoTokenizer.from_pretrained(model)
 
@@ -334,7 +340,7 @@ def _tool_result_message(tool_call: dict, content: str) -> dict[str, Any]:
 def _sample_from_response(
     data: dict[str, Any],
     *,
-    detokenize: Callable[[list[int]], str],
+    detokenize: Callable[[list[int]], str] | None,
     conv_id: str,
     sample_index: int,
     idx: int,
@@ -352,6 +358,7 @@ def _sample_from_response(
     message = choice["message"]
     content = message.get("content")
     tool_calls = message.get("tool_calls")
+    reasoning = message.get("reasoning")
 
     # A tool call legitimately has empty content; only a wholly empty generation
     # corrupts the next prefix and must fail the conversation.
@@ -387,7 +394,10 @@ def _sample_from_response(
         # Review-only decode of input_ids; ignored by training. Faithful to the
         # tokens by construction -- system/user context, the template's <think>
         # priming, and history with prior-turn reasoning already stripped.
-        "text": detokenize(input_ids),
+        **({"text": detokenize(input_ids)} if detokenize is not None else {}),
+        # no `text` twin: keep the raw response fields for review
+        **({} if detokenize is not None else {
+            "content": content, "tool_calls": tool_calls, "reasoning": reasoning}),
         "metadata": {
             "idx": idx,
             "finish_reason": choice.get("finish_reason"),
@@ -409,7 +419,7 @@ async def regenerate_conversation(
     endpoint: str,
     sampling_params: dict[str, Any],
     samples: list[dict[str, Any]],
-    detokenize: Callable[[list[int]], str],
+    detokenize: Callable[[list[int]], str] | None,
     reasoning_effort: str | None = None,
     temperature: float | None = None,
 ) -> bool:
@@ -569,7 +579,7 @@ async def _worker(
     err_fh,
     progress,
     stats: dict[str, Any],
-    detokenize: Callable[[list[int]], str],
+    detokenize: Callable[[list[int]], str] | None,
 ):
     """Pull conversations off the queue and regenerate them into boundary rows.
 
@@ -654,6 +664,7 @@ async def _worker(
             queue.task_done()
 
 
+
 def load_input_dataset(
     dataset_name: str, split: str | None, subset: str | None
 ) -> tuple[DatasetConfig, Any, str]:
@@ -682,6 +693,7 @@ def load_input_dataset(
 async def _run(  # noqa: C901
     *,
     endpoint: str,
+    api_key: str | None,
     model: str | None,
     dataset_name: str,
     split: str | None,
@@ -703,7 +715,7 @@ async def _run(  # noqa: C901
 
     # Auto-detect model if not specified
     if model is None:
-        model = await detect_model(endpoint)
+        model = await detect_model(endpoint, api_key=api_key)
 
     typer.echo(f"Using model: {model}")
     if reasoning_effort_dist:
@@ -713,8 +725,13 @@ async def _run(  # noqa: C901
     if reasoning_effort_dist or temperature_dist:
         typer.echo(f"Sampling seed: {seed}")
 
-    # Decoder for the review-only `text` twin; see build_detokenizer.
-    detokenize = build_detokenizer(model)
+    # Falls back to None when the tokenizer can't be loaded locally
+    # (remote served-model alias).
+    try:
+        detokenize = build_detokenizer(model)
+    except Exception as exc:  # noqa: BLE001
+        typer.echo(f"WARNING: disabling tokenizer for '{model}' ({exc})")
+        detokenize = None
 
     dataset_config, hf_dataset, split = load_input_dataset(dataset_name, split, subset)
     dataset_id = dataset_config.hf_path
@@ -753,6 +770,8 @@ async def _run(  # noqa: C901
         "Accept": "application/json",
         "Content-Type": "application/json",
     }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
 
     async with aiohttp.ClientSession(
         timeout=timeout, connector=connector, headers=headers
@@ -897,6 +916,13 @@ def regenerate_responses(
             help="vLLM OpenAI-compatible Chat Completions endpoint",
         ),
     ] = "http://127.0.0.1:8000/v1/chat/completions",
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            "--api-key",
+            help="API key for bearer-token auth on the chat-completions endpoint",
+        ),
+    ] = None,
     model: Annotated[
         str | None,
         typer.Option(
@@ -1045,6 +1071,7 @@ def regenerate_responses(
         asyncio.run(
             _run(
                 endpoint=endpoint,
+                api_key=api_key,
                 model=model,
                 dataset_name=dataset,
                 split=split,
