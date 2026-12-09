@@ -241,15 +241,16 @@ def test_candidate_codebooks_use_adamw_under_muon_optimizer():
 
 def _tiny_config(**overrides) -> DFlash2SpeculatorConfig:
     transformer_config = Qwen3Config(
-        hidden_size=16,
+        hidden_size=32,
         intermediate_size=32,
         num_hidden_layers=1,
         num_attention_heads=2,
         num_key_value_heads=1,
-        head_dim=8,
+        # TorchInductor requires a head dimension of at least 16 for FlexAttention.
+        head_dim=16,
         vocab_size=64,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    transformer_config._attn_implementation = "eager"
     values: dict[str, Any] = {
         "transformer_layer_config": transformer_config,
         "draft_vocab_size": 64,
