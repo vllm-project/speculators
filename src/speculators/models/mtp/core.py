@@ -338,6 +338,14 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         total_loss = torch.tensor(0.0, device=device)
         metrics: dict[str, float | torch.Tensor] = {}
         effective_steps = min(num_steps, max(0, seq_len - 2))
+        if effective_steps < num_steps:
+            zero_count = torch.zeros((), device=device, dtype=torch.int64)
+            for step in range(effective_steps, num_steps):
+                metrics[f"loss_step_{step}"] = total_loss.detach()
+                metrics[f"accept_pos_{step + 1}_sum"] = zero_count
+                metrics[f"accept_pos_{step + 1}_total"] = zero_count
+                metrics[f"step_{step + 1}_acc_sum"] = zero_count
+                metrics[f"step_{step + 1}_acc_total"] = zero_count
         if effective_steps == 0:
             metrics["loss_sum"] = total_loss.detach().clone()
             metrics["loss_total"] = torch.tensor(1.0, device=device)
@@ -420,12 +428,10 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
                 # Teacher-forced step inputs equal the drafted tokens whenever all
                 # earlier steps are correct, so this cumulative rate matches vLLM's
                 # spec_decode_num_accepted_tokens_per_pos / num_drafts.
-                metrics[f"accept_pos_{step + 1}_sum"] = (
-                    (run_correct & anchors).sum().float()
-                )
-                metrics[f"accept_pos_{step + 1}_total"] = anchors.sum().float()
-                metrics[f"step_{step + 1}_acc_sum"] = correct.sum().float()
-                metrics[f"step_{step + 1}_acc_total"] = step_mask.sum().float()
+                metrics[f"accept_pos_{step + 1}_sum"] = (run_correct & anchors).sum()
+                metrics[f"accept_pos_{step + 1}_total"] = anchors.sum()
+                metrics[f"step_{step + 1}_acc_sum"] = correct.sum()
+                metrics[f"step_{step + 1}_acc_total"] = step_mask.sum()
 
             current_hidden = mtp_output
             attn_mask = self._extend_attn_mask(attn_mask, total_len)
