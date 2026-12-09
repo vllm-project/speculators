@@ -2,14 +2,15 @@
 
 When ``SPECULATORS_HOST_CENSUS`` is enabled, the probe samples node-leader
 ranks (local rank 0) every five global steps. It reports resident, anonymous,
-and private-dirty memory alongside the CPU tensors, storages, and NumPy arrays
-visible to Python's garbage collector.
+and private-dirty memory alongside the CPU tensors visible to Python's garbage
+collector, including ``torch.nn.Parameter`` objects.
 
 That split distinguishes a Python reference leak (GC-visible bytes grow with
 resident memory) from native retention such as transfer buffers, host staging,
 pinned memory, or allocator arenas (GC-visible bytes stay flat while resident
-memory grows). The probe is disabled by default, never raises, and never
-mutates trainer state.
+memory grows). NumPy arrays and raw storages are not GC-tracked and are
+therefore intentionally not reported. The probe is disabled by default, never
+raises, and never mutates trainer state.
 """
 
 from __future__ import annotations
@@ -28,10 +29,6 @@ _TOP_OBJECT_TYPES = 12
 class GcCensus(NamedTuple):
     tensor_count: int
     tensor_mb: float
-    storage_count: int
-    storage_mb: float
-    numpy_count: int
-    numpy_mb: float
     top_types: list[tuple[str, int]]
 
 
@@ -49,32 +46,19 @@ def _read_smaps_rollup() -> dict[str, str]:
 
 
 def _collect_gc_census() -> GcCensus:
-    import numpy as np
     import torch
 
     tensor_count = 0
     tensor_bytes = 0
-    storage_count = 0
-    storage_bytes = 0
-    numpy_count = 0
-    numpy_bytes = 0
     type_counts: dict[str, int] = {}
 
     for obj in gc.get_objects():
         try:
-            cls = type(obj)
-            name = cls.__name__
+            name = type(obj).__name__
             type_counts[name] = type_counts.get(name, 0) + 1
-            if cls is torch.Tensor:
-                if obj.device.type == "cpu":
-                    tensor_count += 1
-                    tensor_bytes += obj.numel() * obj.element_size()
-            elif cls is torch.UntypedStorage:
-                storage_count += 1
-                storage_bytes += obj.nbytes()
-            elif isinstance(obj, np.ndarray):
-                numpy_count += 1
-                numpy_bytes += obj.nbytes
+            if isinstance(obj, torch.Tensor) and obj.device.type == "cpu":
+                tensor_count += 1
+                tensor_bytes += obj.numel() * obj.element_size()
         except Exception:  # noqa: BLE001, S110
             pass
 
@@ -84,10 +68,6 @@ def _collect_gc_census() -> GcCensus:
     return GcCensus(
         tensor_count=tensor_count,
         tensor_mb=tensor_bytes / 1e6,
-        storage_count=storage_count,
-        storage_mb=storage_bytes / 1e6,
-        numpy_count=numpy_count,
-        numpy_mb=numpy_bytes / 1e6,
         top_types=top_types,
     )
 
@@ -98,8 +78,6 @@ def _format_census(step: int, rollup: dict[str, str], census: GcCensus) -> str:
         f"anon_kb={rollup.get('Anonymous', '-1')} "
         f"privdirty_kb={rollup.get('Private_Dirty', '-1')} "
         f"tensors={census.tensor_count} tensor_mb={census.tensor_mb:.1f} "
-        f"storages={census.storage_count} storage_mb={census.storage_mb:.1f} "
-        f"numpy={census.numpy_count} numpy_mb={census.numpy_mb:.1f} "
         f"top_types={census.top_types}"
     )
 

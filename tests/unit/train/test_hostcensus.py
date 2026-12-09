@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from speculators.train import hostcensus
 from speculators.train.hostcensus import GcCensus, host_census_probe
@@ -19,10 +20,6 @@ def test_probe_prints_node_leader_snapshot(monkeypatch, capsys):
         lambda: GcCensus(
             tensor_count=2,
             tensor_mb=3.5,
-            storage_count=1,
-            storage_mb=4.5,
-            numpy_count=0,
-            numpy_mb=0.0,
             top_types=[("Tensor", 2)],
         ),
     )
@@ -35,8 +32,20 @@ def test_probe_prints_node_leader_snapshot(monkeypatch, capsys):
     assert "anon_kb=1000" in output
     assert "privdirty_kb=750" in output
     assert "tensors=2 tensor_mb=3.5" in output
-    assert "storages=1 storage_mb=4.5" in output
     assert "top_types=[('Tensor', 2)]" in output
+    assert "storages=" not in output
+    assert "numpy=" not in output
+
+
+def test_collect_gc_census_counts_parameters_and_tensors():
+    parameters = [torch.nn.Parameter(torch.zeros(8, 8)) for _ in range(20)]
+    tensor = torch.zeros(4, 4)
+
+    census = hostcensus._collect_gc_census()
+
+    expected_mb = (sum(p.numel() for p in parameters) + tensor.numel()) * 4 / 1e6
+    assert census.tensor_count >= 21
+    assert census.tensor_mb >= expected_mb
 
 
 @pytest.mark.parametrize(("local_rank", "step"), [(1, 1), (0, 2), (0, 0)])
