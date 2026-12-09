@@ -28,11 +28,11 @@ Both sides use `--hidden-states-backend <name>` to select the same backend.
 | Backend        | Flag                                     | Transfer method                              | Use case                                                     |
 | -------------- | ---------------------------------------- | -------------------------------------------- | ------------------------------------------------------------ |
 | **Filesystem** | `--hidden-states-backend file` (default) | Safetensors files on a shared filesystem     | Single node, or multi-node with a shared NFS/Lustre mount    |
-| **Mooncake**   | `--hidden-states-backend mooncake`       | Distributed key-value store over TCP or RDMA | Multi-node without shared storage; high-throughput streaming |
+| **Mooncake**   | `--hidden-states-backend mooncake`       | Distributed key-value store over TCP, RDMA, or Ascend | Multi-node without shared storage; high-throughput streaming |
 
 ## Mooncake Backend
 
-[Mooncake](https://github.com/kvcache-ai/Mooncake) is a distributed transfer engine. The Mooncake backend streams hidden states from vLLM to the trainer through a Mooncake key-value store, without requiring a shared filesystem. The store entries can then be retrieved from other nodes, using tcp or rdma to transfer the data directly to the requesting process.
+[Mooncake](https://github.com/kvcache-ai/Mooncake) is a distributed transfer engine. The Mooncake backend streams hidden states from vLLM to the trainer through a Mooncake key-value store, without requiring a shared filesystem. The store entries can then be retrieved from other nodes, using `tcp`, `rdma`, or `ascend` to transfer the data directly to the requesting process.
 
 ### Prerequisites
 
@@ -44,6 +44,9 @@ pip install "mooncake-transfer-engine>=0.3.12"
 
 # CUDA 13.x
 pip install "mooncake-transfer-engine-cuda13>=0.3.12"
+
+# Ascend NPU
+pip install "mooncake-transfer-engine-npu>=0.3.12"
 ```
 
 Or install Speculators with the mooncake extra:
@@ -52,6 +55,8 @@ Or install Speculators with the mooncake extra:
 pip install speculators[mooncake-cuda]
 # or
 pip install speculators[mooncake-cuda13]
+# or, for Ascend NPUs
+pip install speculators[mooncake-npu]
 ```
 
 ### Step-by-Step Setup
@@ -124,7 +129,7 @@ These flags are available on both `launch_vllm.py` and `speculators train` (`tor
 | ------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------- |
 | `--mooncake-master`             | `127.0.0.1:50051` | Mooncake master server address                                                                    |
 | `--mooncake-metadata-server`    | `P2PHANDSHAKE`    | Metadata server address, or `P2PHANDSHAKE` for peer-to-peer                                       |
-| `--mooncake-protocol`           | `tcp`             | Transport protocol: `tcp` or `rdma`                                                               |
+| `--mooncake-protocol`           | `tcp`             | Transport protocol: `tcp`, `rdma`, or `ascend`                                                    |
 | `--mooncake-device`             | `""`              | Transport device(s), e.g. `mlx5_0` or `mlx5_0,mlx5_1` for RDMA. Empty lets Mooncake choose        |
 | `--mooncake-global-segment-gib` | `4.0`             | Memory registered for globally visible objects (GiB). Increase for many concurrent long sequences |
 | `--mooncake-local-buffer-gib`   | `2.0`             | Local staging buffer size (GiB)                                                                   |
