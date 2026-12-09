@@ -15,6 +15,8 @@ import pytest
 import typer
 
 from speculators.cli.regenerate_responses import (
+    _conversation_overrides,
+    _parse_enable_thinking,
     _post_chat,
     _primary_identifier,
     _sample_from_response,
@@ -1142,3 +1144,47 @@ def test_instruction_fallback_preserves_roles_and_discards_tool_results(prompt, 
     )
     assert turns == expected
     assert results == []
+
+
+def test_parse_enable_thinking_fixed_and_weighted():
+    """'true'/'false' normalize to a single-entry distribution; JSON is weighted."""
+
+    assert _parse_enable_thinking(None) is None
+    assert _parse_enable_thinking("true") == {True: 1.0}
+    assert _parse_enable_thinking(" False ") == {False: 1.0}
+    assert _parse_enable_thinking('{"true": 0.7, "false": 0.3}') == {
+        True: 0.7,
+        False: 0.3,
+    }
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["maybe", "[]", '{"yes": 1.0}', "{}"],
+)
+def test_parse_enable_thinking_rejects_bad_values(value):
+    """Non-bool or malformed JSON is a CLI error, not a silent default."""
+
+    with pytest.raises(Exception, match="enable-thinking"):
+        _parse_enable_thinking(value)
+
+
+def test_conversation_overrides_merges_thinking_into_template_kwargs():
+    """A sampled thinking mode merges into chat_template_kwargs."""
+
+    sampling_params = {"chat_template_kwargs": {"custom_var": "x"}}
+    overrides = _conversation_overrides(
+        reasoning_effort="high",
+        temperature=None,
+        thinking=False,
+        sampling_params=sampling_params,
+    )
+
+    assert overrides == {
+        "reasoning_effort": "high",
+        "chat_template_kwargs": {"custom_var": "x", "enable_thinking": False},
+    }
+    # Without a thinking mode the template kwargs stay untouched.
+    assert "chat_template_kwargs" not in _conversation_overrides(
+        None, None, None, sampling_params
+    )
