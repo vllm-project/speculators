@@ -18,6 +18,7 @@ from speculators.train.recovery import (
     RecoveryMetadata,
     SampleUnavailable,
 )
+from speculators.train.slot_loader import SLOT_KEY, SlotPool
 
 BatchType = dict[str, Any]
 
@@ -117,6 +118,8 @@ class SpeculatorsDataset(Dataset):
         self.records = records
         self.hidden_states = hidden_states
         self.approx_lengths = records.approx_lengths
+        # Set by the dataloader setup to pack hidden states into pinned slots.
+        self.slot_pool: SlotPool | None = None
 
     def __len__(self) -> int:
         return len(self.records)
@@ -207,7 +210,14 @@ class SpeculatorsDataset(Dataset):
                 valid_samples.append(item)
 
         if valid_samples:
-            batch = _pad_samples(valid_samples, self.max_len, self.hidden_states_dtype)
+            pool = self.slot_pool
+            slot = pool.acquire() if pool else None
+            buffers = pool.buffers(slot) if pool and slot is not None else None
+            batch = _pad_samples(
+                valid_samples, self.max_len, self.hidden_states_dtype, buffers
+            )
+            if slot is not None:
+                batch[SLOT_KEY] = slot
             _add_document_ids(batch, self.max_len)
             locally_empty = False
         else:
@@ -237,8 +247,19 @@ class SpeculatorsDataset(Dataset):
         self.hidden_states.close()
 
 
-def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> BatchType:
-    """Copy samples into one fixed-length, padded batch."""
+def _pad_samples(
+    batch: list[BatchType],
+    max_len: int,
+    dtype: torch.dtype,
+    out_buffers: dict[str, torch.Tensor] | None = None,
+) -> BatchType:
+    """Copy samples into one fixed-length, padded batch.
+
+    Keys in ``out_buffers`` are packed into those preallocated ``[max_len, ...]``
+    buffers (a :class:`~speculators.train.slot_loader.SlotPool` slot) instead of a
+    new tensor, and are left out of the returned batch.
+    """
+    out_buffers = out_buffers or {}
     collated_data: BatchType = {}
     for key in batch[0]:
         if key == "lengths":
@@ -248,9 +269,11 @@ def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> Ba
         # One copy per sample: preallocated buffer, hidden states cast during write.
         first = batch[0][key]
         buffer_dtype = dtype if "hidden_states" in key else first.dtype
-        out = torch.zeros(
-            (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
-        )
+        out = out_buffers.get(key)
+        if out is None:
+            out = torch.zeros(
+                (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
+            )
         offset = 0
         for sample in batch:
             tensor = sample[key]
@@ -259,6 +282,9 @@ def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> Ba
             offset += num_rows
             if offset == max_len:
                 break
+        if key in out_buffers:
+            out[offset:].zero_()  # the slot holds the previous batch's rows
+            continue
         collated_data[key] = out.unsqueeze(0)
     return collated_data
 

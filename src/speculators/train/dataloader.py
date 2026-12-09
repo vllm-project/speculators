@@ -27,10 +27,13 @@ from speculators.train.hidden_states_source import (
     OfflineHiddenStatesSource,
     VllmHiddenStatesSource,
 )
+from speculators.train.slot_loader import SlotDataLoader, SlotPool
 
 logger = logging.getLogger(__name__)
 
 BatchType = dict[str, Any]
+# Validation runs once per epoch, a few slots keep its loader busy.
+VAL_LOADER_SLOTS = 4
 
 
 def _limit_worker_threads() -> None:
@@ -77,7 +80,11 @@ def _setup_dataloader(
     max_batches: int | None = None,
     seed: int = 0,
     pin_device: bool = True,
+    num_slots: int = 0,
 ) -> DataLoader:
+    """Build the loader. ``num_slots > 0`` packs hidden states into that many
+    pinned shared-memory slots (CPU transfers with workers only), see
+    :mod:`speculators.train.slot_loader`."""
     batch_sampler = MultipackDistributedBatchSamplerV2(
         batch_max_length=total_seq_len,
         lengths=dataset.approx_lengths,
@@ -87,21 +94,34 @@ def _setup_dataloader(
         max_batches=max_batches,
     )
     use_workers = num_workers > 0
-    return DataLoader(
-        dataset,
-        batch_sampler=batch_sampler,
-        num_workers=num_workers,
-        prefetch_factor=prefetch_factor if use_workers else None,
-        pin_memory=True,
-        collate_fn=identity_fn,
-        persistent_workers=use_workers,
-        multiprocessing_context="spawn" if use_workers else None,
-        worker_init_fn=(
+    loader_kwargs: dict[str, Any] = {
+        "batch_sampler": batch_sampler,
+        "num_workers": num_workers,
+        "prefetch_factor": prefetch_factor if use_workers else None,
+        "collate_fn": identity_fn,
+        "persistent_workers": use_workers,
+        "multiprocessing_context": "spawn" if use_workers else None,
+        "worker_init_fn": (
             functools.partial(_worker_init_fn, pin_device=pin_device)
             if use_workers
             else None
         ),
-    )
+    }
+    if num_slots > 0 and use_workers and not pin_device:
+        dataset.slot_pool = SlotPool(
+            num_slots, _slot_shapes(dataset), dataset.hidden_states_dtype
+        )
+        return SlotDataLoader(dataset, dataset.slot_pool, **loader_kwargs)
+    return DataLoader(dataset, pin_memory=True, **loader_kwargs)
+
+
+def _slot_shapes(dataset: SpeculatorsDataset) -> dict[str, tuple[int, ...]]:
+    """Shapes of the per-batch hidden-state tensors built by ``_build_sample``."""
+    width = dataset.num_target_layers * dataset.hidden_size
+    return {
+        "hidden_states": (dataset.max_len, width),
+        "verifier_last_hidden_states": (dataset.max_len, dataset.hidden_size),
+    }
 
 
 def create_train_val_loaders(
@@ -126,6 +146,7 @@ def create_train_val_loaders(
     max_train_batches: int | None = None,
     seed: int = 0,
     max_transfer_workers: int = 1,
+    loader_slots: int = 0,
 ) -> tuple[DataLoader, DataLoader]:
     """Create training and validation DataLoaders.
 
@@ -205,6 +226,7 @@ def create_train_val_loaders(
         max_batches=max_train_batches,
         seed=seed,
         pin_device=pin_device,
+        num_slots=loader_slots,
     )
     val_loader = _setup_dataloader(
         val_dataset,
@@ -212,6 +234,7 @@ def create_train_val_loaders(
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
         pin_device=pin_device,
+        num_slots=min(loader_slots, VAL_LOADER_SLOTS),
     )
 
     return train_loader, val_loader

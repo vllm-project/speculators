@@ -228,6 +228,15 @@ class DataArgs(_Group):
         gt=0,
         description="Maximum concurrent hidden-state transfers per dataloader worker.",
     )
+    loader_slots: int = Field(
+        default=0,
+        ge=0,
+        description="Pinned shared-memory slots that dataloader workers pack hidden "
+        "states into, skipping the per-batch shared-memory and pin-memory copies. "
+        "Each slot holds one batch (total_seq_len x (num_target_layers + 1) x "
+        "hidden_size). 0 uses the stock DataLoader. Only for CPU transfers "
+        "(file backends).",
+    )
     max_anchors: int = Field(
         default=512,
         description="Maximum anchor positions for DFlash-family and P-EAGLE training "

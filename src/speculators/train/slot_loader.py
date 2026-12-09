@@ -1,0 +1,122 @@
+"""DataLoader that packs hidden states straight into pinned shared-memory slots.
+
+With the stock ``DataLoader(pin_memory=True)``, every packed batch is copied three
+times on the CPU after packing: the worker allocates and zero-fills a fresh buffer,
+torch moves that buffer into a new shared-memory segment to send it to the main
+process, and one pin-memory thread in the main process copies it into page-locked
+memory. For DFlash-style batches (~3 GiB of hidden states per step) that thread
+caps the loader at about one batch per second, independent of the worker count.
+
+Here the main process allocates a few shared-memory slots once and page-locks them
+(``cudaHostRegister``). Workers pack the hidden-state tensors directly into a free
+slot and send back only its index, and a slot returns to the pool once its copy to
+the device has finished.
+"""
+
+from __future__ import annotations
+
+import logging
+import multiprocessing as mp
+import queue
+import threading
+from typing import TYPE_CHECKING
+
+import torch
+from torch.utils.data import DataLoader
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from speculators.train.data import BatchType, SpeculatorsDataset
+
+logger = logging.getLogger(__name__)
+
+SLOT_KEY = "slot_index"
+
+
+class SlotPool:
+    """Shared-memory buffers for the per-batch hidden-state tensors.
+
+    Created in the main process before the DataLoader workers start. Workers receive
+    it with the dataset, take a free slot with :meth:`acquire`, and write into
+    :meth:`buffers`. The main process returns slots with :meth:`release`.
+    """
+
+    def __init__(
+        self, num_slots: int, shapes: dict[str, tuple[int, ...]], dtype: torch.dtype
+    ):
+        self.buffers_by_slot = [
+            {key: _pinned_shared(shape, dtype) for key, shape in shapes.items()}
+            for _ in range(num_slots)
+        ]
+        self.free: mp.Queue = mp.get_context("spawn").Queue()
+        for slot in range(num_slots):
+            self.free.put(slot)
+
+    @property
+    def keys(self) -> set[str]:
+        return set(self.buffers_by_slot[0])
+
+    def acquire(self) -> int:
+        return self.free.get()
+
+    def release(self, slot: int) -> None:
+        self.free.put(slot)
+
+    def buffers(self, slot: int) -> dict[str, torch.Tensor]:
+        return self.buffers_by_slot[slot]
+
+
+class SlotDataLoader(DataLoader):
+    """DataLoader for a dataset that packs into a SlotPool, same batch layout.
+
+    Batches are yielded in completion order (``in_order=False``), so a worker
+    waiting for a free slot never blocks batches that other workers finished.
+    """
+
+    def __init__(self, dataset: SpeculatorsDataset, pool: SlotPool, **loader_kwargs):
+        super().__init__(dataset, pin_memory=False, in_order=False, **loader_kwargs)
+        self.pool = pool
+        self._copied: queue.Queue = queue.Queue()
+        threading.Thread(target=self._release_copied, daemon=True).start()
+
+    def __iter__(self) -> Iterator[BatchType]:  # type: ignore[override]
+        for batch in super().__iter__():
+            slot = batch.pop(SLOT_KEY, None)
+            if slot is None:  # e.g. an empty placeholder batch, nothing to release
+                yield batch
+                continue
+            buffers = self.pool.buffers(slot)
+            try:
+                yield {**batch, **{k: v.unsqueeze(0) for k, v in buffers.items()}}
+            finally:
+                # The consumer asks for the next batch (or drops the iterator) only
+                # after queueing this batch's copy to the device, so an event
+                # recorded now completes once the slot is no longer read.
+                self._copied.put((_record_event(), slot))
+
+    def _release_copied(self) -> None:
+        while True:
+            event, slot = self._copied.get()
+            if event is not None:
+                event.synchronize()
+            self.pool.release(slot)
+
+
+def _record_event() -> torch.cuda.Event | None:
+    if not torch.cuda.is_available():
+        return None
+    event = torch.cuda.Event()
+    event.record()
+    return event
+
+
+def _pinned_shared(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    """Shared-memory tensor, page-locked in this process when CUDA is available."""
+    tensor = torch.empty(shape, dtype=dtype).share_memory_()
+    if torch.cuda.is_available():
+        nbytes = tensor.numel() * tensor.element_size()
+        err = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), nbytes, 0)
+        if int(err) != 0:
+            logger.warning("cudaHostRegister failed (%s), slot stays pageable", err)
+    return tensor
