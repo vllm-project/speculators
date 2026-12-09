@@ -1,122 +1,23 @@
 """LiLiCorr selector supervision and training metrics."""
 
 from functools import partial
-from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F  # noqa: N812
 
-from speculators.losses import LossConfig, kl_div_loss
-from speculators.models.dflash.metrics import (
-    compute_metrics as compute_backbone_metrics,
+from speculators.losses import (
+    CompoundLossOutput,
+    LossConfig,
+    compound_loss,
+    kl_div_loss,
 )
-from speculators.models.metrics import compute_greedy_block_metrics
-
-
-class SelectorTrainingOutput(NamedTuple):
-    ce: torch.Tensor
-    penalty: torch.Tensor
-    supervised_count: torch.Tensor
-    metrics: dict[str, torch.Tensor]
-
-
-def compute_selector_objective(
-    head,
-    embed_tokens,
-    anchor_hidden,
-    anchor_valid,
-    logits,
-    targets,
-    hidden,
-    layout,
-    document_ids,
-    input_ids,
-    target_source="argmax",
-):
-    """Compute selector supervision and acceptance over valid target prefixes."""
-    block = layout.block_size
-    aligned_loss_mask = layout.loss_mask
-    block_indices = layout.block_positions
-    topk = head.candidate_topk
-    num_blocks = logits.shape[1] // block
-    # Block position 0 is the anchor token; the lattice covers positions 1..B-1.
-    logits_s = logits.view(num_blocks, block, -1)[:, 1:]
-    targets_s = targets.view(num_blocks, block, -1)[:, 1:]
-    hidden_s = hidden.view(num_blocks, block, -1)[:, 1:]
-    slot_mask = aligned_loss_mask.view(num_blocks, block)[:, 1:].bool()
-    block_docs = document_ids[0, block_indices].view(num_blocks, block)
-    # Score a block only if every slot is supervised and it stays in one document.
-    valid_block = slot_mask.all(-1) & (block_docs == block_docs[:, :1]).all(-1)
-
-    with torch.no_grad():
-        candidate_ids = logits_s.topk(topk, dim=-1).indices  # [N, S, K]
-        if target_source == "input_ids":
-            gt_ids = input_ids[0, block_indices].view(num_blocks, block)[:, 1:]
-        else:
-            gt_ids = targets_s.argmax(-1)  # [N, S]
-        gt_hits = candidate_ids == gt_ids.unsqueeze(-1)
-        gt_in_lattice = gt_hits.any(-1)
-        gt_index = gt_hits.float().argmax(-1)  # [N, S]
-
-    # Recomputed from the live logits so the lattice terms reach the backbone.
-    candidate_log_probs = logits_s.gather(-1, candidate_ids).float() - torch.logsumexp(
-        logits_s.float(), dim=-1, keepdim=True
-    )
-
-    log_start, log_pair = head(
-        embed_tokens(candidate_ids).detach(),
-        candidate_log_probs,
-        hidden_s,
-        anchor_hidden,
-        anchor_valid,
-    )
-
-    # Teacher-forced node potentials: slot 0 against the anchor, slot s > 0
-    # leaving the candidate that held the ground truth at slot s-1.
-    prev_gt = gt_index[:, :-1, None, None].expand(-1, -1, 1, topk)
-    nodes = torch.cat(
-        [log_start.unsqueeze(1), log_pair.gather(2, prev_gt).squeeze(2)], dim=1
-    )  # [N, S, K]
-    log_p = F.log_softmax(nodes, dim=-1)
-
-    supervised = gt_in_lattice.long().cumprod(-1).bool() & valid_block[:, None]
-    ce = -log_p.gather(-1, gt_index.unsqueeze(-1)).squeeze(-1)
-    ce_num = (ce * supervised).sum()
-
-    # Distractor penalty: the head's mass on each candidate, weighted by how far
-    # below the ground truth the target's logit puts it.
-    cand_target_logits = targets_s.gather(-1, candidate_ids).float()
-    gt_target_logit = cand_target_logits.gather(-1, gt_index.unsqueeze(-1))
-    rejection = (gt_target_logit - cand_target_logits).clamp_min(0.0)
-    pen_num = ((log_p.exp() * rejection).sum(-1) * supervised).sum()
-    supervised_count = supervised.sum()
-
-    with torch.no_grad():
-        # Greedy left-to-right walk, as served.
-        current = log_start.argmax(-1)
-        picks = [current]
-        for slot in range(block - 2):
-            row = log_pair[:, slot].gather(
-                1, current[:, None, None].expand(-1, 1, topk)
-            )
-            current = row.squeeze(1).argmax(-1)
-            picks.append(current)
-        selected_ids = candidate_ids.gather(
-            -1, torch.stack(picks, dim=1).unsqueeze(-1)
-        ).squeeze(-1)
-        eval_mask = slot_mask & valid_block[:, None]
-        # Same blocks for all three, so lilicorr_eal - lilicorr_top1_eal is the
-        # head's gain and lilicorr_oracle_eal bounds what any walk could reach.
-        metrics = {}
-        for name, correct in (
-            ("lilicorr_eal", selected_ids == gt_ids),
-            ("lilicorr_top1_eal", candidate_ids[..., 0] == gt_ids),
-            ("lilicorr_oracle_eal", gt_in_lattice),
-        ):
-            counts = compute_greedy_block_metrics(correct, eval_mask, block - 1, True)
-            metrics[f"{name}_sum"] = counts["eal_sum"]
-            metrics[f"{name}_total"] = counts["eal_total"]
-    return SelectorTrainingOutput(ce_num, pen_num, supervised_count, metrics)
+from speculators.models.components import BlockLayout
+from speculators.models.dflash.utils import block_positions_and_loss_decay
+from speculators.models.lilicorr.model_definitions import LatticeScores
+from speculators.models.metrics import (
+    compute_base_metrics,
+    compute_greedy_block_metrics,
+)
 
 
 def _observed_ce(logits, _targets, *, labels):
@@ -128,68 +29,150 @@ def _observed_ce(logits, _targets, *, labels):
     ).reshape(logits.shape[:-1])
 
 
-def compute_dflash_metrics(
-    logits,
-    targets,
-    loss_mask,
-    block_size,
+def compute_backbone_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    layout: BlockLayout,
     *,
-    loss_config: LossConfig | None = None,
-    ce_target_ids=None,
-    **kwargs,
-):
-    """Reuse shared loss reduction and metrics, with LiLiCorr's CE labels.
-
-    The teacher argmax remains the accuracy target and all distillation terms
-    retain the original teacher logits. Only CE receives observed-token labels.
-    """
+    loss_config: LossConfig | None,
+    ce_target_ids: torch.Tensor | None,
+    gamma: float,
+    per_position_loss_weight: str,
+    dpace_alpha: float,
+) -> CompoundLossOutput:
     config: LossConfig = (
-        dict(loss_config) if loss_config is not None else {"kl_div": (kl_div_loss, 1.0)}
+        loss_config if loss_config is not None else {"kl_div": (kl_div_loss, 1.0)}
     )
     if ce_target_ids is not None and "ce" in config:
-        config["ce"] = (partial(_observed_ce, labels=ce_target_ids), config["ce"][1])
-    loss, metrics = compute_backbone_metrics(
-        logits, targets, loss_mask, block_size, loss_config=config, **kwargs
+        config = {
+            **config,
+            "ce": (partial(_observed_ce, labels=ce_target_ids), config["ce"][1]),
+        }
+
+    mask = layout.loss_mask
+    positions, decay = block_positions_and_loss_decay(
+        mask,
+        layout.block_size,
+        gamma=gamma,
+        per_position_loss_weight=per_position_loss_weight,
+        dpace_alpha=dpace_alpha,
+        sample_from_anchor=layout.sample_from_anchor,
     )
-    return loss, metrics
+    return compound_loss(
+        logits, targets, mask, positions, config, decay_fn=decay, with_ids=True
+    )
+
+
+def compute_selector_objective(
+    lattice: LatticeScores,
+    target_logits: torch.Tensor,
+    label_ids: torch.Tensor,
+    valid_blocks: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return CE and penalty numerators and the number of supervised prefix slots."""
+    matches = lattice.candidate_ids == label_ids.unsqueeze(-1)
+    label_ranks = matches.long().argmax(-1)
+    supervised = matches.any(-1).long().cumprod(-1).bool() & valid_blocks[:, None]
+
+    # Teacher-force each transition on the previous label's candidate rank.
+    previous = label_ranks[:, :-1, None, None].expand(-1, -1, 1, lattice.start.size(-1))
+    nodes = torch.cat(
+        [lattice.start.unsqueeze(1), lattice.pairs.gather(2, previous).squeeze(2)],
+        dim=1,
+    )
+    log_probs = F.log_softmax(nodes, dim=-1)
+    ce = -log_probs.gather(-1, label_ranks.unsqueeze(-1)).squeeze(-1)
+
+    candidate_logits = target_logits.gather(-1, lattice.candidate_ids).float()
+    label_logits = candidate_logits.gather(-1, label_ranks.unsqueeze(-1))
+    rejection = (label_logits - candidate_logits).clamp_min(0.0)
+    penalty = (log_probs.exp() * rejection).sum(-1)
+    return (ce * supervised).sum(), (penalty * supervised).sum(), supervised.sum()
 
 
 def compute_metrics(
-    logits,
-    targets,
-    layout,
-    correction,
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    layout: BlockLayout,
+    lattice: LatticeScores,
     *,
-    gamma=4.0,
-    per_position_loss_weight="fixed-exp-decay",
-    lilicorr_w_ce=0.25,
-    lilicorr_w_pen=0.25,
-    **metric_kwargs,
+    input_ids: torch.Tensor,
+    target_source: str,
+    loss_config: LossConfig | None = None,
+    gamma: float = 4.0,
+    per_position_loss_weight: str = "fixed-exp-decay",
+    dpace_alpha: float = 0.5,
+    lilicorr_w_ce: float = 0.25,
+    lilicorr_w_pen: float = 0.25,
 ):
-    """Combine the backbone loss with the selector's CE and distractor penalty."""
-    selector, ce_target_ids = correction
-    backbone_loss, metrics = compute_dflash_metrics(
+    """Train on eligible prefixes and measure the greedy walk against the verifier."""
+    block = layout.block_size
+    observed = (
+        input_ids[:, layout.block_positions] if target_source == "input_ids" else None
+    )
+    unary = compute_backbone_loss(
         logits,
         targets,
-        layout.loss_mask,
-        layout.block_size,
-        ce_target_ids=ce_target_ids,
-        sample_from_anchor=layout.sample_from_anchor,
+        layout,
+        ce_target_ids=observed,
+        loss_config=loss_config,
         gamma=gamma,
         per_position_loss_weight=per_position_loss_weight,
-        **metric_kwargs,
+        dpace_alpha=dpace_alpha,
     )
-    metrics["dflash_loss_sum"] = metrics["loss_sum"]
-    metrics["dflash_loss_total"] = metrics["loss_total"]
-    metrics.update(selector.metrics)
-    loss = (
-        backbone_loss + lilicorr_w_ce * selector.ce + lilicorr_w_pen * selector.penalty
+    verifier_ids = unary.target_ids.reshape(-1, block)[:, 1:]
+    label_ids = verifier_ids if observed is None else observed.reshape(-1, block)[:, 1:]
+    slot_mask = layout.loss_mask.reshape(-1, block).bool()
+    valid_blocks = slot_mask[:, 1:].all(-1)
+    ce_sum, penalty_sum, count = compute_selector_objective(
+        lattice,
+        targets.reshape(-1, block, targets.size(-1))[:, 1:],
+        label_ids,
+        valid_blocks,
     )
-    metrics["loss_sum"] = loss.detach()
-    for name, value in (
-        ("lilicorr_ce", selector.ce),
-        ("lilicorr_penalty", selector.penalty),
-    ):
-        metrics[f"{name}_sum"] = value.detach()
-        metrics[f"{name}_total"] = selector.supervised_count
+    selector_sum = lilicorr_w_ce * ce_sum + lilicorr_w_pen * penalty_sum
+    loss = unary.loss + selector_sum
+
+    selected = lattice.greedy_ids()
+    # Preserve the original slot numbering (zero is the anchor) in position accuracy.
+    eval_mask = slot_mask & valid_blocks[:, None]
+    metrics = compute_base_metrics(
+        loss.detach(),
+        unary.term_loss_sums,
+        unary.token_count,
+        F.pad(selected == verifier_ids, (1, 0)),
+        eval_mask,
+        block,
+        layout.sample_from_anchor,
+    )
+    metrics["dflash_loss_sum"] = unary.loss.detach()
+    metrics["dflash_loss_total"] = unary.token_count
+    metrics["lilicorr_ce_sum"] = ce_sum.detach()
+    metrics["lilicorr_ce_total"] = count
+    metrics["lilicorr_penalty_sum"] = penalty_sum.detach()
+    metrics["lilicorr_penalty_total"] = count
+    metrics["lilicorr_loss_sum"] = selector_sum.detach()
+    metrics["lilicorr_loss_total"] = count
+
+    top1 = lattice.candidate_ids[..., 0]
+    comparisons = {
+        "lilicorr_top1_eal": top1 == verifier_ids,
+        "lilicorr_oracle_eal": (
+            lattice.candidate_ids == verifier_ids.unsqueeze(-1)
+        ).any(-1),
+    }
+    if observed is not None:
+        comparisons.update(
+            lilicorr_observed_eal=selected == label_ids,
+            lilicorr_observed_top1_eal=top1 == label_ids,
+            lilicorr_observed_oracle_eal=(
+                lattice.candidate_ids == label_ids.unsqueeze(-1)
+            ).any(-1),
+        )
+    for name, correct in comparisons.items():
+        counts = compute_greedy_block_metrics(
+            F.pad(correct, (1, 0)), eval_mask, block, False
+        )
+        metrics[f"{name}_sum"] = counts["eal_sum"]
+        metrics[f"{name}_total"] = counts["eal_total"]
     return loss, metrics

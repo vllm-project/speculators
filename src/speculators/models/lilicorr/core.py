@@ -8,11 +8,8 @@ from speculators.model import SpeculatorModel
 from speculators.models.components import BackboneOutput, BlockLayout
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.lilicorr.config import LiLiCorrSpeculatorConfig
-from speculators.models.lilicorr.metrics import (
-    compute_metrics,
-    compute_selector_objective,
-)
-from speculators.models.lilicorr.model_definitions import LiLiCorrHead
+from speculators.models.lilicorr.metrics import compute_metrics
+from speculators.models.lilicorr.model_definitions import LatticeScores, LiLiCorrHead
 
 __all__ = [
     "LiLiCorrDraftModel",
@@ -31,8 +28,7 @@ class LiLiCorrDraftModel(DFlashDraftModel):
 
     Both lattice terms are teacher-forced on the ground-truth predecessor and
     only cover the prefix of slots whose ground truth is in the top-k at that
-    slot and every earlier one. They reach the backbone through the candidates'
-    log-probs, the draft hidden states and the shared context projection.
+    slot and every earlier one.
     """
 
     config_class: ClassVar[type[LiLiCorrSpeculatorConfig]] = LiLiCorrSpeculatorConfig  # type: ignore[misc]
@@ -134,8 +130,9 @@ class LiLiCorrDraftModel(DFlashDraftModel):
             gamma=gamma,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
-            correction_kwargs={"target_source": lilicorr_target_source},
             loss_kwargs={
+                "input_ids": input_ids,
+                "target_source": lilicorr_target_source,
                 "lilicorr_w_ce": lilicorr_w_ce,
                 "lilicorr_w_pen": lilicorr_w_pen,
             },
@@ -145,39 +142,29 @@ class LiLiCorrDraftModel(DFlashDraftModel):
     def apply_training_correction(
         self,
         output: BackboneOutput,
-        logits,
-        targets,
-        layout,
-        input_ids,
-        document_ids,
-        *,
-        target_source,
-    ):
-        anchor_pos = layout.anchor_positions
-        prev_pos = (anchor_pos - 1).clamp(min=0)
-        anchor_valid = (anchor_pos > 0) & (
-            document_ids[0, prev_pos] == document_ids[0, anchor_pos]
+        logits: torch.Tensor,
+        _targets,
+        layout: BlockLayout,
+        _input_ids,
+        _document_ids,
+    ) -> LatticeScores:
+        previous = layout.anchor_positions - 1
+        anchor_hidden = output.aux["projected_context"][0, previous.clamp_min(0)]
+        hidden = output.hidden
+        slot_logits = logits.reshape(-1, layout.block_size, logits.size(-1))[:, 1:]
+        slot_hidden = hidden.reshape(-1, layout.block_size, hidden.size(-1))[:, 1:]
+        values, candidate_ids = slot_logits.topk(self.lilicorr.candidate_topk, dim=-1)
+        log_probs = values.float() - torch.logsumexp(
+            slot_logits.float(), dim=-1, keepdim=True
         )
-        anchor_hidden = output.aux["projected_context"][0, prev_pos]
-        selector_output = compute_selector_objective(
-            self.lilicorr,
-            self.embed_tokens,
+        start, pairs = self.lilicorr(
+            self.embed_tokens(candidate_ids).detach(),
+            log_probs,
+            slot_hidden,
             anchor_hidden,
-            anchor_valid,
-            logits,
-            targets,
-            output.hidden,
-            layout,
-            document_ids,
-            input_ids,
-            target_source,
+            previous >= 0,
         )
-        ce_target_ids = (
-            input_ids[:, layout.block_positions]
-            if target_source == "input_ids"
-            else None
-        )
-        return selector_output, ce_target_ids
+        return LatticeScores(candidate_ids, start, pairs)
 
     def compute_loss_and_metrics(
         self,
@@ -186,17 +173,7 @@ class LiLiCorrDraftModel(DFlashDraftModel):
         layout: BlockLayout,
         correction,
         *,
-        lilicorr_w_ce=0.25,
-        lilicorr_w_pen=0.25,
         fused_linear=False,  # noqa: ARG002 - consumed by the DFlash forward contract
         **metric_kwargs,
     ):
-        return compute_metrics(
-            logits,
-            targets,
-            layout,
-            correction,
-            lilicorr_w_ce=lilicorr_w_ce,
-            lilicorr_w_pen=lilicorr_w_pen,
-            **metric_kwargs,
-        )
+        return compute_metrics(logits, targets, layout, correction, **metric_kwargs)

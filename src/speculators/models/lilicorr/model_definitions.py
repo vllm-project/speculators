@@ -5,15 +5,35 @@ names follow vLLM's ``vllm/model_executor/models/lilicorr.py`` so a saved
 checkpoint loads there directly.
 """
 
+from typing import NamedTuple
+
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
-__all__ = ["LiLiCorrHead"]
+__all__ = ["LatticeScores", "LiLiCorrHead"]
 
 # [log_p, p, log_p - max log_p, rank / (k - 1), is_top1]
 _NUM_CANDIDATE_FEATURES = 5
+
+
+class LatticeScores(NamedTuple):
+    candidate_ids: torch.Tensor  # [blocks, slots, k]
+    start: torch.Tensor  # [blocks, k]
+    pairs: torch.Tensor  # [blocks, slots - 1, k, k]
+
+    @torch.no_grad()
+    def greedy_ids(self) -> torch.Tensor:
+        """Walk the scored transitions from the anchor, as in greedy serving."""
+        current = self.start.argmax(-1)
+        picks = [current]
+        for edges in self.pairs.unbind(dim=1):
+            row = edges.gather(1, current[:, None, None].expand(-1, 1, edges.size(-1)))
+            current = row.squeeze(1).argmax(-1)
+            picks.append(current)
+        indices = torch.stack(picks, dim=1).unsqueeze(-1)
+        return self.candidate_ids.gather(-1, indices).squeeze(-1)
 
 
 class LiLiCorrMLP(nn.Module):
