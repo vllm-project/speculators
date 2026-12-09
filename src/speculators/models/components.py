@@ -45,3 +45,10 @@ class BackboneInputs(NamedTuple):
     position_ids: torch.Tensor
     sliding_window_attn_mask: torch.Tensor | BlockMask | None
     full_attn_mask: torch.Tensor | BlockMask | None
+
+
+class BackboneOutput(NamedTuple):
+    """Normalized draft slots and requested intermediates on their original axes."""
+
+    hidden: torch.Tensor  # [1, num_blocks * block_size, hidden_size]
+    aux: dict[str, torch.Tensor]

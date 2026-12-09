@@ -17,6 +17,7 @@ from transformers import Qwen3Config
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.losses import resolve_loss_config
+from speculators.models.components import BackboneOutput
 from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
 from speculators.models.dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
@@ -95,6 +96,32 @@ def make_contract_model(recipe, sample_from_anchor):
             values = values.reshape(parameter.shape)
             parameter.copy_(1 + 0.02 * values if "norm" in name else 0.1 * values)
     return model
+
+
+@pytest.mark.parametrize("recipe", ["dflash", "dflash2"])
+def test_backbone_aux_outputs(recipe):
+    model = make_contract_model(recipe, sample_from_anchor=False)
+    input_ids = torch.arange(24).view(1, -1)
+    inputs, _ = model.prepare_backbone_inputs(
+        torch.randn(1, 24, 32),
+        input_ids,
+        torch.ones_like(input_ids, dtype=torch.float),
+        torch.zeros_like(input_ids),
+        max_anchors=3,
+    )
+    plain = model.backbone(*inputs)
+    with_context = model.backbone(*inputs, aux_outputs=("projected_context",))
+
+    assert isinstance(plain, BackboneOutput)
+    assert isinstance(with_context, BackboneOutput)
+    assert plain.aux == {}
+    assert plain.hidden.shape == inputs.token_embeddings.shape
+    torch.testing.assert_close(with_context.hidden, plain.hidden)
+    assert with_context.aux.keys() == {"projected_context"}
+    torch.testing.assert_close(
+        with_context.aux["projected_context"],
+        model.backbone.hidden_norm(model.backbone.fc(inputs.target_hidden)),
+    )
 
 
 def summarize(tensor):
