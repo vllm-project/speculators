@@ -137,10 +137,9 @@ def resolve_target_layer_ids(
         verifier_name_or_path,
         trust_remote_code=trust_remote_code,
     )
-    # vLLM and Transformers expose logical capture depth under different names.
+    # Looped Transformers configs expose logical depth separately.
     num_layers = (
-        getattr(verifier_config, "num_layer_visits", None)
-        or getattr(verifier_config, "total_num_hidden_layers", None)
+        getattr(verifier_config, "total_num_hidden_layers", None)
         or verifier_config.num_hidden_layers
     )
 

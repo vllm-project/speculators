@@ -1,12 +1,13 @@
 """launch_vllm.py rejects invalid target layer ids before building the vLLM command."""
 
-import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import transformers
+
+from speculators.models.utils import resolve_target_layer_ids
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 
@@ -43,36 +44,18 @@ def test_launch_rejects_invalid_target_layer_ids(
             launch_vllm.main()
 
 
-@pytest.mark.parametrize("depth_field", ["num_layer_visits", "total_num_hidden_layers"])
-@pytest.mark.parametrize("ids", [[0, 41, 42, 47], [0, 41, 42, 47, 48], [0, 49]])
-def test_launch_uses_logical_layer_visits(ids, depth_field, monkeypatch):
-    monkeypatch.setattr(
-        transformers.AutoConfig,
-        "from_pretrained",
-        classmethod(
-            lambda *_a, **_k: SimpleNamespace(
-                text_config=SimpleNamespace(num_hidden_layers=24, **{depth_field: 48})
-            )
-        ),
-    )
-    args = SimpleNamespace(
-        model="verifier",
-        trust_remote_code=False,
-        target_layer_ids=ids.copy(),
-        include_last_layer=True,
-        hidden_states_backend="file",
-        hidden_states_path="/tmp/hidden_states",
-    )
-    if 49 in ids:
-        with (
-            pytest.warns(UserWarning, match="Using custom target layer ids"),
-            pytest.raises(ValueError, match=r"within \[0, 48\]"),
-        ):
-            launch_vllm._build_train_cmd(args, [])
-        return
-    with pytest.warns(UserWarning, match="Using custom target layer ids"):
-        command = launch_vllm._build_train_cmd(args, [])
-    spec = json.loads(command[command.index("--speculative_config") + 1])
-    assert spec["draft_model_config"]["hf_config"][
-        "eagle_aux_hidden_state_layer_ids"
-    ] == [0, 41, 42, 47, 48]
+def test_inkling_loop_uses_logical_capture_depth(tmp_path, monkeypatch, capsys):
+    native = pytest.importorskip("transformers.models.inkling2_loop")
+    native.Inkling2LoopConfig().save_pretrained(tmp_path)
+    verifier = str(tmp_path)
+
+    with pytest.warns(UserWarning, match="not explicitly set"):
+        assert resolve_target_layer_ids(None, verifier) == [2, 24, 45]
+    assert resolve_target_layer_ids([0, 48], verifier) == [0, 48]
+    with pytest.raises(ValueError, match=r"within \[0, 48\]"):
+        resolve_target_layer_ids([0, 49], verifier)
+
+    monkeypatch.setattr(sys, "argv", ["launch_vllm.py", verifier, "--dry-run"])
+    launch_vllm.main()
+    command = capsys.readouterr().out
+    assert '"eagle_aux_hidden_state_layer_ids": [2, 24, 45, 48]' in command

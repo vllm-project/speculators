@@ -214,10 +214,9 @@ def parse_args():
         nargs="+",
         help=(
             "(Optional) Space-separated list of integer layer "
-            "ids. Defaults to "
-            "[2, num_hidden_layers // 2, num_hidden_layers - 3]."
-            " Note: if set, you must also pass the same value "
-            "into the training process"
+            "ids. Defaults to [2, n // 2, n - 3, n], where n is the "
+            "verifier's capture depth. Pass any explicit ids into "
+            "the training process too."
         ),
     )
     train_parser.add_argument(
@@ -225,9 +224,8 @@ def parse_args():
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "Append the last layer (num_hidden_layers) to "
-            "target_layer_ids for verifier hidden states "
-            "extraction. Default: True"
+            "Append the final hidden-state id (the verifier's capture "
+            "depth) to explicit target layer ids. Enabled by default."
         ),
     )
     train_parser.add_argument(
@@ -456,11 +454,9 @@ def _build_train_cmd(args, vllm_args):
     )
     if hasattr(config, "text_config"):
         config = config.text_config
-    # vLLM and Transformers expose logical capture depth under different names.
+    # Looped Transformers configs expose logical depth separately.
     capture_depth = (
-        getattr(config, "num_layer_visits", None)
-        or getattr(config, "total_num_hidden_layers", None)
-        or config.num_hidden_layers
+        getattr(config, "total_num_hidden_layers", None) or config.num_hidden_layers
     )
 
     if args.target_layer_ids:
