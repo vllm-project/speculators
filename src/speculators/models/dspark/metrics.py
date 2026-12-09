@@ -35,21 +35,20 @@ __all__ = [
 _EPS = 1e-8
 
 
-def _masked_decayed_mean(
+def _masked_decayed_sum(
     elementwise: torch.Tensor,  # [1, T]
     loss_mask: torch.Tensor,  # [1, T]
     pos_idx: torch.Tensor,  # [1, T]
     decay_fn: Callable[..., torch.Tensor] | None,
 ) -> torch.Tensor:
-    """Masked, optionally position-decayed mean of a precomputed per-position term."""
+    """Masked, optionally position-decayed sum of a precomputed per-position term."""
     loss_mask = loss_mask.to(elementwise.dtype)
     weighted = elementwise * loss_mask
     if decay_fn is not None:
         weighted = weighted * decay_fn(
             pos_idx.to(weighted.dtype), elementwise_loss=elementwise
         )
-    denominator = loss_mask.sum(dim=1) + _EPS
-    return (weighted.sum(dim=1) / denominator).mean()
+    return weighted.sum()
 
 
 def compute_confidence_loss_and_metrics(
@@ -73,23 +72,22 @@ def compute_confidence_loss_and_metrics(
     confidence_decay_fn = partial(
         dflash_loss_decay, gamma=gamma, sample_from_anchor=sample_from_anchor
     )
-    conf_loss = _masked_decayed_mean(bce, loss_mask, pos_idx, confidence_decay_fn)
+    conf_sum = _masked_decayed_sum(bce, loss_mask, pos_idx, confidence_decay_fn)
+    token_count = loss_mask.count_nonzero()
+    conf_loss = conf_sum / (token_count.to(conf_sum.dtype) + _EPS)
 
     with torch.no_grad():
         mask_f = loss_mask.to(accept_rate.dtype)
-        mask_total = mask_f.sum()
         conf_prob = confidence_logits.float().sigmoid()
-        metrics["confidence_loss_sum"] = conf_loss.detach().clone()
-        metrics["confidence_loss_total"] = torch.ones(
-            (), device=confidence_logits.device
-        )
+        metrics["confidence_loss_sum"] = conf_sum.detach()
+        metrics["confidence_loss_total"] = token_count
         metrics["confidence_abs_error_sum"] = (
             (conf_prob - accept_rate).abs() * mask_f
         ).sum()
-        metrics["confidence_abs_error_total"] = mask_total
+        metrics["confidence_abs_error_total"] = token_count
         # Mean predicted vs. observed acceptance — a calibration sanity check.
         metrics["confidence_pred_mean_sum"] = (conf_prob * mask_f).sum()
-        metrics["confidence_pred_mean_total"] = mask_total.clone()
+        metrics["confidence_pred_mean_total"] = token_count
         # Calibration of the cumulative acceptance product, which is what
         # dynamic draft-length thresholding consumes (signed pred - target).
         start_pos = 0 if sample_from_anchor else 1
@@ -99,7 +97,7 @@ def compute_confidence_loss_and_metrics(
         metrics["confidence_cumprod_bias_sum"] = (
             (conf_prefix - accept_prefix) * draft_mask
         ).sum()
-        metrics["confidence_cumprod_bias_total"] = draft_mask.sum()
+        metrics["confidence_cumprod_bias_total"] = token_count
     return conf_loss, metrics
 
 
@@ -148,6 +146,7 @@ def compute_metrics(
     metrics, accept_prefix, draft_mask = compute_analytical_block_acceptance(
         accept_rate, loss_mask, block_size, sample_from_anchor
     )
+    loss_sum = out.loss_sum
     if confidence_logits is not None:
         conf_loss, confidence_metrics = compute_confidence_loss_and_metrics(
             confidence_logits,
@@ -161,12 +160,16 @@ def compute_metrics(
             sample_from_anchor,
         )
         loss = loss + confidence_head_alpha * conf_loss
+        loss_sum = (
+            loss_sum + confidence_head_alpha * confidence_metrics["confidence_loss_sum"]
+        )
         metrics.update(confidence_metrics)
 
     metrics.update(
         compute_base_metrics(
-            loss,
-            out.term_losses,
+            loss_sum,
+            out.term_loss_sums,
+            out.token_count,
             out.pred_ids == out.target_ids,
             loss_mask,
             block_size,

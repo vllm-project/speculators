@@ -15,13 +15,13 @@ def compute_greedy_block_metrics(
     correct_slots = correct.reshape(-1, block_size)[:, start_pos:]
     valid_slots = loss_mask.to(torch.bool).reshape(-1, block_size)[:, start_pos:]
     correct_and_valid = correct_slots & valid_slots
-    correct_per_pos = correct_and_valid.sum(dim=0, dtype=torch.float32)
-    total_per_pos = valid_slots.sum(dim=0, dtype=torch.float32)
+    correct_per_pos = correct_and_valid.sum(dim=0)
+    total_per_pos = valid_slots.sum(dim=0)
     # Count only the leading run of correct slots, plus the verifier bonus token.
     accepted_length = (
         correct_and_valid.cumprod(dim=-1, dtype=torch.float32).sum(dim=-1) + 1.0
     )
-    valid_blocks = valid_slots.any(dim=-1).to(torch.float32)
+    valid_blocks = valid_slots.any(dim=-1)
 
     metrics = {
         "full_acc_sum": correct_per_pos.sum(),
@@ -36,19 +36,19 @@ def compute_greedy_block_metrics(
 
 
 def compute_base_metrics(
-    loss: torch.Tensor,
-    term_losses: dict[str, torch.Tensor],
+    loss_sum: torch.Tensor,
+    term_loss_sums: dict[str, torch.Tensor],
+    token_count: torch.Tensor,
     correct: torch.Tensor,
     loss_mask: torch.Tensor,
     block_size: int,
     sample_from_anchor: bool,
 ) -> dict[str, torch.Tensor]:
     """Record the final training loss, its distillation terms, and greedy metrics."""
-    one = torch.ones((), device=loss.device)
-    metrics = {"loss_sum": loss.detach().clone(), "loss_total": one}
-    for name, term_loss in term_losses.items():
-        metrics[f"{name}_sum"] = term_loss
-        metrics[f"{name}_total"] = one.clone()
+    metrics = {"loss_sum": loss_sum, "loss_total": token_count}
+    for name, term_sum in term_loss_sums.items():
+        metrics[f"{name}_sum"] = term_sum
+        metrics[f"{name}_total"] = token_count
     metrics.update(
         compute_greedy_block_metrics(correct, loss_mask, block_size, sample_from_anchor)
     )
@@ -66,7 +66,7 @@ def compute_acceptance_rate_metrics(
     mask = loss_mask.to(probabilities.dtype)
     return {
         f"{name}_sum": (probabilities * mask).sum(),
-        f"{name}_total": mask.sum(),
+        f"{name}_total": loss_mask.count_nonzero(),
     }
 
 
@@ -87,7 +87,7 @@ def compute_analytical_block_acceptance(
     ]
     accept_prefix = (draft_slots * draft_mask).cumprod(dim=-1)
     accepted_length = accept_prefix.sum(dim=-1) + 1.0  # Verifier bonus token.
-    valid_blocks = (draft_mask.sum(dim=-1) > 0).to(probabilities.dtype)
+    valid_blocks = draft_mask.bool().any(dim=-1)
     metrics = compute_acceptance_rate_metrics(
         probabilities, loss_mask, name=f"{prefix}accept_rate"
     )
@@ -116,17 +116,17 @@ def compute_accuracy_single_step(
         counts suitable for distributed reduction before computing ratios.
     """
     correct = pred_ids == target_ids
-    numel = torch.full((), correct.numel(), dtype=torch.float, device=correct.device)
+    numel = torch.full((), correct.numel(), dtype=torch.long, device=correct.device)
     cond_total = numel
     if prev_correct is not None:
-        cond_total = prev_correct.sum().float()
+        cond_total = prev_correct.sum()
         correct = torch.logical_and(prev_correct, correct, out=prev_correct)
     if loss_mask is not None:
         mask = loss_mask.to(torch.bool)
-        correct_sum = torch.logical_and(correct, mask).float().sum()
-        full_total = mask.sum().float()
+        correct_sum = torch.logical_and(correct, mask).sum()
+        full_total = mask.sum()
     else:
-        correct_sum = correct.float().sum()
+        correct_sum = correct.sum()
         full_total = numel.clone()
 
     return correct_sum, full_total, correct_sum.clone(), cond_total
@@ -157,9 +157,9 @@ def compute_accuracy_multi_step(
     correct = torch.masked_select(correct, loss_mask.to(torch.bool))
     pos_idx = torch.masked_select(pos_idx, loss_mask.to(torch.bool))
 
-    correct_per_pos = torch.zeros(num_pos, dtype=torch.float, device=correct.device)
-    total_per_pos = torch.zeros(num_pos, dtype=torch.float, device=correct.device)
-    correct_per_pos.scatter_add_(0, pos_idx, correct.float())
-    total_per_pos.scatter_add_(0, pos_idx, torch.ones_like(correct, dtype=torch.float))
+    correct_per_pos = torch.zeros(num_pos, dtype=torch.long, device=correct.device)
+    total_per_pos = torch.zeros(num_pos, dtype=torch.long, device=correct.device)
+    correct_per_pos.scatter_add_(0, pos_idx, correct.long())
+    total_per_pos.scatter_add_(0, pos_idx, torch.ones_like(correct, dtype=torch.long))
 
     return correct_per_pos, total_per_pos  # shape: [num_pos], [num_pos]

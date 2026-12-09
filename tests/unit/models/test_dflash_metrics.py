@@ -318,7 +318,8 @@ class TestComputeMetrics:
             decay_fn=partial(dflash_loss_decay, gamma=4.0),
         )
         assert torch.isclose(loss, expected_loss)
-        assert torch.isclose(metrics["loss_sum"], expected_loss)
+        assert metrics["loss_total"].item() == T
+        assert torch.isclose(metrics["loss_sum"] / metrics["loss_total"], expected_loss)
 
     def test_counts_match_compute_accuracy(self):
         B, T, V = 1, 8, 10

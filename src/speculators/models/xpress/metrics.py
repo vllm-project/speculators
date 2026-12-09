@@ -49,7 +49,6 @@ def compute_metrics(
     sample_from_anchor: bool = False,
 ) -> tuple[torch.Tensor, dict]:
     """Compute the XPress loss and a metrics dict (``*_sum``/``*_total`` pairs)."""
-    device = logits_tf.device
     pos_idx, decay_fn = block_positions_and_loss_decay(
         loss_mask,
         block_size,
@@ -76,24 +75,26 @@ def compute_metrics(
     )
     loss_tf = teacher_forced.loss
     loss = loss_tf
+    loss_sum = teacher_forced.loss_sum
+    token_count = teacher_forced.token_count
 
     metrics: dict[str, Any] = {}
-    ones = torch.ones((), device=device)
-    metrics["tf_loss_sum"] = loss_tf.detach().clone()
-    metrics["tf_loss_total"] = ones.clone()
+    metrics["tf_loss_sum"] = teacher_forced.loss_sum
+    metrics["tf_loss_total"] = token_count
 
     round_losses = []
     for logits_j in round_logits:
-        loss_j = _term_loss(logits_j, decay_fn).loss
-        round_losses.append(loss_j)
+        round_losses.append(_term_loss(logits_j, decay_fn))
     if round_losses:
-        loss_cons = torch.stack(round_losses).mean()
+        loss_cons = torch.stack([out.loss for out in round_losses]).mean()
         loss = loss + consistency_weight * loss_cons
-        metrics["consistency_loss_sum"] = loss_cons.detach().clone()
-        metrics["consistency_loss_total"] = ones.clone()
-        for j, loss_j in enumerate(round_losses):
-            metrics[f"consistency_round{j}_loss_sum"] = loss_j.detach().clone()
-            metrics[f"consistency_round{j}_loss_total"] = ones.clone()
+        consistency_sum = torch.stack([out.loss_sum for out in round_losses]).mean()
+        loss_sum = loss_sum + consistency_weight * consistency_sum
+        metrics["consistency_loss_sum"] = consistency_sum
+        metrics["consistency_loss_total"] = token_count
+        for j, out in enumerate(round_losses):
+            metrics[f"consistency_round{j}_loss_sum"] = out.loss_sum
+            metrics[f"consistency_round{j}_loss_total"] = token_count
 
     if base_logits is not None:
         anchor_decay_fn = None if base_anchor_full_weight else decay_fn
@@ -105,8 +106,9 @@ def compute_metrics(
             )
         )
         loss = loss + base_anchor_weight * loss_base
-        metrics["base_anchor_loss_sum"] = loss_base.detach().clone()
-        metrics["base_anchor_loss_total"] = ones.clone()
+        loss_sum = loss_sum + base_anchor_weight * base.loss_sum
+        metrics["base_anchor_loss_sum"] = base.loss_sum
+        metrics["base_anchor_loss_total"] = token_count
 
     metrics.update(
         compute_acceptance_rate_metrics(
@@ -116,8 +118,9 @@ def compute_metrics(
     # Score refined predictions with teacher-forced predecessors.
     metrics.update(
         compute_base_metrics(
-            loss,
-            teacher_forced.term_losses,
+            loss_sum,
+            teacher_forced.term_loss_sums,
+            teacher_forced.token_count,
             teacher_forced.pred_ids == teacher_forced.target_ids,
             loss_mask,
             block_size,
