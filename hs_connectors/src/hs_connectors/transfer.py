@@ -16,6 +16,7 @@ from safetensors.torch import load_file
 
 from hs_connectors.fp8_utils import SCALES_KEY, dequantize_fp8_tensor
 from hs_connectors.mooncake_store import MooncakeHiddenStatesStore, MooncakeStoreConfig
+from hs_connectors.page_cache_drop import drop_page_cache
 
 if TYPE_CHECKING:
     import argparse
@@ -127,7 +128,9 @@ def _load_hs_file(file_path: Path) -> dict[str, torch.Tensor] | None:
         wait_for_lock(lock_path)
 
     if file_path.exists():
-        return load_file(file_path)
+        sample = load_file(file_path)
+        drop_page_cache(file_path)
+        return sample
 
     return None
 
