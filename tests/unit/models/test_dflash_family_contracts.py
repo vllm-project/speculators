@@ -165,7 +165,7 @@ def contract_report(recipe, sample_from_anchor, model=None, *, record_legacy=Fal
         "outputs": captured,
         "loss": loss.item(),
         "metrics": {
-            key: float(value)
+            key: value.item()
             for key, value in metrics.items()
             if key in {"eal_sum", "eal_total", "full_acc_sum", "full_acc_total"}
         },
