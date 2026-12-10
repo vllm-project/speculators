@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Callable
 from itertools import islice
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -649,6 +649,21 @@ class Trainer:
         single_group = getattr(state, "_fsdp_param_group", None)
         return [single_group] if single_group is not None else []
 
+    @staticmethod
+    def _clear_fsdp_param_grads(fsdp_param: Any) -> None:
+        """Clear accumulated FSDP2 unsharded grads across PyTorch 2.9-2.15."""
+        grad_desc = getattr(type(fsdp_param), "unsharded_accumulated_grad", None)
+        if isinstance(grad_desc, property):
+            if grad_desc.fset is not None:
+                fsdp_param.unsharded_accumulated_grad = None
+        else:
+            inst_dict = getattr(fsdp_param, "__dict__", ())
+            if grad_desc is not None or "unsharded_accumulated_grad" in inst_dict:
+                fsdp_param.unsharded_accumulated_grad = None
+        unsharded_param = getattr(fsdp_param, "_unsharded_param", None)
+        if unsharded_param is not None:
+            unsharded_param.grad = None
+
     def _discard_window_gradients(self) -> None:
         """Clear optimizer and FSDP2 no_sync gradients for a rejected window."""
         self._optimizers_zero_grad()
@@ -667,10 +682,7 @@ class Trainer:
                     continue
                 seen_groups.add(id(group))
                 for fsdp_param in getattr(group, "fsdp_params", ()):
-                    fsdp_param.unsharded_accumulated_grad = None
-                    unsharded_param = getattr(fsdp_param, "_unsharded_param", None)
-                    if unsharded_param is not None:
-                        unsharded_param.grad = None
+                    self._clear_fsdp_param_grads(fsdp_param)
 
     def _optimizers_step(self):
         for opt in self.optimizers:

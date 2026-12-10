@@ -638,3 +638,70 @@ def test_discard_window_gradients_clears_fsdp_state(tmp_path: Path) -> None:
     trainer_29._discard_window_gradients()
     assert model_29.fake_param.unsharded_accumulated_grad is None
     assert model_29.fake_param._unsharded_param.grad is None
+
+
+class _ReadOnlyAccumGradFSDPParam:
+    """Mimics PyTorch 2.15+ FSDPParam with read-only unsharded_accumulated_grad."""
+
+    def __init__(self) -> None:
+        self._unsharded_param = SimpleNamespace(grad=torch.ones(1))
+
+    @property
+    def unsharded_accumulated_grad(self) -> torch.Tensor | None:
+        return self._unsharded_param.grad
+
+
+def test_discard_window_gradients_handles_readonly_fsdp_accum_grad_property(
+    tmp_path: Path,
+) -> None:
+    writable_param = _make_fake_fsdp_param()
+    readonly_param = _ReadOnlyAccumGradFSDPParam()
+
+    with pytest.raises(AttributeError):
+        readonly_param.unsharded_accumulated_grad = None  # type: ignore[misc]
+
+    class _FakeFSDP215(FSDPModule, nn.Linear):
+        def __new__(cls, *args, **kwargs):
+            return nn.Module.__new__(cls)
+
+        def __init__(self) -> None:
+            super().__init__(1, 1, bias=False)
+            self.reset_calls = 0
+
+        def reset_iter_state(self) -> None:
+            self.reset_calls += 1
+
+        def _get_fsdp_state(self):
+            group = SimpleNamespace(fsdp_params=[writable_param, readonly_param])
+            return _MultiGroupFSDPState([group])
+
+    model = _FakeFSDP215()
+    trainer = _make_cpu_trainer(model, [], tmp_path)
+    trainer._discard_window_gradients()
+
+    assert model.reset_calls == 1
+    assert writable_param.unsharded_accumulated_grad is None
+    assert writable_param._unsharded_param.grad is None
+    assert readonly_param._unsharded_param.grad is None
+    assert readonly_param.unsharded_accumulated_grad is None
+
+    class _BrokenSetterFSDPParam:
+        def __init__(self) -> None:
+            self._unsharded_param = SimpleNamespace(grad=torch.ones(1))
+
+        @property
+        def unsharded_accumulated_grad(self) -> torch.Tensor | None:
+            return self._unsharded_param.grad
+
+        @unsharded_accumulated_grad.setter
+        def unsharded_accumulated_grad(self, _value: torch.Tensor | None) -> None:
+            raise AttributeError("unexpected setter failure")
+
+    class _FakeFSDPBrokenSetter(_FakeFSDP215):
+        def _get_fsdp_state(self):
+            group = SimpleNamespace(fsdp_params=[_BrokenSetterFSDPParam()])
+            return _MultiGroupFSDPState([group])
+
+    broken_trainer = _make_cpu_trainer(_FakeFSDPBrokenSetter(), [], tmp_path)
+    with pytest.raises(AttributeError, match="unexpected setter failure"):
+        broken_trainer._discard_window_gradients()
