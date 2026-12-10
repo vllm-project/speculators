@@ -159,7 +159,7 @@ class MooncakeHiddenStatesStore:
         if self._store is not None:
             return self
         try:
-            from mooncake.store import (  # type: ignore[import-not-found]
+            from mooncake.store import (  # type: ignore[import-not-found]  # noqa: PLC0415
                 MooncakeDistributedStore,
             )
         except ImportError as e:  # pragma: no cover - optional dependency
