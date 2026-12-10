@@ -849,3 +849,106 @@ def test_create_layer_config_unrecognized_model_type_raw_fallback(tmp_path: Path
     assert isinstance(config.rope_parameters, dict)
     assert config.rope_parameters.get("mrope_section") == [44, 44, 40]
     assert config.rope_parameters.get("partial_rotary_factor") == 1.0
+
+
+@pytest.mark.parametrize(
+    ("payload_override", "expected_rope"),
+    [
+        (
+            {
+                "model_type": "unrecognized_vlm",
+                "text_config": {
+                    "model_type": "unrecognized_vlm_text",
+                    "rope_theta": 1000000.0,
+                },
+            },
+            {"rope_type": "default", "rope_theta": 1000000.0},
+        ),
+        (
+            {
+                "model_type": "unrecognized_llama",
+                "rope_theta": 500000.0,
+                "rope_scaling": {
+                    "type": "llama3",
+                    "factor": 8.0,
+                    "high_freq_factor": 4.0,
+                    "low_freq_factor": 1.0,
+                    "original_max_position_embeddings": 8192,
+                },
+            },
+            {
+                "rope_type": "llama3",
+                "factor": 8.0,
+                "high_freq_factor": 4.0,
+                "low_freq_factor": 1.0,
+                "original_max_position_embeddings": 8192,
+                "rope_theta": 500000.0,
+            },
+        ),
+        (
+            {
+                "model_type": "unrecognized_null_rope",
+                "rope_parameters": None,
+                "rope_theta": 1000000.0,
+            },
+            {"rope_type": "default", "rope_theta": 1000000.0},
+        ),
+        (
+            {
+                "model_type": "unrecognized_legacy_vl",
+                "rope_theta": 1000000.0,
+                "partial_rotary_factor": 0.5,
+                "rope_scaling": {"type": "mrope", "mrope_section": [8, 12, 12]},
+            },
+            {
+                "rope_type": "default",
+                "rope_theta": 1000000.0,
+                "mrope_section": [16, 24, 24],
+                "partial_rotary_factor": 1.0,
+            },
+        ),
+    ],
+    ids=[
+        "nested_legacy_rope_theta",
+        "flat_legacy_llama3_rope_scaling",
+        "null_rope_parameters_with_rope_theta",
+        "legacy_mrope_type_with_partial_rotary",
+    ],
+)
+def test_create_layer_config_raw_fallback_inherits_legacy_rope(
+    tmp_path: Path, payload_override: dict, expected_rope: dict
+):
+    """Raw fallback normalizes legacy RoPE fields so drafts inherit them."""
+    base_fields = {
+        "hidden_size": 512,
+        "intermediate_size": 2048,
+        "vocab_size": 1000,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "hidden_act": "silu",
+        "max_position_embeddings": 131072,
+        "initializer_range": 0.02,
+        "rms_norm_eps": 1e-6,
+    }
+    payload = dict(payload_override)
+    if "text_config" in payload:
+        payload["text_config"] = {**base_fields, **payload["text_config"]}
+    else:
+        payload = {**base_fields, **payload}
+
+    verifier_dir = tmp_path / "legacy_rope_verifier"
+    verifier_dir.mkdir()
+    (verifier_dir / "config.json").write_text(json.dumps(payload))
+
+    config = create_transformer_layer_config(
+        verifier_name_or_path=str(verifier_dir),
+        num_layers=1,
+        draft_arch="llama",
+        hidden_act=None,
+        sliding_window=2048,
+        full_attention_indices=[],
+    )
+
+    assert config.rope_parameters == expected_rope

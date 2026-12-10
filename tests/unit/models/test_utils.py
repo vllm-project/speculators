@@ -285,3 +285,126 @@ def test_get_verifier_config_errors_on_missing_or_corrupt_config(tmp_path: Path)
 
     with pytest.raises(OSError):
         get_verifier_config(str(tmp_path / "does_not_exist"))
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("extra_fields", "expected_rope"),
+    [
+        (
+            {"rope_theta": 1000000.0},
+            {"rope_type": "default", "rope_theta": 1000000.0},
+        ),
+        (
+            {
+                "rope_theta": 500000.0,
+                "rope_scaling": {
+                    "type": "llama3",
+                    "factor": 8.0,
+                    "high_freq_factor": 4.0,
+                    "low_freq_factor": 1.0,
+                    "original_max_position_embeddings": 8192,
+                },
+            },
+            {
+                "rope_type": "llama3",
+                "factor": 8.0,
+                "high_freq_factor": 4.0,
+                "low_freq_factor": 1.0,
+                "original_max_position_embeddings": 8192,
+                "rope_theta": 500000.0,
+            },
+        ),
+        (
+            {"rope_scaling": {"rope_type": "linear", "factor": 2.0}},
+            {"rope_type": "linear", "factor": 2.0, "rope_theta": 10000.0},
+        ),
+        (
+            {
+                "rope_theta": 1000000.0,
+                "partial_rotary_factor": 0.5,
+                "rope_scaling": {"type": "mrope", "mrope_section": [8, 12, 12]},
+            },
+            {
+                "rope_type": "default",
+                "mrope_section": [8, 12, 12],
+                "rope_theta": 1000000.0,
+                "partial_rotary_factor": 0.5,
+            },
+        ),
+        (
+            {"rope_parameters": None, "rope_theta": 1000000.0},
+            {"rope_type": "default", "rope_theta": 1000000.0},
+        ),
+        (
+            {
+                "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0},
+                "rope_scaling": None,
+                "rope_theta": 10000.0,
+            },
+            {"rope_type": "default", "rope_theta": 500000.0},
+        ),
+        (
+            {
+                "rope_parameters": {
+                    "sliding_attention": {
+                        "rope_type": "default",
+                        "rope_theta": 10000.0,
+                    },
+                    "full_attention": {
+                        "rope_type": "default",
+                        "rope_theta": 1000000.0,
+                    },
+                },
+            },
+            {
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+                "full_attention": {"rope_type": "default", "rope_theta": 1000000.0},
+            },
+        ),
+    ],
+    ids=[
+        "legacy_rope_theta_only",
+        "legacy_rope_scaling_type_and_theta",
+        "legacy_rope_scaling_rope_type_only",
+        "legacy_mrope_type_and_partial_rotary",
+        "null_rope_parameters_with_rope_theta",
+        "explicit_rope_parameters_with_null_rope_scaling",
+        "nested_per_layer_rope_parameters",
+    ],
+)
+def test_get_verifier_config_raw_rope_normalization(
+    tmp_path: Path, extra_fields: dict, expected_rope: dict
+):
+    model_dir = _write_config(
+        tmp_path / "raw_rope",
+        {
+            "model_type": "unrecognized_rope_arch",
+            "hidden_size": 256,
+            "max_position_embeddings": 131072,
+            **extra_fields,
+        },
+    )
+
+    config = get_verifier_config(str(model_dir))
+
+    assert config.rope_parameters == expected_rope
+
+
+@pytest.mark.smoke
+def test_get_verifier_config_raw_null_rope_parameters_without_legacy_fields(
+    tmp_path: Path,
+):
+    model_dir = _write_config(
+        tmp_path / "null_rope",
+        {
+            "model_type": "unrecognized_rope_arch",
+            "hidden_size": 256,
+            "rope_parameters": None,
+            "rope_scaling": None,
+        },
+    )
+
+    config = get_verifier_config(str(model_dir))
+
+    assert not hasattr(config, "rope_parameters")

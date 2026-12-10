@@ -121,11 +121,57 @@ class _RawPretrainedConfig(PretrainedConfig):
         return output
 
 
+_DEFAULT_ROPE_THETA = 10000.0
+
+
+def _normalize_raw_rope_parameters(raw_dict: dict[str, Any]) -> None:
+    """Normalize legacy RoPE fields into ``rope_parameters`` in place."""
+    # Pop rope_scaling before PretrainedConfig.from_dict: its @rope_scaling
+    # setter clobbers self.rope_parameters (even when rope_scaling is None),
+    # and __post_init__ crashes on missing self.max_position_embeddings when
+    # both rope_scaling and rope_theta are present.
+    rope_scaling = raw_dict.pop("rope_scaling", None)
+    rope_parameters = raw_dict.get("rope_parameters")
+
+    if isinstance(rope_parameters, dict) and rope_parameters:
+        raw_dict["rope_parameters"] = deepcopy(rope_parameters)
+        return
+
+    rope_theta = raw_dict.get("rope_theta")
+    if isinstance(rope_theta, bool):
+        rope_theta = None
+    has_rope_scaling = isinstance(rope_scaling, dict) and bool(rope_scaling)
+    if not has_rope_scaling and rope_theta is None:
+        raw_dict.pop("rope_parameters", None)
+        return
+
+    params: dict[str, Any] = dict(rope_scaling) if has_rope_scaling else {}
+    legacy_type = params.pop("type", None)
+    if not params.get("rope_type"):
+        use_legacy_type = (
+            isinstance(legacy_type, str) and legacy_type and legacy_type != "mrope"
+        )
+        params["rope_type"] = legacy_type if use_legacy_type else "default"
+    if params.get("rope_theta") is None:
+        params["rope_theta"] = (
+            rope_theta if rope_theta is not None else _DEFAULT_ROPE_THETA
+        )
+    partial_rotary_factor = raw_dict.get("partial_rotary_factor")
+    if (
+        partial_rotary_factor is not None
+        and params.get("partial_rotary_factor") is None
+    ):
+        params["partial_rotary_factor"] = partial_rotary_factor
+    raw_dict["rope_parameters"] = params
+
+
 def _config_from_raw_dict(config_dict: dict[str, Any]) -> PretrainedConfig:
     model_type = config_dict.get("model_type")
     if isinstance(model_type, str) and model_type in CONFIG_MAPPING:
         return CONFIG_MAPPING[model_type].from_dict(config_dict)
-    return _RawPretrainedConfig.from_dict(config_dict)
+    raw_dict = dict(config_dict)
+    _normalize_raw_rope_parameters(raw_dict)
+    return _RawPretrainedConfig.from_dict(raw_dict)
 
 
 def get_verifier_config(
