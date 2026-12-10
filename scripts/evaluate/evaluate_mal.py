@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Offline acceptance length of DFlash/DSpark speculators on target responses.
 
-Scores speculators on responses written by the target alone, without running
-speculative decoding (Zhao and Cai, arXiv 2610.10411, Section 3.4): min(1, q / p)
-per response token gives the expected number of draft rounds, counted as in vLLM.
-Needs one GPU; the first use also needs vLLM.
+Scores a speculator on responses written by the target alone, without running
+speculative decoding (Zhao and Cai, arXiv 2610.10411, Section 3.4). For each
+response token, min(1, q / p) is the probability that it came from an accepted
+draft; from these, the script computes the expected number of draft rounds and
+the acceptance length, counted as in vLLM.
+The target runs only in vLLM (--tensor-parallel-size GPUs): it writes the
+responses, then one prefill per response saves its hidden states, as
+scripts/launch_vllm.py does for training data. The speculator runs on one GPU.
 
 First use: the target writes one response per prompt, then they are scored.
 Prompt files are JSONL with a "prompt" string or a "messages" list per row.
---responses receives one JSONL file per prompt file. The optional
---target-hidden-states-and-prob-cache receives, per response, the target's hidden
-states at the layers the speculator reads (about 26 KB per response token for
-Qwen3-4B) and the target probability of each response token (4 bytes per token).
+--responses receives one JSONL file per prompt file. --target-hidden-states
+receives, per response, the target's hidden states at the layers the speculator
+reads and at the last layer, from which p is computed with the target's final
+norm and LM head (about 31 KB per token for Qwen3-4B and a speculator that reads
+5 layers).
 
     python scripts/evaluate/evaluate_mal.py \
         --model Qwen/Qwen3-4B \
@@ -19,20 +24,19 @@ Qwen3-4B) and the target probability of each response token (4 bytes per token).
         --prompts PATH-TO-PROMPTS/*.jsonl \
         --extra-inputs '{"temperature":0.6,"top_p":0.95,"top_k":20}' \
         --responses PATH-TO-RESPONSES \
-        --target-hidden-states-and-prob-cache PATH-TO-CACHE \
+        --target-hidden-states PATH-TO-HIDDEN-STATES \
         --output-artifact-dir PATH-TO-OUTPUT
 
 Subsequent uses: score another speculator on saved responses (from a first use,
 or other files in the same format). Each response's recorded sampling settings
-are used. Responses with an entry in --target-hidden-states-and-prob-cache skip
-the target model; without the flag, or for responses not yet cached, the target
-runs (and, with the flag, its outputs are cached).
+are used. Responses whose hidden states are in --target-hidden-states skip the
+target; the others are extracted first (by default into the output directory).
 
     python scripts/evaluate/evaluate_mal.py \
         --model Qwen/Qwen3-4B \
         --speculator PATH-TO-SPECULATOR \
         --responses PATH-TO-RESPONSES \
-        --target-hidden-states-and-prob-cache PATH-TO-CACHE \
+        --target-hidden-states PATH-TO-HIDDEN-STATES \
         --output-artifact-dir PATH-TO-OUTPUT
 
 Results: acceptance.csv (the columns of scripts/evaluate/evaluate.py) and
@@ -43,7 +47,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import functools
+import fcntl
 import gc
 import hashlib
 import json
@@ -51,6 +55,7 @@ import logging
 import os
 import shlex
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -58,7 +63,8 @@ from unittest import mock
 
 import numpy as np
 import torch
-from transformers import AutoModelForCausalLM
+from safetensors.torch import load_file
+from transformers import AutoConfig
 
 from speculators import SpeculatorModel, SpeculatorModelConfig, provenance
 
@@ -69,6 +75,13 @@ DTYPE = torch.bfloat16
 ANCHORS_PER_FORWARD = 512  # round starts per drafter forward
 SELECT_ANCHORS = "speculators.models.dflash.core.select_anchors"
 SAMPLING_KEYS = ("temperature", "top_p", "top_k")  # what p(x_t) depends on
+# Tokens per extraction batch: vLLM writes hidden states asynchronously from host
+# memory, so batches bound that memory (about 2 GB for Qwen3-4B).
+EXTRACT_TOKENS_PER_BATCH = 65536
+# vLLM copies each response's hidden states on the GPU before writing them (about
+# 1 GB for 32k tokens of Qwen3-4B), so extraction leaves 20% of GPU memory free.
+EXTRACT_GPU_MEMORY_UTILIZATION = 0.8
+WRITE_TIMEOUT_S = 600
 # Same generation defaults as scripts/evaluate/evaluate.py.
 DEFAULT_EXTRA_INPUTS = (
     '{"temperature":1,"chat_template_kwargs":{"enable_thinking":true},'
@@ -76,7 +89,9 @@ DEFAULT_EXTRA_INPUTS = (
 )
 
 
-def generate_responses(model: str, prompts: list[Path], out_dir: Path, extra: dict):
+def generate_responses(
+    model: str, prompts: list[Path], out_dir: Path, extra: dict, tp: int
+) -> None:
     """Write one target response per prompt to <out_dir>/<dataset>.jsonl.
 
     Prompt rows hold a "prompt" string or a "messages" list. Response rows use
@@ -93,7 +108,7 @@ def generate_responses(model: str, prompts: list[Path], out_dir: Path, extra: di
     }
     max_tokens = extra.get("max_completion_tokens", extra.get("max_tokens"))
     params = SamplingParams(**sampling, max_tokens=max_tokens, seed=extra.get("seed"))
-    llm = LLM(model)
+    llm = LLM(model, tensor_parallel_size=tp)
     for path in prompts:
         out = out_dir / f"{path.stem}.jsonl"
         if out.exists():
@@ -121,9 +136,100 @@ def generate_responses(model: str, prompts: list[Path], out_dir: Path, extra: di
                 }
                 handle.write(json.dumps(row) + "\n")
         logger.info("%s: wrote %d responses", out, len(rows))
-    del llm  # free the GPU for the target and speculators
+    del llm  # free the GPUs for the next step
     gc.collect()
     torch.cuda.empty_cache()
+
+
+def hidden_states_path(
+    cache: Path, model: str, layer_ids: list[int], row: dict
+) -> Path:
+    key = json.dumps([model, layer_ids, row["input_ids"]])
+    return cache / f"{hashlib.sha256(key.encode()).hexdigest()}.safetensors"
+
+
+def extract_hidden_states(
+    model: str, rows: list[dict], layer_ids: list[int], cache: Path, tp: int
+) -> None:
+    """Save the target's hidden states for each response not yet in *cache*.
+
+    Uses vLLM's extract_hidden_states method, as scripts/launch_vllm.py does for
+    training data: one prefill per response, saved as [tokens, layers, hidden].
+    """
+    # Identical responses share one file; extract each file once, since two
+    # requests writing one path in the same batch wait on each other's lock.
+    todo: dict[Path, dict] = {}
+    for row in rows:
+        path = hidden_states_path(cache, model, layer_ids, row)
+        if not path.exists():
+            todo.setdefault(path, row)
+    if not todo:
+        return
+    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    from vllm import LLM, SamplingParams, TokensPrompt  # noqa: PLC0415
+
+    aux = {"eagle_aux_hidden_state_layer_ids": layer_ids}
+    llm = LLM(
+        model,
+        tensor_parallel_size=tp,
+        gpu_memory_utilization=EXTRACT_GPU_MEMORY_UTILIZATION,
+        speculative_config={
+            "method": "extract_hidden_states",
+            "num_speculative_tokens": 1,
+            "draft_model_config": {"hf_config": aux},
+        },
+        kv_transfer_config={
+            "kv_connector": "ExampleHiddenStatesConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": {
+                "shared_storage_path": str(cache),
+                "allow_custom_save_path": True,
+            },
+        },
+    )
+    batch: list[tuple[Path, dict]] = []
+    for index, item in enumerate(todo.items()):
+        batch.append(item)
+        tokens = sum(len(r["input_ids"]) for _, r in batch)
+        if tokens < EXTRACT_TOKENS_PER_BATCH and index + 1 < len(todo):
+            continue
+        paths = [path for path, _ in batch]
+        prompts = [TokensPrompt(prompt_token_ids=r["input_ids"]) for _, r in batch]
+        params = [
+            SamplingParams(
+                max_tokens=1,
+                extra_args={"kv_transfer_params": {"hidden_states_path": str(path)}},
+            )
+            for path in paths
+        ]
+        llm.generate(prompts, params, use_tqdm=False)
+        for path in paths:  # wait for the writes before the next batch
+            wait_for_write(path)
+        batch = []
+    logger.info("saved hidden states of %d responses", len(todo))
+    del llm
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def wait_for_write(path: Path) -> None:
+    """Wait until vLLM's asynchronous write of *path* has finished."""
+    deadline = time.monotonic() + WRITE_TIMEOUT_S
+    with open(f"{path}.lock") as lock:
+        while True:  # vLLM holds LOCK_EX on the lock file while writing
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise SystemExit(f"vLLM did not finish writing {path}") from None
+                time.sleep(0.1)
+
+
+def read_hidden_states(path: Path) -> torch.Tensor:
+    """[tokens, layers, hidden] for one response."""
+    wait_for_write(path)
+    return load_file(path, device=DEVICE)["hidden_states"]
 
 
 def expected_rounds(accept: np.ndarray) -> np.ndarray:
@@ -177,47 +283,6 @@ def token_probs(logits, tokens, temperature, top_p, top_k) -> torch.Tensor:
     return (probs * (ids == tokens[:, None])).sum(-1)
 
 
-@functools.cache
-def load_target(name: str, layer_ids: tuple[int, ...]) -> tuple[Any, dict]:
-    """The target, with hooks that capture the hidden states drafters read.
-
-    Layer id i is the input of decoder layer i, as in vLLM's
-    ``eagle_aux_hidden_state_layer_ids``; the last id is the final norm's input.
-    """
-    model: Any = AutoModelForCausalLM.from_pretrained(name, dtype=DTYPE)
-    model = model.to(DEVICE).eval()
-    layers, captured = model.model.layers, {}
-    for i in layer_ids:
-        module = model.model.norm if i == len(layers) else layers[i]
-
-        def hook(_module, args, kwargs, i=i):
-            captured[i] = args[0] if args else kwargs["hidden_states"]
-
-        module.register_forward_pre_hook(hook, with_kwargs=True)
-    return model, captured
-
-
-@torch.no_grad()
-def target_outputs(row: dict, name: str, layer_ids: list[int], cache: Path | None):
-    """Hidden states per layer id and p(x_t) for one response, cached if asked."""
-    key = json.dumps([name, layer_ids, row["sampling"], row["input_ids"]])
-    path = cache / f"{hashlib.sha256(key.encode()).hexdigest()}.pt" if cache else None
-    if path and path.exists():
-        return torch.load(path, map_location=DEVICE)
-
-    model, captured = load_target(name, tuple(layer_ids))
-    input_ids = torch.tensor([row["input_ids"]], device=DEVICE)
-    final = model.model(input_ids=input_ids, use_cache=False).last_hidden_state[0]
-    start = row["prompt_len"]  # the state at position i predicts token i + 1
-    states, tokens = final[start - 1 : -1], input_ids[0, start:]
-    chunks = zip(states.split(2048), tokens.split(2048), strict=True)
-    probs = [token_probs(model.lm_head(h), x, **row["sampling"]) for h, x in chunks]
-    outputs = ({i: captured[i] for i in layer_ids}, torch.cat(probs))
-    if path:
-        torch.save(outputs, path)
-    return outputs
-
-
 class _Drafter:
     """A DFlash or DSpark checkpoint with a draft block at every round start."""
 
@@ -239,15 +304,17 @@ class _Drafter:
         self.model.block_size = self.first_slot + self.num_drafts
 
     @torch.no_grad()
-    def acceptance(self, hidden, row, p, methods) -> dict[str, np.ndarray]:
-        """min(1, q / p) per method; [n, j] is draft j of the round after n."""
+    def acceptance(self, features, row, p, methods) -> dict[str, np.ndarray]:
+        """min(1, q / p) per method; [n, j] is draft j of the round after n.
+
+        features: [tokens, layers * hidden], the target hidden states it reads.
+        """
         prompt_len = row["prompt_len"]
         num_tokens = len(row["input_ids"]) - prompt_len
         # Pad so the last blocks fit; the padding is after every anchor.
         pad = self.model.block_size
         ids = torch.tensor([row["input_ids"] + [0] * pad], device=DEVICE)
-        states = torch.cat([hidden[i] for i in self.layer_ids], dim=-1)
-        states = torch.nn.functional.pad(states, (0, 0, 0, pad))
+        states = torch.nn.functional.pad(features[None], (0, 0, 0, pad))
         drafts = torch.arange(self.num_drafts, device=DEVICE)
         temperature = row["sampling"]["temperature"]
         result = {m: np.zeros((num_tokens, len(drafts)), np.float32) for m in methods}
@@ -367,12 +434,24 @@ def save_eval_provenance(output_dir: Path) -> None:
         logger.warning("Failed to save eval_command.txt", exc_info=True)
 
 
-def score(row: dict, drafter: _Drafter, args: argparse.Namespace) -> dict:
-    """Expected rounds with >= k tokens, per draft method."""
-    hidden, p = target_outputs(
-        row, args.model, drafter.layer_ids, args.target_hidden_states_and_prob_cache
-    )
-    accept = drafter.acceptance(hidden, row, p, args.draft_sample_method)
+@torch.no_grad()
+def score(row: dict, drafter: _Drafter, path: Path, layer_ids, methods) -> dict:
+    """Expected rounds with >= k tokens, per draft method, for one response."""
+    states = read_hidden_states(path)
+    order = [layer_ids.index(i) for i in drafter.layer_ids]
+    features = states[:, order].flatten(1)
+    # p from the target's last layer, through its final norm and LM head.
+    start = row["prompt_len"]  # the state at position i predicts token i + 1
+    last, tokens = states[start - 1 : -1, -1], torch.tensor(row["input_ids"][start:])
+    model = drafter.model
+    probs = [
+        token_probs(
+            model.verifier_lm_head(model.verifier_norm(h)), x, **row["sampling"]
+        )
+        for h, x in zip(last.split(2048), tokens.to(DEVICE).split(2048), strict=True)
+    ]
+    p = torch.cat(probs)
+    accept = drafter.acceptance(features, row, p, methods)
     return {method: expected_rounds(a).tolist() for method, a in accept.items()}
 
 
@@ -392,12 +471,8 @@ def main(argv: list[str] | None = None) -> int:
     choices = ["greedy", "probabilistic"]
     add("--draft-sample-method", nargs="+", default=["greedy"], choices=choices)
     add("--num-speculative-tokens", type=int, help="default: the block size")
-    add(
-        "--target-hidden-states-and-prob-cache",
-        type=Path,
-        help="saves the target's hidden states and token probabilities per "
-        "response; reruns skip the target",
-    )
+    add("--target-hidden-states", type=Path, help="default: in the output dir")
+    add("--tensor-parallel-size", type=int, default=1, help="for the target in vLLM")
     add("--max-samples", type=int, help="first N responses of each file")
     args = parser.parse_args(argv)
     logging.basicConfig(format="%(asctime)s %(message)s")
@@ -406,35 +481,54 @@ def main(argv: list[str] | None = None) -> int:
     args.output_artifact_dir.mkdir(parents=True, exist_ok=False)
     save_eval_provenance(args.output_artifact_dir)
     given = json.loads(args.extra_inputs) if args.extra_inputs else None
+    tp = args.tensor_parallel_size
     if args.prompts:
         args.responses.mkdir(parents=True, exist_ok=True)
         extra = {**json.loads(DEFAULT_EXTRA_INPUTS), **(given or {})}
-        generate_responses(args.model, args.prompts, args.responses, extra)
+        generate_responses(args.model, args.prompts, args.responses, extra, tp)
         files = [args.responses / f"{path.stem}.jsonl" for path in args.prompts]
     else:  # regenerate-responses also writes *.errors.jsonl next to its output
         files = sorted(args.responses.glob("*.jsonl"))
         files = [path for path in files if not path.name.endswith(".errors.jsonl")]
     if not files:
         parser.error(f"no responses in {args.responses}; pass --prompts")
+    rows = {path: load_responses(path, args.max_samples, given) for path in files}
+
+    # The speculator's input layers, plus the target's last layer for p.
+    config = SpeculatorModelConfig.from_pretrained(args.speculator)
+    target_config = AutoConfig.from_pretrained(args.model)
+    num_layers = getattr(target_config, "text_config", target_config).num_hidden_layers
+    layer_ids = sorted({*config.aux_hidden_state_layer_ids, num_layers})
+    cache = (
+        args.target_hidden_states or args.output_artifact_dir / "target_hidden_states"
+    )
+    cache.mkdir(parents=True, exist_ok=True)
+    all_rows = [row for file_rows in rows.values() for row in file_rows]
+    extract_hidden_states(args.model, all_rows, layer_ids, cache, tp)
+    missing = [
+        r["id"]
+        for r in all_rows
+        if not hidden_states_path(cache, args.model, layer_ids, r).exists()
+    ]
+    if missing:
+        raise SystemExit(f"hidden states missing for {len(missing)} responses")
 
     methods = args.draft_sample_method
     drafter = _Drafter(args.speculator, args.num_speculative_tokens)
     if drafter.verifier != args.model:
         logger.warning("%s was trained for %s", drafter.name, drafter.verifier)
-    if args.target_hidden_states_and_prob_cache:
-        args.target_hidden_states_and_prob_cache.mkdir(parents=True, exist_ok=True)
-
     csv_rows = []
     with (args.output_artifact_dir / "per_response.jsonl").open("w") as handle:
-        for path in files:
+        for path, file_rows in rows.items():
             records = []
-            for row in load_responses(path, args.max_samples, given):
+            for row in file_rows:
+                states = hidden_states_path(cache, args.model, layer_ids, row)
                 record = {
                     "dataset": path.stem,
                     "id": row["id"],
                     "primary_id": row.get("primary_id", row["id"]),
                     "response_tokens": len(row["input_ids"]) - row["prompt_len"],
-                    "results": score(row, drafter, args),  # method -> rounds
+                    "results": score(row, drafter, states, layer_ids, methods),
                 }
                 handle.write(json.dumps(record) + "\n")
                 records.append(record)
