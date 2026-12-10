@@ -208,7 +208,7 @@ class DataArgs(_Group):
         json_schema_extra=_CLI_CHOICES,
     )
     total_seq_len: int = Field(
-        default=8192, description="Maximum training sequence length, in tokens."
+        default=8192, gt=0, description="Packed training sequence length in tokens."
     )
     train_data_ratio: float = Field(
         default=0.9,

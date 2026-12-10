@@ -32,8 +32,6 @@ __all__ = [
     "compute_metrics",
 ]
 
-_EPS = 1e-8
-
 
 def _masked_decayed_sum(
     elementwise: torch.Tensor,  # [1, T]
@@ -74,7 +72,6 @@ def compute_confidence_loss_and_metrics(
     )
     conf_sum = _masked_decayed_sum(bce, loss_mask, pos_idx, confidence_decay_fn)
     token_count = loss_mask.count_nonzero()
-    conf_loss = conf_sum / (token_count.to(conf_sum.dtype) + _EPS)
 
     with torch.no_grad():
         mask_f = loss_mask.to(accept_rate.dtype)
@@ -98,7 +95,7 @@ def compute_confidence_loss_and_metrics(
             (conf_prefix - accept_prefix) * draft_mask
         ).sum()
         metrics["confidence_cumprod_bias_total"] = token_count
-    return conf_loss, metrics
+    return conf_sum, metrics
 
 
 def compute_metrics(
@@ -146,7 +143,6 @@ def compute_metrics(
     metrics, accept_prefix, draft_mask = compute_analytical_block_acceptance(
         accept_rate, loss_mask, block_size, sample_from_anchor
     )
-    loss_sum = out.loss_sum
     if confidence_logits is not None:
         conf_loss, confidence_metrics = compute_confidence_loss_and_metrics(
             confidence_logits,
@@ -160,14 +156,11 @@ def compute_metrics(
             sample_from_anchor,
         )
         loss = loss + confidence_head_alpha * conf_loss
-        loss_sum = (
-            loss_sum + confidence_head_alpha * confidence_metrics["confidence_loss_sum"]
-        )
         metrics.update(confidence_metrics)
 
     metrics.update(
         compute_base_metrics(
-            loss_sum,
+            loss.detach(),
             out.term_loss_sums,
             out.token_count,
             out.pred_ids == out.target_ids,

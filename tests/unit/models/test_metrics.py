@@ -547,15 +547,9 @@ def test_masked_loss_reporting_stats(mask):
     expected_sum = 20.0 if mask.any() else 0.0
     assert result.token_count.dtype == torch.int64
     assert result.token_count.item() == mask.sum().item()
-    assert result.loss_sum.item() == expected_sum
-    assert not result.loss_sum.requires_grad
-    assert result.loss.item() == pytest.approx(
-        expected_sum / (mask.sum().item() + 1e-5)
-    )
+    assert result.loss.item() == expected_sum
     result.loss.backward()
-    torch.testing.assert_close(
-        logits.grad, mask * (positions + 1) / (mask.sum() + 1e-5)
-    )
+    torch.testing.assert_close(logits.grad, (mask * (positions + 1)).float())
 
     compound = losses.compound_loss(
         logits,
@@ -566,8 +560,7 @@ def test_masked_loss_reporting_stats(mask):
         decay,
     )
     assert compound.token_count.item() == result.token_count.item()
-    assert compound.loss_sum.item() == 2.5 * expected_sum
-    assert not compound.loss_sum.requires_grad
+    assert compound.loss.item() == 2.5 * expected_sum
     assert {k: v.item() for k, v in compound.term_loss_sums.items()} == {
         "first_loss": expected_sum,
         "second_loss": expected_sum,

@@ -518,7 +518,7 @@ def test_accumulation_resume_matches_large_batch_update(
             self.forwards += 1
             return (
                 None,
-                (self.weight * (x / 10)).square().mean(),
+                (self.weight * (x / 10)).square().sum(),
                 {
                     "accuracy_sum": x.sum(),
                     "accuracy_total": x.square().sum(),
@@ -550,6 +550,7 @@ def test_accumulation_resume_matches_large_batch_update(
         save_path="unused",
         gradient_accumulation_steps=accum,
         log_freq=1,
+        total_seq_len=2,
         hidden_states_dtype=torch.bfloat16,
     )
 

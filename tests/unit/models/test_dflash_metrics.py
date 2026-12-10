@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from speculators.losses import dflash_loss_decay, loss_function, resolve_loss_config
-from speculators.losses.eager import ce_loss
+from speculators.losses.eager import ce_loss, kl_div_loss
 from speculators.models.dflash.metrics import compute_metrics as _compute_metrics
 from speculators.models.metrics import compute_accuracy_multi_step
 
@@ -302,24 +302,18 @@ class TestComputeMetrics:
             assert f"position_{i}_acc_sum" in metrics
             assert f"position_{i}_acc_total" in metrics
 
-    def test_loss_matches_loss_function(self):
+    def test_loss_matches_masked_sum(self):
         B, T, V = 1, 8, 10
         logits = torch.randn(B, T, V)
         targets = _ids_to_logits(torch.randint(0, V, (B, T)), V)
-        loss_mask = torch.ones(B, T)
+        loss_mask = torch.tensor([[True, False, True, True, True, True, False, True]])
         loss, metrics = compute_metrics(logits, targets, loss_mask, block_size=4)
         pos_idx = torch.arange(T).unsqueeze(0) % 4
-        expected_loss = loss_function(
-            logits,
-            targets,
-            loss_mask,
-            pos_idx,
-            loss_fn=ce_loss,
-            decay_fn=partial(dflash_loss_decay, gamma=4.0),
-        )
-        assert torch.isclose(loss, expected_loss)
-        assert metrics["loss_total"].item() == T
-        assert torch.isclose(metrics["loss_sum"] / metrics["loss_total"], expected_loss)
+        weights = dflash_loss_decay(pos_idx, gamma=4.0)
+        expected_sum = (kl_div_loss(logits, targets) * loss_mask * weights).sum()
+        torch.testing.assert_close(loss, expected_sum)
+        torch.testing.assert_close(metrics["loss_sum"], expected_sum)
+        assert metrics["loss_total"].item() == loss_mask.count_nonzero().item()
 
     def test_counts_match_compute_accuracy(self):
         B, T, V = 1, 8, 10

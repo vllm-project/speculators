@@ -114,7 +114,7 @@ def compute_metrics(
     )
 
     s_metrics = {}
-    s_metrics[f"loss_{ttt_step}_sum"] = out.loss_sum
+    s_metrics[f"loss_{ttt_step}_sum"] = out.loss.detach()
     s_metrics[f"loss_{ttt_step}_total"] = out.token_count
     for term_name, term_val in out.term_loss_sums.items():
         s_metrics[f"{term_name}_{ttt_step}_sum"] = term_val
