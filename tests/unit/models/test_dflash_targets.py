@@ -15,8 +15,8 @@ def _tiny_model(sample_from_anchor: bool) -> DFlashDraftModel:
         num_key_value_heads=1,
         head_dim=8,
         vocab_size=64,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    tl_config._attn_implementation = "eager"
     config = DFlashSpeculatorConfig(
         transformer_layer_config=tl_config,
         draft_vocab_size=64,

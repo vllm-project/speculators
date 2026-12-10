@@ -133,6 +133,7 @@ Or by importing the package in Python:
 
 ```python
 import speculators
+
 print(speculators.__version__)
 ```
 

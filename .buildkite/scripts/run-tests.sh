@@ -62,10 +62,14 @@ if [[ "${TEST_TYPE}" =~ ^(smoke|e2e|regression|multi_gpu)$ ]]; then
     uv pip install --python "${VLLM_VENV_PYTHON}" setuptools
   fi
 
+  # Keep nvcc/cccl aligned with cu130 until vLLM bumps past humming-kernels 0.1.19 (vllm-project/vllm#72692)
+  CUDA_TOOLCHAIN_PIN="cuda-toolkit[cudart,cccl,nvcc,nvrtc]==13.0.*"
   if [ "${VLLM_VERSION:-}" = "latest" ]; then
-    UV_TORCH_BACKEND=cu130 uv pip install --python "${VLLM_VENV_PYTHON}" vllm
+    UV_TORCH_BACKEND=cu130 uv pip install --python "${VLLM_VENV_PYTHON}" vllm \
+      "${CUDA_TOOLCHAIN_PIN}"
   else
     UV_TORCH_BACKEND=cu130 uv pip install --python "${VLLM_VENV_PYTHON}" vllm \
+      "${CUDA_TOOLCHAIN_PIN}" \
       --extra-index-url https://wheels.vllm.ai/nightly/cu130
   fi
 

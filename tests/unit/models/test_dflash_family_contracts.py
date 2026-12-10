@@ -61,7 +61,6 @@ def make_contract_model(recipe, sample_from_anchor):
             num_key_value_heads=1,
             head_dim=8,
             vocab_size=32,
-            _attn_implementation="eager",  # type: ignore[call-arg]
         ),
         draft_vocab_size=32,
         block_size=4,
@@ -76,6 +75,12 @@ def make_contract_model(recipe, sample_from_anchor):
         ),
         **extra,
     )
+    # transformers 5.x silently drops `_attn_implementation` as a constructor
+    # kwarg, so the backbone would default to simple_flex_attention.
+    # FlexAttention rejects backward on CPU, and this contract records
+    # gradients from a CPU forward; pin eager attention explicitly after
+    # construction so the grad-enabled forward runs on CPU.
+    config.transformer_layer_config._attn_implementation = "eager"
     model = model_class(config).float()
     # Depend on tensor identity, not construction order or RNG consumption.
     with torch.no_grad():

@@ -40,7 +40,6 @@ def compute_metrics(
     """
     if loss_config is None:
         loss_config = _DEFAULT_LOSS_CONFIG
-    device = logits.device
 
     # TODO: batch size is always 1 for P-EAGLE; unsqueeze is only to match the
     # shared loss_function/compute_accuracy_multi_step shape contract
@@ -50,7 +49,7 @@ def compute_metrics(
     out = compound_loss(
         logits, targets, sampled_loss_mask, depth.unsqueeze(0), loss_config=loss_config
     )
-    loss, term_losses = out.loss, out.term_losses
+    loss = out.loss
 
     with torch.no_grad():
         pred_ids = torch.argmax(logits, dim=-1)
@@ -61,16 +60,15 @@ def compute_metrics(
             pred_ids, target_ids, sampled_loss_mask, depth.unsqueeze(0), num_depths
         )
 
-    ones = torch.tensor(1.0, device=device)
     metrics: dict[str, Any] = {
-        "loss_sum": loss.detach(),
-        "loss_total": ones,
+        "loss_sum": out.loss_sum,
+        "loss_total": out.token_count,
         "full_acc_sum": correct_per_pos.sum(),
         "full_acc_total": total_per_pos.sum(),
     }
-    for term_name, term_val in term_losses.items():
+    for term_name, term_val in out.term_loss_sums.items():
         metrics[f"{term_name}_sum"] = term_val
-        metrics[f"{term_name}_total"] = ones.clone()
+        metrics[f"{term_name}_total"] = out.token_count
     for d in range(num_depths):
         metrics[f"position_{d}_acc_sum"] = correct_per_pos[d]
         metrics[f"position_{d}_acc_total"] = total_per_pos[d]
