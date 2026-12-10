@@ -47,6 +47,18 @@ def _dspark_forward(loss_mask):
     return None, loss, metrics
 
 
+def _eagle3_forward(loss_mask):
+    # Like eagle3/core.py: a masked-mean loss and loss_total=1 for every batch.
+    loss = torch.tensor(1.5 if loss_mask.any() else 0.0)
+    return None, loss, {"loss_sum": loss.clone(), "loss_total": torch.ones(())}
+
+
+def _unpaired_forward(loss_mask):
+    # Like MTP's loss_step_{step}: a per-batch value with no _sum/_total pair.
+    value = torch.tensor(2.0 if loss_mask.any() else 0.0)
+    return None, value, {"loss_step_0": value}
+
+
 _model = _Model(_dspark_forward)
 
 
@@ -84,66 +96,66 @@ def _val_epoch(batches, model=_model, is_distributed=False):
     return inspect.unwrap(Trainer.val_epoch)(trainer, 0)
 
 
-def test_empty_batches_do_not_lower_validation_loss():
-    real_only = _val_epoch([_real_batch() for _ in range(4)])
+@pytest.mark.parametrize("forward", [_dspark_forward, _eagle3_forward])
+def test_empty_batches_do_not_lower_validation_loss(forward):
+    model = _Model(forward)
+    real_only = _val_epoch([_real_batch() for _ in range(4)], model=model)
     with_empty = _val_epoch(
-        [_real_batch() for _ in range(4)] + [_empty_batch() for _ in range(4)]
+        [_real_batch() for _ in range(4)] + [_empty_batch() for _ in range(4)],
+        model=model,
     )
 
     assert real_only["loss_epoch"] > 0
     assert with_empty["loss_epoch"] == pytest.approx(real_only["loss_epoch"])
 
 
-def test_validation_with_no_data_returns_none():
-    assert _val_epoch([_empty_batch() for _ in range(4)]) is None
+@pytest.mark.parametrize("forward", [_dspark_forward, _eagle3_forward])
+def test_validation_with_no_data_returns_none(forward):
+    batches = [_empty_batch() for _ in range(4)]
+    assert _val_epoch(batches, model=_Model(forward)) is None
 
 
 def test_unpaired_metric_is_averaged_over_non_empty_batches():
-    # MTP reports loss_step_{step} without a _sum/_total pair.
-    def forward(loss_mask):
-        value = torch.tensor(2.0 if loss_mask.any() else 0.0)
-        return None, value, {"loss_step_0": value}
-
-    metrics = _val_epoch([_real_batch(), _empty_batch()], model=_Model(forward))
+    metrics = _val_epoch(
+        [_real_batch(), _empty_batch()], model=_Model(_unpaired_forward)
+    )
 
     assert metrics["loss_step_0_epoch"] == pytest.approx(2.0)
 
 
+def _reduce_with_other_rank(monkeypatch, other_rank):
+    """Patch the cross-rank sum to add *other_rank*'s accumulated metrics."""
+    calls = []
+
+    def fake_reduce(metrics):
+        calls.append(dict(metrics))
+        other = other_rank(metrics)
+        return {k: v + other.get(k, torch.zeros_like(v)) for k, v in metrics.items()}
+
+    monkeypatch.setattr(trainer_module, "_all_reduce_metrics", fake_reduce)
+    return calls
+
+
+def _counted(n):
+    return {trainer_module._COUNTED_BATCHES_KEY: torch.tensor(n, dtype=torch.int64)}
+
+
 def test_no_data_on_every_rank_returns_none_on_each(monkeypatch):
     # The decision uses the reduced count, so every rank returns the same thing
-    # and nobody skips a collective. Simulate two ranks with no data each.
-    reduce_calls = []
-
-    def all_reduce(tensor, op):
-        reduce_calls.append(tensor.clone())
-        tensor.mul_(2)
-
-    monkeypatch.setattr(trainer_module.dist, "all_reduce", all_reduce)
-    monkeypatch.setattr(trainer_module.dist, "get_world_size", lambda: 2)
+    # and nobody skips the collective. The other rank also had no data.
+    calls = _reduce_with_other_rank(monkeypatch, dict)
     model = _Model(_dspark_forward)
 
     assert _val_epoch([_empty_batch()], model=model, is_distributed=True) is None
     # This rank still ran the forward and joined the reduction.
     assert model.calls == 1
-    assert len(reduce_calls) == 1
+    assert len(calls) == 1
 
 
 def test_other_rank_data_is_counted_when_this_rank_is_empty(monkeypatch):
-    # This rank has only empty batches; the other rank contributed one real
-    # batch, so the reduced count is 1 and metrics are returned.
-    real_metrics = _dspark_forward(_real_batch()["loss_mask"])[2]
-
-    def all_reduce(tensor, op):
-        # Add the other rank's contribution: its real-batch metrics, count 1.
-        keys = [*real_metrics, trainer_module._COUNTED_BATCHES_KEY]
-        other = torch.stack(
-            [real_metrics[k].float().reshape(()) for k in keys[:-1]]
-            + [torch.tensor(1.0)]
-        )
-        tensor.add_(other)
-
-    monkeypatch.setattr(trainer_module.dist, "all_reduce", all_reduce)
-    monkeypatch.setattr(trainer_module.dist, "get_world_size", lambda: 2)
+    # This rank has only an empty batch; the other rank had one real batch.
+    other = {**_dspark_forward(_real_batch()["loss_mask"])[2], **_counted(1)}
+    _reduce_with_other_rank(monkeypatch, lambda _metrics: other)
 
     metrics = _val_epoch([_empty_batch()], is_distributed=True)
     expected = _val_epoch([_real_batch()])
@@ -154,18 +166,10 @@ def test_other_rank_data_is_counted_when_this_rank_is_empty(monkeypatch):
 def test_unpaired_metric_divides_by_global_non_empty_count(monkeypatch):
     # This rank: two real batches (2.0 each) and one empty. Other rank: one real
     # batch with value 8.0. Reduced: (2 + 2 + 8) / 3 non-empty batches = 4.0.
-    def forward(loss_mask):
-        value = torch.tensor(2.0 if loss_mask.any() else 0.0)
-        return None, value, {"loss_step_0": value}
-
-    def all_reduce(tensor, op):
-        # Keys are [loss_step_0, counted batches].
-        tensor.add_(torch.tensor([8.0, 1.0]))
-
-    monkeypatch.setattr(trainer_module.dist, "all_reduce", all_reduce)
-    monkeypatch.setattr(trainer_module.dist, "get_world_size", lambda: 2)
+    other = {"loss_step_0": torch.tensor(8.0), **_counted(1)}
+    _reduce_with_other_rank(monkeypatch, lambda _metrics: other)
 
     batches = [_real_batch(), _real_batch(), _empty_batch()]
-    metrics = _val_epoch(batches, model=_Model(forward), is_distributed=True)
+    metrics = _val_epoch(batches, model=_Model(_unpaired_forward), is_distributed=True)
 
     assert metrics["loss_step_0_epoch"] == pytest.approx(4.0)
