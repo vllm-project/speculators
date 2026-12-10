@@ -83,7 +83,7 @@ def test_setup_dataloader_forwards_pin_device_to_spawned_workers(
 
     worker_init_fn = pickle.loads(pickle.dumps(loader.worker_init_fn))  # noqa: S301
     assert worker_init_fn.func is dataloader._worker_init_fn
-    assert worker_init_fn.keywords == {"pin_device": pin_device}
+    assert worker_init_fn.keywords == {"pin_device": pin_device, "num_threads": 1}
 
 
 @pytest.mark.parametrize(

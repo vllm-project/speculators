@@ -22,12 +22,12 @@ import threading
 from typing import TYPE_CHECKING
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from speculators.train.data import BatchType, SpeculatorsDataset
+    from speculators.train.data import BatchType
 
 logger = logging.getLogger(__name__)
 
@@ -74,13 +74,14 @@ class SlotDataLoader(DataLoader):
     waiting for a free slot never blocks batches that other workers finished.
     """
 
-    def __init__(self, dataset: SpeculatorsDataset, pool: SlotPool, **loader_kwargs):
+    def __init__(self, dataset: Dataset, pool: SlotPool, **loader_kwargs):
         super().__init__(dataset, pin_memory=False, in_order=False, **loader_kwargs)
         self.pool = pool
         self._copied: queue.Queue = queue.Queue()
         threading.Thread(target=self._release_copied, daemon=True).start()
 
     def __iter__(self) -> Iterator[BatchType]:  # type: ignore[override]
+        self._release_unread()
         for batch in super().__iter__():
             slot = batch.pop(SLOT_KEY, None)
             if slot is None:  # e.g. an empty placeholder batch, nothing to release
@@ -94,6 +95,20 @@ class SlotDataLoader(DataLoader):
                 # after queueing this batch's copy to the device, so an event
                 # recorded now completes once the slot is no longer read.
                 self._copied.put((_record_event(), slot))
+
+    def _release_unread(self) -> None:
+        """Read the previous epoch to its end and release the slots of its batches.
+
+        A consumer that stops early (e.g. ``islice``) leaves batches in flight, and
+        persistent workers drop those when the next epoch starts, so their slots
+        would never return to the pool.
+        """
+        if self._iterator is None:
+            return
+        for batch in self._iterator:
+            slot = batch.get(SLOT_KEY)
+            if slot is not None:
+                self.pool.release(slot)
 
     def _release_copied(self) -> None:
         while True:

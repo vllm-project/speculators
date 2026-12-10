@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 BatchType = dict[str, Any]
 # Validation runs once per epoch, a few slots keep its loader busy.
 VAL_LOADER_SLOTS = 4
+# Packing a batch is one large copy per tensor: a few threads per worker make it
+# several times faster, and only the workers holding a slot pack at the same time.
+SLOT_PACK_THREADS = 4
 
 
 def _limit_worker_threads() -> None:
@@ -53,7 +56,11 @@ def _limit_worker_threads() -> None:
     os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 
-def _worker_init_fn(worker_id: int, pin_device: bool = True) -> None:  # noqa: ARG001
+def _worker_init_fn(
+    worker_id: int,  # noqa: ARG001
+    pin_device: bool = True,
+    num_threads: int = 1,
+) -> None:
     """Initialize a DataLoader worker.
 
     ``pin_device`` binds the worker to its rank's accelerator so backends that
@@ -61,7 +68,7 @@ def _worker_init_fn(worker_id: int, pin_device: bool = True) -> None:  # noqa: A
     Selecting a non-zero device creates a context (~0.5 GiB) in the worker, so
     backends that only load to CPU skip it.
     """
-    torch.set_num_threads(1)
+    torch.set_num_threads(num_threads)
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     if pin_device and torch.accelerator.is_available():
@@ -80,10 +87,10 @@ def _setup_dataloader(
     max_batches: int | None = None,
     seed: int = 0,
     pin_device: bool = True,
-    num_slots: int = 0,
+    slot_pool: SlotPool | None = None,
 ) -> DataLoader:
-    """Build the loader. ``num_slots > 0`` packs hidden states into that many
-    pinned shared-memory slots (CPU transfers with workers only), see
+    """Build the loader. With a ``slot_pool`` (the dataset's, needs workers),
+    batches arrive in its pinned shared-memory slots, see
     :mod:`speculators.train.slot_loader`."""
     batch_sampler = MultipackDistributedBatchSamplerV2(
         batch_max_length=total_seq_len,
@@ -94,6 +101,7 @@ def _setup_dataloader(
         max_batches=max_batches,
     )
     use_workers = num_workers > 0
+    num_threads = SLOT_PACK_THREADS if slot_pool else 1
     loader_kwargs: dict[str, Any] = {
         "batch_sampler": batch_sampler,
         "num_workers": num_workers,
@@ -102,26 +110,35 @@ def _setup_dataloader(
         "persistent_workers": use_workers,
         "multiprocessing_context": "spawn" if use_workers else None,
         "worker_init_fn": (
-            functools.partial(_worker_init_fn, pin_device=pin_device)
+            functools.partial(
+                _worker_init_fn, pin_device=pin_device, num_threads=num_threads
+            )
             if use_workers
             else None
         ),
     }
-    if num_slots > 0 and use_workers and not pin_device:
-        dataset.slot_pool = SlotPool(
-            num_slots, _slot_shapes(dataset), dataset.hidden_states_dtype
-        )
-        return SlotDataLoader(dataset, dataset.slot_pool, **loader_kwargs)
+    if slot_pool:
+        return SlotDataLoader(dataset, slot_pool, **loader_kwargs)
     return DataLoader(dataset, pin_memory=True, **loader_kwargs)
 
 
-def _slot_shapes(dataset: SpeculatorsDataset) -> dict[str, tuple[int, ...]]:
-    """Shapes of the per-batch hidden-state tensors built by ``_build_sample``."""
-    width = dataset.num_target_layers * dataset.hidden_size
-    return {
-        "hidden_states": (dataset.max_len, width),
-        "verifier_last_hidden_states": (dataset.max_len, dataset.hidden_size),
+def _slot_pool(
+    num_slots: int,
+    num_workers: int,
+    max_len: int,
+    hidden_size: int,
+    num_target_layers: int,
+    dtype: torch.dtype,
+) -> SlotPool | None:
+    """Slots for the per-batch hidden-state tensors built by ``_build_sample``.
+    Workers pack into them, so there are none without workers."""
+    if num_slots == 0 or num_workers == 0:
+        return None
+    shapes: dict[str, tuple[int, ...]] = {
+        "hidden_states": (max_len, num_target_layers * hidden_size),
+        "verifier_last_hidden_states": (max_len, hidden_size),
     }
+    return SlotPool(num_slots, shapes, dtype)
 
 
 def create_train_val_loaders(
@@ -146,7 +163,7 @@ def create_train_val_loaders(
     max_train_batches: int | None = None,
     seed: int = 0,
     max_transfer_workers: int = 1,
-    loader_slots: int = 0,
+    loader_slots: int = 4,
 ) -> tuple[DataLoader, DataLoader]:
     """Create training and validation DataLoaders.
 
@@ -197,6 +214,16 @@ def create_train_val_loaders(
             on_missing=on_missing,
         )
 
+    make_slot_pool = functools.partial(
+        _slot_pool,
+        num_workers=num_workers,
+        max_len=total_seq_len,
+        hidden_size=hidden_size,
+        num_target_layers=num_target_layers,
+        dtype=hidden_states_dtype,
+    )
+    train_pool = make_slot_pool(loader_slots)
+    val_pool = make_slot_pool(min(loader_slots, VAL_LOADER_SLOTS))
     train_dataset = SpeculatorsDataset(
         records=train_records,
         max_len=total_seq_len,
@@ -205,6 +232,7 @@ def create_train_val_loaders(
         hidden_states_dtype=hidden_states_dtype,
         num_target_layers=num_target_layers,
         preprocess=preprocess,
+        slot_pool=train_pool,
     )
     val_dataset = SpeculatorsDataset(
         records=val_records,
@@ -214,6 +242,7 @@ def create_train_val_loaders(
         hidden_states_dtype=hidden_states_dtype,
         num_target_layers=num_target_layers,
         preprocess=preprocess,
+        slot_pool=val_pool,
     )
 
     # FileTransfer workers load hidden states to CPU only.
@@ -226,7 +255,7 @@ def create_train_val_loaders(
         max_batches=max_train_batches,
         seed=seed,
         pin_device=pin_device,
-        num_slots=loader_slots,
+        slot_pool=train_pool,
     )
     val_loader = _setup_dataloader(
         val_dataset,
@@ -234,7 +263,7 @@ def create_train_val_loaders(
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
         pin_device=pin_device,
-        num_slots=min(loader_slots, VAL_LOADER_SLOTS),
+        slot_pool=val_pool,
     )
 
     return train_loader, val_loader

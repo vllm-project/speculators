@@ -165,6 +165,37 @@ def test_pad_samples_casts_hidden_states_dtype():
     assert collated["input_ids"].dtype == torch.long
 
 
+def test_pad_samples_into_out_buffers_matches_new_tensors():
+    """Writing into ``out_buffers`` gives the same values as new tensors."""
+    max_len = 8
+    hidden = 4
+    batch = [
+        {
+            "hidden_states": torch.randn(seq_len, 2 * hidden),
+            "verifier_last_hidden_states": torch.randn(seq_len, hidden),
+            "input_ids": torch.randint(0, 100, (seq_len,)),
+            "lengths": torch.tensor([seq_len]),
+        }
+        for seq_len in (3, 4)
+    ]
+    expected = _pad_samples(batch, max_len, torch.bfloat16)
+    # Stale rows in the buffers must not leak into the padding.
+    buffers = {
+        "hidden_states": torch.ones(max_len, 2 * hidden, dtype=torch.bfloat16),
+        "verifier_last_hidden_states": torch.ones(
+            max_len, hidden, dtype=torch.bfloat16
+        ),
+    }
+
+    collated = _pad_samples(batch, max_len, torch.bfloat16, buffers)
+
+    assert set(collated) == set(expected) - set(buffers)
+    for key, buffer in buffers.items():
+        assert torch.equal(buffer, expected[key][0])
+    for key in collated:
+        assert torch.equal(collated[key], expected[key])
+
+
 def test_pad_samples_length_truncation():
     """Test that lengths are truncated when they exceed max_len."""
     max_len = 11

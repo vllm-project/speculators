@@ -109,6 +109,7 @@ class SpeculatorsDataset(Dataset):
         hidden_states_dtype=torch.bfloat16,
         num_target_layers: int = 3,
         preprocess: Callable[[BatchType], BatchType] | None = None,
+        slot_pool: SlotPool | None = None,
     ):
         self.max_len = max_len
         self.hidden_size = hidden_size
@@ -118,8 +119,8 @@ class SpeculatorsDataset(Dataset):
         self.records = records
         self.hidden_states = hidden_states
         self.approx_lengths = records.approx_lengths
-        # Set by the dataloader setup to pack hidden states into pinned slots.
-        self.slot_pool: SlotPool | None = None
+        # Batches pack their hidden states into a slot of this pool, if given.
+        self.slot_pool = slot_pool
 
     def __len__(self) -> int:
         return len(self.records)
@@ -210,9 +211,12 @@ class SpeculatorsDataset(Dataset):
                 valid_samples.append(item)
 
         if valid_samples:
-            pool = self.slot_pool
-            slot = pool.acquire() if pool else None
-            buffers = pool.buffers(slot) if pool and slot is not None else None
+            if self.slot_pool is None:
+                slot = None
+                buffers = None
+            else:
+                slot = self.slot_pool.acquire()
+                buffers = self.slot_pool.buffers(slot)
             batch = _pad_samples(
                 valid_samples, self.max_len, self.hidden_states_dtype, buffers
             )
@@ -255,9 +259,8 @@ def _pad_samples(
 ) -> BatchType:
     """Copy samples into one fixed-length, padded batch.
 
-    Keys in ``out_buffers`` are packed into those preallocated ``[max_len, ...]``
-    buffers (a :class:`~speculators.train.slot_loader.SlotPool` slot) instead of a
-    new tensor, and are left out of the returned batch.
+    Keys in ``out_buffers`` are written into those ``[max_len, ...]`` buffers
+    instead of a new tensor, and are left out of the returned batch.
     """
     out_buffers = out_buffers or {}
     collated_data: BatchType = {}
