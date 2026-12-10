@@ -19,15 +19,15 @@ steps:
 
         plugins:
           - kubernetes:
+              metadata:
+                labels:
+                  kueue.x-k8s.io/queue-name: batch
               podSpec:
                 serviceAccountName: buildkite-anyuid
                 securityContext:
                   fsGroup: 0
                   runAsUser: 0
                   runAsGroup: 0
-                nodeSelector:
-                  vllm.ci/gpu-pool: upstream-ci-h100
-
                 containers:
                   - name: tests
                     image: buildkite/agent:3-ubuntu
@@ -91,15 +91,15 @@ steps:
 
         plugins:
           - kubernetes:
+              metadata:
+                labels:
+                  kueue.x-k8s.io/queue-name: batch
               podSpec:
                 serviceAccountName: buildkite-anyuid
                 securityContext:
                   fsGroup: 0
                   runAsUser: 0
                   runAsGroup: 0
-                nodeSelector:
-                  vllm.ci/gpu-pool: upstream-ci-h100
-
                 containers:
                   - name: tests
                     image: buildkite/agent:3-ubuntu
