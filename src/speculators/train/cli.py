@@ -55,6 +55,10 @@ DRAFT_ARCH_CONFIGS: dict[str, type] = {
 }
 MROPE_INVERSE_TOLERANCE = 1e-6
 
+# Speculator types that finetune the verifier's native MTP head instead of
+# synthesizing a standalone draft decoder. They share the MTP data/weight path.
+MTP_FAMILY: frozenset[str] = frozenset({"mtp", "hsm_hsgd"})
+
 
 def set_seed(seed: int, deterministic: bool = False):
     """Set random seeds for reproducibility."""
@@ -570,7 +574,7 @@ def build_draft_model(
             verifier=args.verifier_name_or_path,
         )
 
-    if args.speculator_type == "mtp":
+    if args.speculator_type in MTP_FAMILY:
         # MTP uses the verifier's own decoder config as the draft
         # transformer_layer_config and extracts the native MTP head weights from
         # the verifier; the decoder-shaping flags and --draft-config do not apply,
@@ -668,7 +672,7 @@ def main(cfg: TrainConfig):  # noqa: C901
 
     hidden_states_dtype = getattr(torch, args.hidden_states_dtype)
 
-    if args.speculator_type == "mtp":
+    if args.speculator_type in MTP_FAMILY:
         # MTP reuses the verifier's own decoder as the draft and extracts the
         # native MTP head weights from the verifier, so there are no vocab
         # mappings or draft mask token to resolve from the CLI. This works both
@@ -680,9 +684,9 @@ def main(cfg: TrainConfig):  # noqa: C901
     else:
         d2t, t2d, draft_vocab_size = parse_vocab_mappings(args)
 
-        if args.full_attention_indices and args.speculator_type == "mtp":
+        if args.full_attention_indices and args.speculator_type in MTP_FAMILY:
             raise ValueError(
-                "--full-attention-indices is not supported for mtp draft models."
+                "--full-attention-indices is not supported for MTP-family draft models."
             )
 
     registry = SpeculatorModel.registry
@@ -699,7 +703,7 @@ def main(cfg: TrainConfig):  # noqa: C901
     # Get target layer IDs from the model (resolved at model level)
     num_target_layers = len(draft_model.target_layer_ids)  # type: ignore[arg-type]
 
-    if args.speculator_type == "mtp":
+    if args.speculator_type in MTP_FAMILY:
         args.num_speculative_steps = draft_model.config.num_speculative_steps
 
     # Dry-run: persist an initialized checkpoint and exit before training so the
@@ -730,6 +734,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         "eagle3": shift_batch,
         "peagle": shift_batch,
         "mtp": shift_batch_mtp,
+        "hsm_hsgd": shift_batch_mtp,
     }
     preprocess = preprocess_fns.get(args.speculator_type)
 

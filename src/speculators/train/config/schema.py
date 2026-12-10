@@ -644,6 +644,27 @@ class MTPArgs(_Group):
         description="Exponential decay factor for MTP step weights; higher weights "
         "earlier prediction steps more. Only used with MTP.",
     )
+    hsm_strategy: str = Field(
+        default="uniform",
+        description="Hidden State Mixing strategy for hsm_hsgd: 'uniform' (default) "
+        "samples depth-aligned hidden states per token, 'off' disables mixing. "
+        "Only used with hsm_hsgd.",
+    )
+    hsgd_hidden_detach_prob: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=1.0,
+        description="HSGD Bernoulli probability of detaching the hidden-state input "
+        "between MTP steps (paper default 0.3). Only used with hsm_hsgd.",
+    )
+    hsgd_embed_detach_prob: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=1.0,
+        description="HSGD Bernoulli probability of detaching the token-embedding "
+        "input (paper default 0.3). Inert with frozen MTP embeddings. Only used with "
+        "hsm_hsgd.",
+    )
 
 
 # Group attribute name -> group model. Order defines both the flatten() key order
@@ -759,7 +780,7 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp, hsm_hsgd).",
     )
     dry_run: bool = Field(
         default=False,

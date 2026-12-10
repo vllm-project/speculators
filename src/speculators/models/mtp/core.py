@@ -293,6 +293,7 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         loss_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         step_weights: list[float] | None = None,
+        augmenter: Any | None = None,
         **kwargs: Any,  # noqa: ARG002
     ) -> tuple:
         """Multi-step MTP training forward, matching vLLM's MTP proposer.
@@ -317,6 +318,11 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         :param position_ids: Optional [1, seq_len]; Qwen3.5 also accepts the
             MRoPE layout [3, 1, seq_len].
         :param step_weights: Per-step loss weights (None = uniform).
+        :param augmenter: Optional training-only hook exposing
+            ``hidden_input(step, hidden_bank, doc)`` and
+            ``token_embeddings(step, embeddings)``. Subclasses such as HSM/HSGD use
+            it to mix depth-aligned hidden states and stochastically detach gradient
+            paths without changing inference. ``None`` keeps standard MTP behavior.
         :return: ``(draft_tokens, loss, metrics)``. ``draft_tokens[k]`` holds the
             step-k greedy predictions at the supervised positions only.
         """
@@ -389,14 +395,22 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         anchors: torch.Tensor | None = None
         run_correct: torch.Tensor | None = None
         current_hidden = self.verifier_norm(hidden_states)
+        # Depth-aligned hidden states: hidden_bank[r] predicts the same targets as
+        # the r-th draft depth. HSM samples across them; standard MTP ignores it.
+        hidden_bank: list[torch.Tensor] = [current_hidden]
         for step in range(effective_steps):
+            step_hidden = current_hidden
+            token_embeddings = self.embed_tokens(_shift_left(input_ids, step + 1, 0))
+            if augmenter is not None:
+                step_hidden = augmenter.hidden_input(step, hidden_bank, doc)
+                token_embeddings = augmenter.token_embeddings(step, token_embeddings)
             cache = _TTTCache(kv_k, kv_v)
             mtp_output = layer(
-                hidden_states=current_hidden,
-                token_embeddings=self.embed_tokens(_shift_left(input_ids, step + 1, 0)),
+                hidden_states=step_hidden,
+                token_embeddings=token_embeddings,
                 attention_mask=attn_mask,
                 position_ids=text_pos + step,
-                position_embeddings=self.rotary_emb(current_hidden, rotary_pos + step),
+                position_embeddings=self.rotary_emb(step_hidden, rotary_pos + step),
                 past_key_values=cache,
             )
             kv_k = [*kv_k, cache.new_k]
@@ -434,6 +448,8 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
                 metrics[f"step_{step + 1}_acc_total"] = step_mask.sum()
 
             current_hidden = mtp_output
+            if augmenter is not None:
+                hidden_bank.append(mtp_output)
             attn_mask = self._extend_attn_mask(attn_mask, total_len)
 
         metrics["loss_sum"] = total_loss.detach().clone()
