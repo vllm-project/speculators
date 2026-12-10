@@ -131,7 +131,10 @@ def _assert_matches(
 @pytest.mark.parametrize("names", TERM_SETS, ids=["+".join(n) for n in TERM_SETS])
 @pytest.mark.parametrize("vocab", [1000, 151936])
 def test_matches_materialized_fused_fp32(names, vocab):
-    h, w, t = _inputs(300, 64, vocab, torch.float32, DEVICE, seed=4)
+    # CPU inputs: CUDA's randn of a large tensor depends on the GPU's SM count.
+    h, w, t = (
+        x.to(DEVICE) for x in _inputs(300, 64, vocab, torch.float32, "cpu", seed=4)
+    )
     out, grad = _run(
         lambda x: fl.fused_linear_compound(
             x, w, t, names, metric_terms=("tv",), chunk_rows=128
@@ -144,11 +147,18 @@ def test_matches_materialized_fused_fp32(names, vocab):
         h,
         names,
     )
+    rows = torch.ones(h.shape[0], dtype=torch.bool, device=DEVICE)
+    if "tv" in names:
+        # A tie (dp == tp within fp32 rounding) at a non-negligible dp flips the
+        # row's TV gradient; compare it only on rows without one.
+        ldp, ltp = (h @ w.T).log_softmax(-1), t.log_softmax(-1)
+        rows = ~(((ldp - ltp).abs() < 1e-5) & (ldp.exp() > 1e-5)).any(-1)
+        assert rows.float().mean() > 0.9
     _assert_matches(
         out,
-        grad,
+        grad[rows],
         ref,
-        ref_grad,
+        ref_grad[rows],
         names,
         rtol=1e-4,
         atol=1e-5,
