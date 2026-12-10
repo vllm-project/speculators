@@ -36,7 +36,7 @@ def prepare_speedbench(dataset_type: str) -> Path:
     cache.mkdir(parents=True, exist_ok=True)
     script = cache / "prepare.py"
     if not script.is_file():
-        with urlopen(SPEEDBENCH_PREPARE_URL, timeout=60) as response:  # noqa: S310
+        with urlopen(SPEEDBENCH_PREPARE_URL, timeout=60) as response:
             script.write_bytes(response.read())
     with TemporaryDirectory(dir=cache) as temporary:
         subprocess.run(  # noqa: S603

@@ -168,7 +168,7 @@ def test_compound_loss_runs_one_kernel_pass(monkeypatch, weighting):
     leaf = logits.clone().requires_grad_(True)
     monkeypatch.setattr(fused._FusedLoss, "apply", counting_apply)
     out = compound_loss(leaf, targets, loss_mask, pos_idx, config, decay_fn=decay_fn)
-    total, term_losses = out.loss, out.term_losses
+    total, term_loss_sums = out.loss, out.term_loss_sums
     monkeypatch.undo()
     total.backward()
     assert calls == [fused._KL.value | fused._TV.value]
@@ -181,7 +181,7 @@ def test_compound_loss_runs_one_kernel_pass(monkeypatch, weighting):
     )
     ref_total.backward()  # type: ignore[union-attr]
     torch.testing.assert_close(total, ref_total, rtol=1e-5, atol=1e-6)
-    assert sorted(term_losses) == [f"{n}_loss" for n in sorted(config)]
+    assert sorted(term_loss_sums) == [f"{n}_loss" for n in sorted(config)]
     assert leaf.grad is not None
     assert ref_leaf.grad is not None
     atol = 1e-5 * float(ref_leaf.grad.abs().max())
@@ -262,7 +262,7 @@ def test_compound_loss_with_an_empty_config_is_zero():
     pos_idx = torch.zeros(1, 4, device=DEVICE, dtype=torch.long)
     out = compound_loss(logits, targets, loss_mask, pos_idx, {})
     assert float(out.loss) == 0.0
-    assert out.term_losses == {}
+    assert out.term_loss_sums == {}
 
 
 @dataclass

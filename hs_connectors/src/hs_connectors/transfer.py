@@ -22,7 +22,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def wait_for_lock(lock_path: str, timeout: float = 10.0, poll_interval: float = 0.1):
+DEFAULT_LOCK_TIMEOUT = 120.0
+
+
+def wait_for_lock(
+    lock_path: str,
+    timeout: float = DEFAULT_LOCK_TIMEOUT,
+    poll_interval: float = 0.1,
+):
     fd = os.open(lock_path, os.O_RDWR)
     try:
         deadline = time.monotonic() + timeout
@@ -33,7 +40,7 @@ def wait_for_lock(lock_path: str, timeout: float = 10.0, poll_interval: float = 
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
-                        f"Timed out waiting for lock: {lock_path}"
+                        f"Timed out after {timeout}s waiting for lock: {lock_path}"
                     ) from None
                 time.sleep(poll_interval)
     except BaseException:
@@ -365,7 +372,7 @@ class MooncakeBackend(HiddenStatesBackend):
         _add_argument_if_absent(
             parser,
             "--mooncake-protocol",
-            choices=["tcp", "rdma"],
+            choices=["tcp", "rdma", "ascend"],
             default="tcp",
             help="Mooncake transport protocol. Used with backend=mooncake.",
         )

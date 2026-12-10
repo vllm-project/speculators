@@ -126,8 +126,9 @@ def _compute_metrics(
     # The argmaxes come from the fused loss pass when the config is all fused.
     out = loss_fn(loss_mask, pos_idx, loss_config=loss_config, decay_fn=decay_fn)
     metrics = compute_base_metrics(
-        out.loss,
-        out.term_losses,
+        out.loss_sum,
+        out.term_loss_sums,
+        out.token_count,
         out.pred_ids == out.target_ids,
         loss_mask,
         block_size,

@@ -2,6 +2,7 @@
 
 import math
 
+import pytest
 import torch
 from safetensors import safe_open
 
@@ -163,21 +164,28 @@ class TestStepWeights:
 # ===== Short sequence truncation =====
 
 
-def test_short_sequence_fewer_steps(mtp_model, seed):
+@pytest.mark.parametrize("short_len", [2, 3])
+def test_short_sequence_fewer_steps(mtp_model, seed, short_len):
     num_steps = mtp_model.config.num_speculative_steps
     hidden_size = mtp_model.config.hidden_size
     vocab_size = mtp_model.config.vocab_size
-    short_len = 3
     input_ids = torch.randint(0, vocab_size, (BATCH, short_len))
     hidden_states = torch.randn(BATCH, short_len, hidden_size)
     with torch.no_grad():
-        draft_tokens, _, _ = mtp_model(
+        draft_tokens, _, metrics = mtp_model(
             input_ids=input_ids,
             hidden_states=hidden_states,
             document_ids=torch.zeros_like(input_ids),
         )
-    assert len(draft_tokens) < num_steps
-    assert len(draft_tokens) == 1
+    assert len(draft_tokens) == short_len - 2
+    for step in range(len(draft_tokens), num_steps):
+        assert metrics[f"loss_step_{step}"].is_floating_point()
+        assert metrics[f"loss_step_{step}"].item() == 0
+        for key in (f"accept_pos_{step + 1}", f"step_{step + 1}_acc"):
+            for suffix in ("sum", "total"):
+                value = metrics[f"{key}_{suffix}"]
+                assert value.dtype == torch.int64
+                assert value.item() == 0
 
 
 # ===== vLLM-aligned (TTT) forward =====
