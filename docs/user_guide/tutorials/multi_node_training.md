@@ -25,9 +25,9 @@ Both sides use `--hidden-states-backend <name>` to select the same backend.
 
 ### Built-in Backends
 
-| Backend        | Flag                                     | Transfer method                              | Use case                                                     |
-| -------------- | ---------------------------------------- | -------------------------------------------- | ------------------------------------------------------------ |
-| **Filesystem** | `--hidden-states-backend file` (default) | Safetensors files on a shared filesystem     | Single node, or multi-node with a shared NFS/Lustre mount    |
+| Backend        | Flag                                     | Transfer method                                       | Use case                                                     |
+| -------------- | ---------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------ |
+| **Filesystem** | `--hidden-states-backend file` (default) | Safetensors files on a shared filesystem              | Single node, or multi-node with a shared NFS/Lustre mount    |
 | **Mooncake**   | `--hidden-states-backend mooncake`       | Distributed key-value store over TCP, RDMA, or Ascend | Multi-node without shared storage; high-throughput streaming |
 
 ## Mooncake Backend
