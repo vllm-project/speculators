@@ -116,6 +116,18 @@ def has_no_final_norm(config) -> bool:
     return model_type is not None and model_type in NO_FINAL_NORM_MODEL_TYPES
 
 
+def resolve_aux_hidden_state(config) -> str | None:
+    """Return the vLLM ``aux_hidden_state`` tap mode required by the verifier.
+
+    Qwen4 verifiers have no trailing RMSNorm and vLLM defaults their aux tap to
+    ``"hc_mean"`` (pre-mixer stream average), so drafts trained against
+    ``"block_input"`` extraction must record ``aux_hidden_state="block_input"``
+    in the saved draft config for eval/serving parity. Non-Qwen4 verifiers
+    return ``None`` so their saved configs remain unchanged.
+    """
+    return "block_input" if has_no_final_norm(config) else None
+
+
 def resolve_verifier_norm_class(config) -> type:
     """The final-norm module class matching the verifier's convention.
 

@@ -463,36 +463,77 @@ def _save_vllm_provenance(
             _warn(f"could not save {artifact}: {exc}")
 
 
-def _build_train_cmd(args, vllm_args):
-    from transformers import AutoConfig  # noqa: PLC0415
+def _cfg_get(cfg: object, key: str) -> object:
+    if isinstance(cfg, dict):
+        return cfg.get(key)
+    return getattr(cfg, key, None)
 
-    config = AutoConfig.from_pretrained(
+
+def _extract_model_type_and_depth(config: object) -> tuple[str, int | None]:
+    outer_model_type = str(_cfg_get(config, "model_type") or "").lower()
+    text_config = _cfg_get(config, "text_config")
+    if text_config is not None:
+        model_type = (
+            str(_cfg_get(text_config, "model_type") or "").lower() or outer_model_type
+        )
+        # Looped Transformers configs expose logical depth separately.
+        raw_depth = (
+            _cfg_get(text_config, "total_num_hidden_layers")
+            or _cfg_get(text_config, "num_hidden_layers")
+            or _cfg_get(config, "total_num_hidden_layers")
+            or _cfg_get(config, "num_hidden_layers")
+        )
+    else:
+        model_type = outer_model_type
+        # Looped Transformers configs expose logical depth separately.
+        raw_depth = _cfg_get(config, "total_num_hidden_layers") or _cfg_get(
+            config, "num_hidden_layers"
+        )
+    if isinstance(raw_depth, bool) or not isinstance(raw_depth, int) or raw_depth <= 0:
+        return model_type, None
+    return model_type, raw_depth
+
+
+def _resolve_verifier_model_type_and_depth(
+    model: str, *, trust_remote_code: bool = False
+) -> tuple[str, int]:
+    """Resolve effective verifier ``model_type`` and logical layer capture depth.
+
+    Falls back to reading raw ``config.json`` via
+    ``PretrainedConfig.get_config_dict`` when ``AutoConfig.from_pretrained``
+    fails on an unrecognized ``model_type`` (for example ``qwen4_moe`` on older
+    transformers releases) or custom ``auto_map`` code.
+    """
+    from transformers import AutoConfig, PretrainedConfig  # noqa: PLC0415
+
+    try:
+        config: object = AutoConfig.from_pretrained(
+            model,
+            trust_remote_code=trust_remote_code,
+        )
+    except (KeyError, ValueError) as err:
+        try:
+            config, _ = PretrainedConfig.get_config_dict(model)
+        except (OSError, ValueError):
+            raise err from None
+        model_type, capture_depth = _extract_model_type_and_depth(config)
+        if capture_depth is None:
+            raise err from None
+        return model_type, capture_depth
+
+    model_type, capture_depth = _extract_model_type_and_depth(config)
+    if capture_depth is None:
+        raise ValueError(
+            f"Could not determine num_hidden_layers from config for {model!r}."
+        )
+    return model_type, capture_depth
+
+
+def _build_train_cmd(args, vllm_args):
+    model_type, capture_depth = _resolve_verifier_model_type_and_depth(
         args.model,
         trust_remote_code=args.trust_remote_code,
     )
-    outer_model_type = str(getattr(config, "model_type", "") or "").lower()
-    text_config = getattr(config, "text_config", None)
-    if isinstance(text_config, dict):
-        model_type = (
-            str(text_config.get("model_type", "") or "").lower() or outer_model_type
-        )
-        # Looped Transformers configs expose logical depth separately.
-        capture_depth = (
-            text_config.get("total_num_hidden_layers")
-            or text_config.get("num_hidden_layers")
-            or getattr(config, "total_num_hidden_layers", None)
-            or getattr(config, "num_hidden_layers", None)
-        )
-    else:
-        if text_config is not None:
-            config = text_config
-        model_type = (
-            str(getattr(config, "model_type", "") or "").lower() or outer_model_type
-        )
-        # Looped Transformers configs expose logical depth separately.
-        capture_depth = (
-            getattr(config, "total_num_hidden_layers", None) or config.num_hidden_layers
-        )
 
     if args.target_layer_ids:
         target_layer_ids = args.target_layer_ids

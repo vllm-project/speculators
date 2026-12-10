@@ -355,8 +355,8 @@ def test_no_final_norm_construction_across_draft_models(tmp_path):
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=8,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    tl_cfg._attn_implementation = "eager"
 
     def _spec_cfg(algorithm: str) -> SpeculatorsConfig:
         return SpeculatorsConfig(
@@ -456,8 +456,8 @@ def test_qwen4_no_final_norm_load_forward_and_roundtrip(
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=8,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    tl_cfg._attn_implementation = "eager"
     cfg = DFlash2SpeculatorConfig(
         transformer_layer_config=tl_cfg,
         draft_vocab_size=vocab_size,
@@ -508,10 +508,14 @@ def test_qwen4_no_final_norm_load_forward_and_roundtrip(
     )
     assert torch.isfinite(loss)
 
-    # save_pretrained -> from_pretrained round-trip preserves nn.Identity and
+    # save_pretrained -> from_pretrained round-trip preserves nn.Identity,
+    # persists aux_hidden_state='block_input' for vLLM eval parity, and
     # reloads verifier weights without warning.
     draft_dir = tmp_path / "draft"
     model.save_pretrained(draft_dir)
+    saved_cfg = json.loads((draft_dir / "config.json").read_text())
+    assert saved_cfg["aux_hidden_state"] == "block_input"
+    assert saved_cfg["transformer_layer_config"]["aux_hidden_state"] == "block_input"
     with warnings.catch_warnings(record=True) as reload_warnings:
         warnings.simplefilter("always")
         reloaded = cast(
@@ -520,6 +524,8 @@ def test_qwen4_no_final_norm_load_forward_and_roundtrip(
         )
     assert not [w for w in reload_warnings if issubclass(w.category, UserWarning)]
     assert type(reloaded.verifier_norm) is nn.Identity
+    assert reloaded.config.aux_hidden_state == "block_input"
+    assert not hasattr(reloaded.config.transformer_layer_config, "aux_hidden_state")
     assert torch.equal(reloaded.embed_tokens.weight, embed_w)
     assert torch.equal(reloaded.verifier_lm_head.weight, lm_head_w)
 
@@ -609,8 +615,8 @@ def test_qwen4_targets_match_hyper_connection_mixer_not_hc_mean(tmp_path):
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=8,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    tl_cfg._attn_implementation = "eager"
     cfg = DFlash2SpeculatorConfig(
         transformer_layer_config=tl_cfg,
         draft_vocab_size=vocab_size,
@@ -706,3 +712,100 @@ def test_recurrent_gemma_final_norm_loads_into_gemma_rmsnorm(tmp_path):
         rebuilt.load_verifier_weights()
     assert not [w for w in caught if issubclass(w.category, UserWarning)]
     assert torch.equal(rebuilt.verifier_norm.weight, final_norm_w)
+
+
+def test_aux_hidden_state_persisted_for_qwen4_and_omitted_for_other_verifiers(
+    tmp_path,
+):
+    """Qwen4 Eagle3/DFlash drafts persist aux_hidden_state='block_input' in
+    both top-level config.json and transformer_layer_config (for vLLM's
+    SpeculatorsConfig loader), while non-Qwen4 drafts omit it completely."""
+    qwen4_dir = tmp_path / "qwen4_verifier"
+    qwen4_dir.mkdir()
+    (qwen4_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_moe",
+                "text_config": {"model_type": "qwen4_moe_text"},
+            }
+        )
+    )
+    llama_dir = tmp_path / "llama_verifier"
+    llama_dir.mkdir()
+    (llama_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+
+    def _make_eagle3(verifier_path: str, **extra) -> Eagle3DraftModel:
+        tl = LlamaConfig(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+        )
+        tl._attn_implementation = "eager"
+        return Eagle3DraftModel(
+            Eagle3SpeculatorConfig(
+                transformer_layer_config=tl,
+                draft_vocab_size=64,
+                speculators_config=SpeculatorsConfig(
+                    algorithm="eagle3",
+                    proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+                    default_proposal_method="greedy",
+                    verifier=VerifierConfig(
+                        name_or_path=verifier_path, architectures=[]
+                    ),
+                ),
+                **extra,
+            )
+        )
+
+    # Qwen4 Eagle3 auto-sets and persists block_input.
+    qwen4_eagle3 = _make_eagle3(str(qwen4_dir))
+    assert qwen4_eagle3.config.aux_hidden_state == "block_input"
+    q4_out = tmp_path / "eagle3_qwen4"
+    qwen4_eagle3.config.save_pretrained(q4_out)
+    q4_json = json.loads((q4_out / "config.json").read_text())
+    assert q4_json["aux_hidden_state"] == "block_input"
+    assert q4_json["transformer_layer_config"]["aux_hidden_state"] == "block_input"
+
+    # Explicit user override is preserved (not clobbered).
+    qwen4_override = _make_eagle3(str(qwen4_dir), aux_hidden_state="hc_mean")
+    assert qwen4_override.config.aux_hidden_state == "hc_mean"
+
+    # Non-Qwen4 Eagle3 omits aux_hidden_state completely from saved config.json.
+    llama_eagle3 = _make_eagle3(str(llama_dir))
+    assert llama_eagle3.config.aux_hidden_state is None
+    assert "aux_hidden_state" not in llama_eagle3.config.to_dict()
+    llama_out = tmp_path / "eagle3_llama"
+    llama_eagle3.config.save_pretrained(llama_out)
+    llama_json = json.loads((llama_out / "config.json").read_text())
+    assert "aux_hidden_state" not in llama_json
+    assert "aux_hidden_state" not in llama_json["transformer_layer_config"]
+
+    # Reusing a Qwen4 decoder config on a non-Qwen4 draft must never leak
+    # aux_hidden_state into the saved config.json.
+    leaked_tl = LlamaConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+    )
+    leaked_tl.aux_hidden_state = "block_input"
+    llama_reused = Eagle3SpeculatorConfig(
+        transformer_layer_config=leaked_tl,
+        draft_vocab_size=64,
+        speculators_config=SpeculatorsConfig(
+            algorithm="eagle3",
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(name_or_path=str(llama_dir), architectures=[]),
+        ),
+    )
+    reused_out = tmp_path / "eagle3_llama_reused"
+    llama_reused.save_pretrained(reused_out)
+    reused_json = json.loads((reused_out / "config.json").read_text())
+    assert "aux_hidden_state" not in reused_json
+    assert "aux_hidden_state" not in reused_json["transformer_layer_config"]

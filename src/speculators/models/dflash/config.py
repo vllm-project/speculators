@@ -56,6 +56,15 @@ class DFlashSpeculatorConfig(SpeculatorModelConfig):
         description="Layer IDs of the DFlash auxiliary hidden state layers",
     )
 
+    aux_hidden_state: str | None = Field(
+        default=None,
+        description=(
+            "Optional verifier auxiliary hidden-state tap mode forwarded to vLLM "
+            "(for example, 'block_input' for Qwen4 verifiers whose default "
+            "'hc_mean' tap captures pre-mixer states). Omitted when None."
+        ),
+    )
+
     mask_token_id: int | None = Field(
         default=None,
         description="Token ID used for masking",
