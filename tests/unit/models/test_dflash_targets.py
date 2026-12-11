@@ -65,3 +65,42 @@ def test_targets_match_full_sequence_roll(sample_from_anchor, max_anchors):
         expected = full_logits[:, anchored_block_indices]
 
     torch.testing.assert_close(targets, expected, atol=1e-5, rtol=0)
+
+
+def test_unused_anchor_slots_are_trimmed_without_changing_loss():
+    """Anchors beyond the valid-token count must not build synthetic tokens.
+
+    ``max_anchors`` is an upper bound. When a sequence has fewer valid anchors,
+    the padded slots carry a zero loss mask. Dropping them must leave the
+    selected anchors and aligned loss mask identical to an explicit budget of
+    exactly the valid-token count, while avoiding work for dead blocks.
+    """
+    torch.manual_seed(0)
+    model = _tiny_model(sample_from_anchor=True)
+    seq_len = 32
+    block_size = model.block_size
+    num_valid = seq_len - block_size
+    hidden_states = torch.randn(1, seq_len, 2 * 16)
+    input_ids = torch.randint(0, 64, (1, seq_len))
+    loss_mask = torch.ones(1, seq_len)
+    document_ids = torch.zeros(1, seq_len, dtype=torch.long)
+
+    with torch.no_grad():
+        torch.manual_seed(1)
+        _, padded = model.prepare_backbone_inputs(
+            hidden_states, input_ids, loss_mask, document_ids, max_anchors=64
+        )
+        torch.manual_seed(1)
+        _, exact = model.prepare_backbone_inputs(
+            hidden_states, input_ids, loss_mask, document_ids, max_anchors=num_valid
+        )
+
+    assert padded.anchor_positions.numel() == num_valid
+    assert padded.block_positions.numel() == num_valid * block_size
+    torch.testing.assert_close(
+        padded.anchor_positions, exact.anchor_positions, atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        padded.block_positions, exact.block_positions, atol=0, rtol=0
+    )
+    torch.testing.assert_close(padded.loss_mask, exact.loss_mask, atol=0, rtol=0)
