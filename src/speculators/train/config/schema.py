@@ -231,11 +231,10 @@ class DataArgs(_Group):
     loader_slots: int = Field(
         default=4,
         ge=0,
-        description="Number of pinned shared-memory slots that dataloader workers "
-        "pack the hidden states of a batch into. The default suits most runs. Each "
-        "slot pins one batch of host memory (total_seq_len x (num_target_layers + "
-        "1) x hidden_size), for the train and the validation loader each, so set "
-        "0 (the stock DataLoader) only if the host is short on RAM.",
+        description="The main process allocates N pinned-memory buffers in RAM, and "
+        "the workers (running in subprocesses) fill them with hidden states, one "
+        "batch per buffer. Increasing N requires more RAM. The train and validation "
+        "loaders each get N buffers. 0 uses PyTorch's regular DataLoader (slower).",
     )
     max_anchors: int = Field(
         default=512,

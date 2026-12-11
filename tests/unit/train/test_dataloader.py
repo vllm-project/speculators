@@ -75,7 +75,7 @@ def test_setup_dataloader_forwards_pin_device_to_spawned_workers(
     workers start with the ``spawn`` context."""
     monkeypatch.setattr(dataloader, "get_dp_size", lambda: 1)
     monkeypatch.setattr(dataloader, "get_dp_rank", lambda: 0)
-    dataset = Mock(approx_lengths=[4, 4])
+    dataset = Mock(approx_lengths=[4, 4], slot_pool=None)
 
     loader = dataloader._setup_dataloader(
         dataset, total_seq_len=8, num_workers=2, pin_device=pin_device

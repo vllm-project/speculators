@@ -7,7 +7,7 @@ import datasets
 import torch
 
 from speculators.train.data import ArrowDataset, SpeculatorsDataset
-from speculators.train.dataloader import _slot_pool, identity_fn
+from speculators.train.dataloader import identity_fn, new_slot_pool
 from speculators.train.hidden_states_source import OfflineHiddenStatesSource
 from speculators.train.slot_loader import SlotDataLoader, SlotPool
 
@@ -29,7 +29,7 @@ def test_slot_pool_hands_out_each_slot_once():
 def test_slots_return_when_epochs_stop_early(tmp_path: Path):
     """Batches left in flight by a consumer that stops early keep no slot."""
     max_len, hidden_size = SOME_SHAPE
-    pool = _slot_pool(
+    pool = new_slot_pool(
         num_slots=2,
         num_workers=1,
         max_len=max_len,
@@ -41,7 +41,6 @@ def test_slots_return_when_epochs_stop_early(tmp_path: Path):
     dataset = _speculators_dataset(tmp_path, num_records=8, slot_pool=pool)
     loader = SlotDataLoader(
         dataset,
-        pool,
         batch_size=1,
         collate_fn=identity_fn,
         num_workers=1,

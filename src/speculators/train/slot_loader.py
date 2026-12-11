@@ -22,12 +22,12 @@ import threading
 from typing import TYPE_CHECKING
 
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from speculators.train.data import BatchType
+    from speculators.train.data import BatchType, SpeculatorsDataset
 
 logger = logging.getLogger(__name__)
 
@@ -53,10 +53,6 @@ class SlotPool:
         for slot in range(num_slots):
             self.free.put(slot)
 
-    @property
-    def keys(self) -> set[str]:
-        return set(self.buffers_by_slot[0])
-
     def acquire(self) -> int:
         return self.free.get()
 
@@ -74,9 +70,11 @@ class SlotDataLoader(DataLoader):
     waiting for a free slot never blocks batches that other workers finished.
     """
 
-    def __init__(self, dataset: Dataset, pool: SlotPool, **loader_kwargs):
+    def __init__(self, dataset: SpeculatorsDataset, **loader_kwargs):
         super().__init__(dataset, pin_memory=False, in_order=False, **loader_kwargs)
-        self.pool = pool
+        if dataset.slot_pool is None:
+            raise ValueError("SlotDataLoader needs a dataset with a slot_pool")
+        self.pool = dataset.slot_pool
         self._copied: queue.Queue = queue.Queue()
         threading.Thread(target=self._release_copied, daemon=True).start()
 
