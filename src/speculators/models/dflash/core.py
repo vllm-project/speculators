@@ -452,6 +452,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         """Prepare embeddings, positions, and masks for the backbone."""
         device = hidden_states.device
         total_seq_len = hidden_states.shape[1]
+        max_anchors = min(max_anchors, int(total_seq_len))
 
         if position_ids is None:
             position_ids = torch.arange(
