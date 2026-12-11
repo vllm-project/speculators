@@ -24,13 +24,13 @@ tags:
 | **Landed as**          | Not submitted. Both are fork branches.                                                                                                                                                                                                                                                                                                                                       |
 | **Scope**              | DFlash, Qwen3-4B target with the z-lab b16 drafter architecture, BF16, greedy decoding, TP1 serving, DDP training. Carry is trained on simulated speculative rounds (rejection memory).                                                                                                                                                                                      |
 | **Not supported**      | Sampling with temperature > 0 was not tested. vLLM's torch.compile cache does not key on the carry setting, so a cached graph from a run with carry off silently drops the carry. Evals must set `VLLM_DISABLE_COMPILE_CACHE=1`.                                                                                                                                             |
-| **Correctness check**  | Indirect. A drafter trained with carry loses 0.08 to 0.16 AL when served with carry off, so vLLM delivers a carry the model was trained to use. No direct train/serve parity check of the carry rows, and no fixed-stream replay of the AL gain.                                                                                                                             |
+| **Correctness check**  | Indirect. A drafter trained with carry loses 0.06 to 0.16 AL when served with carry off, so vLLM delivers a carry the model was trained to use. No direct train/serve parity check of the carry rows, and no fixed-stream replay of the AL gain.                                                                                                                             |
 | **Status**             | Prototype. The AL gain is not yet confirmed by a fixed-stream replay.                                                                                                                                                                                                                                                                                                        |
-| **Smoke-test numbers** | Carry on minus control: +0.015 to +0.057 AL (0.5 to 1.9%) across 2 seeds, 2 checkpoints each and thinking on/off. Absolute AL 2.4 to 3.4, untuned. Throughput not measured.                                                                                                                                                                                                  |
+| **Smoke-test numbers** | Carry on minus control: +0.015 to +0.057 AL (0.5 to 1.9%) across 2 seeds, 2 checkpoints each and thinking on/off, with CE loss. With CE plus TV loss: -0.021 to -0.011 AL. Absolute AL 2.4 to 3.4, untuned. Throughput not measured.                                                                                                                                         |
 
 ## Summary
 
-We implemented top-k carry training for DFlash in Speculators and carry serving in vLLM, and trained two drafters from scratch for each of two seeds, one with carry and one without (control). Carry on beats the control in all 8 comparisons, by +0.015 to +0.057 AL (0.5 to 1.9%), and the paired 95% CI excludes 0 in 6 of them. The gain is small, and it is measured on each arm's own greedy continuation, which differ between arms. A replay against one fixed target-only continuation has not been run, and neither has a throughput comparison. This report reaches "runs" and "correct" (indirectly), with a small, untuned acceptance gain.
+We implemented top-k carry training for DFlash in Speculators and carry serving in vLLM, and trained two drafters from scratch for each of two seeds, one with carry and one without (control). Carry on beats the control in all 8 comparisons, by +0.015 to +0.057 AL (0.5 to 1.9%), and the paired 95% CI excludes 0 in 6 of them. With a CE plus TV loss, one more pair shows no gain (carry on 0.011 to 0.021 AL below the control). The gain is small, and it is measured on each arm's own greedy continuation, which differ between arms. A replay against one fixed target-only continuation has not been run, and neither has a throughput comparison. This report reaches "runs" and "correct" (indirectly), with a small, untuned acceptance gain.
 
 ## Results
 
@@ -43,7 +43,7 @@ We implemented top-k carry training for DFlash in Speculators and carry serving 
 
 | Check                           | Reference                                                                                                                      | Result                                                                                                         |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| The served model uses the carry | Same checkpoint served with carry off                                                                                          | Carry off is 0.08 to 0.16 AL below carry on in every eval                                                      |
+| The served model uses the carry | Same checkpoint served with carry off                                                                                          | Carry off is 0.06 to 0.16 AL below carry on in every eval                                                      |
 | Carry training path             | Overfit test on 16 samples with an oracle carry (the true token), against the same training without carry (`carry_overfit.py`) | Held-out accuracy on carried slots rises from 0.25 to 0.61 with the oracle carry, and stays at 0.34 without it |
 
 ### Smoke-test performance
@@ -74,6 +74,15 @@ By dataset, at the end of training (100 prompts each, so the CIs are wider), the
 | 1    | off      | GSM8K     | 3.240   | 3.295    | +0.054 (+0.014 to +0.095)       |
 | 1    | off      | HumanEval | 2.502   | 2.549    | +0.047 (+0.018 to +0.076)       |
 
+With a CE plus TV loss instead of CE alone, the gain disappears. We trained one more pair (seed 42, 1 epoch) with `--loss-fn '{"ce": 0.3, "tv": 2.7}'` and `fixed-exp-decay` position weights, everything else unchanged. Carry on is now slightly below the control in all 4 comparisons. Carry off still costs 0.06 to 0.09 AL on the carry checkpoint, so the drafter does use the carry, it just does not beat a control trained the same way. The TV controls are also 0.04 to 0.09 AL below the CE controls of the 1-epoch seed-1 runs (different seed).
+
+| Loss    | Checkpoint | Thinking | Control | Carry on | Carry off | Carry on minus control (95% CI) |
+| ------- | ---------- | -------- | ------- | -------- | --------- | ------------------------------- |
+| CE + TV | half epoch | on       | 2.484   | 2.470    | 2.406     | -0.015 (-0.030 to -0.001)       |
+| CE + TV | epoch 1    | on       | 2.889   | 2.878    | 2.785     | -0.011 (-0.030 to +0.007)       |
+| CE + TV | half epoch | off      | 2.303   | 2.282    | 2.222     | -0.021 (-0.039 to -0.004)       |
+| CE + TV | epoch 1    | off      | 2.713   | 2.697    | 2.614     | -0.017 (-0.035 to +0.002)       |
+
 Speculative decoding is lossless, but the greedy outputs of different arms still diverge: only 36 to 53 of the 200 thinking-on outputs are identical between the pairs of arms we compared, including pairs where neither arm uses carry. Different drafters change how many tokens each verify step checks, and BF16 numerics then flip near-ties in long traces. So each arm is scored on a slightly different continuation. Counting only the rounds before the first divergence between carry on and the control still gives a positive gain in every row (+0.03 to +0.07 AL). A replay against one fixed target-only continuation would remove this effect and has not been run.
 
 Train and validation loss of the two arms overlap (seed 42 validation loss after 2 epochs: carry 0.615, control 0.616). Carry only changes the rounds right after a rejection, so a gain of a few percent in AL does not show in the averaged loss.
@@ -90,7 +99,7 @@ For reference, the published `z-lab/Qwen3-4B-DFlash-b16` reaches AL 6.34 with th
 - The training data are 64K records (about 149M tokens) of Qwen3-4B responses with thinking on. About a quarter were truncated at 3072 tokens. This limits absolute AL, especially with thinking off.
 - The evals run with thinking on are cut at 1024 tokens, so they measure AL on the start of the reasoning trace.
 - The trainer's mid-epoch checkpoints are overwritten by the end-of-epoch save. The branch adds `--keep-mid-epoch-checkpoints` to keep a copy of each.
-- All runs use cross-entropy loss with `dpace` position weights. A run with the CE plus TV loss (`fixed-exp-decay` position weights) trains at the same speed, but its results are not part of this note.
+- The 8 main comparisons use cross-entropy loss with `dpace` position weights. The gain depends on that loss: with CE plus TV and `fixed-exp-decay` weights, carry on falls 0.011 to 0.021 AL below the control. We did not separate the loss from the position weights, and this is one seed.
 
 ### Open work before building on the gain
 
@@ -120,6 +129,8 @@ Training one arm (on its own node, from the experiment dir, after `setup.sh` and
 ```bash
 ARM=carry CARRY_TOP_K=8 bash scratch.sh     # control: ARM=control CARRY_TOP_K=0
 ```
+
+The CE plus TV pair adds `EPOCHS=1 EXTRA_ARGS='--loss-fn {"ce":0.3,"tv":2.7} --per-position-loss-weight fixed-exp-decay'` (these checkpoints are not uploaded).
 
 which runs the trainers on 4 GPUs
 
