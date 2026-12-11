@@ -99,6 +99,7 @@ _ALGORITHM_GROUP_USERS: dict[str, frozenset[str]] = {
     "xpress": frozenset({"xpress"}),
     "peagle": frozenset({"peagle"}),
     "mtp": frozenset({"mtp"}),
+    "spancast": frozenset({"spancast"}),
 }
 
 

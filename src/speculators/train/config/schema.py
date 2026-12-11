@@ -635,6 +635,39 @@ class PEagleArgs(_Group):
     )
 
 
+class SpancastArgs(_Group):
+    """Spancast-native (non-Transformer) drafter knobs."""
+
+    span_horizon: int = Field(
+        default=8, description="Spancast: future tokens drafted per span (K_train)."
+    )
+    prefix_layers: int = Field(
+        default=6, description="Spancast: Grouped State Channel prefix layers."
+    )
+    num_decoder_cells: int = Field(
+        default=2, description="Spancast: parameter-shared draft decoder cells."
+    )
+    depth_stage0: int = Field(default=4, description="Spancast: Stage-0 depth R_0.")
+    depth_path: int = Field(default=2, description="Spancast: path-scoring depth.")
+    depth_branch: int = Field(default=2, description="Spancast: branch depth R_1.")
+    branch_width: int = Field(default=16, description="Spancast: branch width B.")
+    num_prefix_positions: int = Field(
+        default=16, description="Spancast: supervised anchors per sequence."
+    )
+    gsc_groups: int = Field(default=8, description="Spancast: GSC groups G.")
+    gsc_group_width: int = Field(
+        default=32, description="Spancast: GSC group width d_g."
+    )
+    num_attention_heads: int | None = Field(
+        default=None,
+        description="Spancast: prefix encoder heads (default: verifier heads).",
+    )
+    num_decoder_heads: int | None = Field(
+        default=None,
+        description="Spancast: draft decoder heads (default: verifier heads).",
+    )
+
+
 class MTPArgs(_Group):
     num_speculative_steps: int = Field(
         default=3, description="Number of MTP prediction steps (default: 3)."
@@ -664,6 +697,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "xpress": XPressArgs,
     "peagle": PEagleArgs,
     "mtp": MTPArgs,
+    "spancast": SpancastArgs,
 }
 
 
@@ -789,6 +823,7 @@ class TrainConfig(BaseSettings):
     xpress: XPressArgs = Field(default_factory=XPressArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
     mtp: MTPArgs = Field(default_factory=MTPArgs)
+    spancast: SpancastArgs = Field(default_factory=SpancastArgs)
 
     @model_validator(mode="after")
     def _resolve_derived_defaults(self) -> "TrainConfig":
