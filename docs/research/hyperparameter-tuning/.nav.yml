@@ -4,3 +4,4 @@ nav:
   - learning-rates
   - block-sizes
   - loss-functions
+  - verifier-precisions
