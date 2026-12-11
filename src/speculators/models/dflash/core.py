@@ -539,7 +539,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         inputs, layout = self.prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
         )
-        hidden = self.backbone(*inputs, **backbone_kwargs)
+        hidden, backbone_state = self.forward_backbone(
+            inputs, layout, input_ids, **backbone_kwargs
+        )
         logits = (
             self.lm_head(hidden) if materialize_logits and not fused_linear else hidden
         )
@@ -553,6 +555,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             layout,
             input_ids,
             document_ids,
+            backbone_state=backbone_state,
             **(correction_kwargs or {}),
         )
         loss, metrics = self.compute_loss_and_metrics(
@@ -568,6 +571,15 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             **(loss_kwargs or {}),
         )
         return None, loss, metrics
+
+    def forward_backbone(
+        self,
+        inputs: BackboneInputs,
+        layout: BlockLayout,  # noqa: ARG002 - used by conditioned backbones
+        input_ids: torch.Tensor,  # noqa: ARG002 - used by conditioned backbones
+        **kwargs,
+    ):
+        return self.backbone(*inputs, **kwargs), None
 
     def apply_training_correction(self, *_args, **_kwargs):
         """Prepare algorithm-specific outputs for the training loss."""
