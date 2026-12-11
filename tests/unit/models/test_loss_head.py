@@ -250,20 +250,14 @@ def _assert_head_close(cfg, dtype, loss_tol, grad_tol, implementation="fused"):
         )
 
 
-# fused_linear (no materialized draft logits) covers DFlash only.
+# fused_linear (no materialized draft logits) covers DFlash and DSpark.
 IMPLEMENTATIONS = ["fused", "fused_linear"]
-
-
-def _skip_unsupported(name: str, implementation: str) -> None:
-    if implementation == "fused_linear" and CASES[name].model != "dflash":
-        pytest.skip("fused_linear supports DFlash only")
 
 
 @requires_cuda
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_fused_fp32_matches_eager_reference(name, implementation):
-    _skip_unsupported(name, implementation)
     _assert_head_close(
         CASES[name],
         torch.float32,
@@ -342,7 +336,6 @@ def _bf16_fused_and_reference(
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_fused_bf16_error_vs_eager_reference(name, implementation):
     """Every implementation must stay within today's measured bounds."""
-    _skip_unsupported(name, implementation)
     loss, ref_loss, grads, ref_grads = _bf16_fused_and_reference(name, implementation)
     torch.testing.assert_close(loss, ref_loss, rtol=BF16_LOSS_RTOL, atol=0.0)
     bound = BF16_GRAD_ERR_BOUND[name]
@@ -357,7 +350,6 @@ def test_fused_bf16_error_vs_eager_reference(name, implementation):
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_fused_bf16_l2_error_vs_eager_reference(name, implementation):
-    _skip_unsupported(name, implementation)
     _, _, grads, ref_grads = _bf16_fused_and_reference(name, implementation)
     bound = BF16_GRAD_L2_ERR_BOUND[name]
     for grad_name, ref in ref_grads.items():
