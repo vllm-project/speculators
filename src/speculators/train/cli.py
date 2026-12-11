@@ -18,7 +18,7 @@ from transformers.models.auto.configuration_auto import AutoConfig
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from hs_connectors import HiddenStatesBackend
-from speculators.model import SpeculatorModel
+from speculators.model import SpeculatorModel, rebind_verifier_config
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
 from speculators.models.mtp.data import shift_batch_mtp
@@ -504,16 +504,7 @@ def _build_from_config_only(
     config = model_class.config_class.from_pretrained(path)
     if draft_attn_impl is not None:
         config.transformer_layer_config._attn_implementation = draft_attn_impl  # noqa: SLF001
-    speculators_config = getattr(config, "speculators_config", None)
-    # Fall back to the CLI --verifier-name-or-path only when the saved config has
-    # no verifier path -- either null or blanked to "". A real path in the config
-    # takes precedence and the CLI value is ignored.
-    if (
-        verifier_name_or_path
-        and speculators_config is not None
-        and not getattr(speculators_config.verifier, "name_or_path", None)
-    ):
-        speculators_config.verifier.name_or_path = verifier_name_or_path
+    config = rebind_verifier_config(config, verifier_name_or_path)
     model = model_class(config=config)
     if hasattr(model, "load_vocab_mappings"):
         model.load_vocab_mappings(t2d, d2t)  # type: ignore[attr-defined, operator]
