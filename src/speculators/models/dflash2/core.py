@@ -102,7 +102,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             ),
             "dpace_alpha": kwargs.get("dpace_alpha", 0.5),
             "selector_loss_alpha": kwargs.get("selector_loss_alpha", 1.0),
-            "selector_miss_policy": kwargs.get("selector_miss_policy", "replace"),
+            "selector_miss_policy": kwargs.get("selector_miss_policy") or "replace",
         }
         return dict(shared), dict(shared)
 

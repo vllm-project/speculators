@@ -94,7 +94,7 @@ def test_flatten_resolves_dflash2_derived_defaults():
     assert flat["selector_rank"] == 256
     assert flat["selector_top_k"] == 16
     assert flat["selector_loss_alpha"] == pytest.approx(1.0)
-    assert flat["selector_miss_policy"] == "replace"
+    assert flat["selector_miss_policy"] is None
     assert flat["sliding_window_non_causal"] is True
 
 

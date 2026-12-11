@@ -16,13 +16,21 @@ LossConfig = dict[
 
 
 def dflash_loss_decay(
-    pos_idx: torch.Tensor, gamma: float, sample_from_anchor: bool = False, **_kwargs
+    pos_idx: torch.Tensor,
+    gamma: float,
+    sample_from_anchor: bool = False,
+    first_pred_slot: int = 1,
+    **_kwargs,
 ):
     """Compute DFlash-style exponential decay weights per position.
 
-    When ``sample_from_anchor`` is False (DFlash), position 0 is the anchor and
-    gets weight 0; position 1 gets weight 1, and subsequent positions decay as
-    ``exp(-(pos - 1) / gamma)``.
+    When ``sample_from_anchor`` is False (DFlash), slots before
+    ``first_pred_slot`` are inputs and get weight 0; ``first_pred_slot`` gets
+    weight 1, and subsequent positions decay as
+    ``exp(-(pos - first_pred_slot) / gamma)``. DFlash uses the default
+    ``first_pred_slot=1`` (slot 0 is the anchor); D-MTP layouts pass 2 so the
+    first unknown position (T2) carries weight 1, matching the official
+    SpecForge DFlash-family weighting.
 
     When ``sample_from_anchor`` is True (DSpark), position 0 is the first real
     prediction and gets weight 1; subsequent positions decay as
@@ -33,6 +41,8 @@ def dflash_loss_decay(
         gamma: Decay rate (higher = slower decay).
         sample_from_anchor: Whether position 0 is a prediction (DSpark) or the
             anchor input (DFlash).
+        first_pred_slot: First block slot that is a prediction (DFlash-style
+            layouts only).
 
     Returns:
         Decay multiplier tensor with same shape as pos_idx.
@@ -40,11 +50,11 @@ def dflash_loss_decay(
     if sample_from_anchor:
         # DSpark: slot 0 predicts the token after the anchor, so decay from 0.
         return torch.exp(-pos_idx / gamma)
-    # DFlash: slot 0 is the anchor (no prediction); decay from slot 1.
-    # pos_idx = 0 1 2 3 0 1 2 3, block_size = 4
-    decay_mult = torch.exp(-((pos_idx - 1).clamp(min=0)) / gamma)
+    # DFlash: slots < first_pred_slot are inputs (no prediction).
+    # pos_idx = 0 1 2 3 0 1 2 3, block_size = 4, first_pred_slot = 1
+    decay_mult = torch.exp(-((pos_idx - first_pred_slot).clamp(min=0)) / gamma)
     # decay_mult = e^-(0 0 1 2 0 0 1 2) / gamma
-    decay_mult = decay_mult * (pos_idx != 0).to(decay_mult.dtype)
+    decay_mult = decay_mult * (pos_idx >= first_pred_slot).to(decay_mult.dtype)
     # w = 0 1 e^-1/gamma e^-2/gamma 0 1 e^-1/gamma e^-2/gamma
     return decay_mult  # noqa: RET504
 

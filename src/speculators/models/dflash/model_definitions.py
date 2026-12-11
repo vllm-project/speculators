@@ -38,10 +38,15 @@ def apply_rotary_pos_emb(
 
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
+    rotary_dim = cos.size(-1)
+    q, q_tail = q.split([rotary_dim, q.size(-1) - rotary_dim], dim=-1)
+    k, k_tail = k.split([rotary_dim, k.size(-1) - rotary_dim], dim=-1)
     q_len = q.size(-2)
     q_embed = (q * cos[..., -q_len:, :]) + (_rotate_half(q) * sin[..., -q_len:, :])
     k_embed = (k * cos) + (_rotate_half(k) * sin)
-    return q_embed, k_embed
+    if q_tail.size(-1) == 0:
+        return q_embed, k_embed
+    return torch.cat((q_embed, q_tail), dim=-1), torch.cat((k_embed, k_tail), dim=-1)
 
 
 class Qwen3DFlashAttention(nn.Module):
