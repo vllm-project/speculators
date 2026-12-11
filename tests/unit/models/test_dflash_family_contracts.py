@@ -50,7 +50,12 @@ def legacy_name(name, recipe):
             "xpress": "refiner_head",
         }[recipe]
         return prefix + name.removeprefix("correction")
-    return name.removeprefix("backbone.")
+    name = name.removeprefix("backbone.")
+    if name.startswith("context_encoder.hidden_norm."):
+        return name.removeprefix("context_encoder.")
+    if name.startswith("context_encoder."):
+        return "fc" + name.removeprefix("context_encoder")
+    return name
 
 
 def make_contract_model(recipe, sample_from_anchor):

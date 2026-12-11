@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 
 from hs_connectors import HiddenStatesBackend
+from speculators.models.context_encoders import ContextEncoder
 from speculators.train.config.schema import (
     _GROUPS,
     _ROOT_FIELDS,
@@ -107,6 +108,7 @@ _ALGORITHM_GROUP_USERS: dict[str, frozenset[str]] = {
 # free of runtime backend objects.
 _CLI_CHOICE_REGISTRIES: dict[str, Any] = {
     "hidden_states_backends": HiddenStatesBackend.registry,
+    "context_encoders": ContextEncoder.registry,
 }
 
 

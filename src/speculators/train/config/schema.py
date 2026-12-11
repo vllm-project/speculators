@@ -488,6 +488,14 @@ class LoggingArgs(_Group):
 class DFlashArgs(_Group):
     """Shared DFlash-family backbone knobs."""
 
+    context_encoder: str = Field(
+        default="dense",
+        description="How the draft reads the target's auxiliary hidden states: "
+        "'dense' (DFlash's linear projection of their concatenation) or 'mofa' "
+        "(DNeo's per-layer softmax mixture of the normalized layers).",
+        json_schema_extra={"cli_choices": "context_encoders"},
+    )
+
     causal_attention: bool | None = Field(
         default=None,
         description="Set causality for all DFlash-family draft layers when building "

@@ -1,5 +1,6 @@
 """DFlash transformer body, independent of vocabulary and training objectives."""
 
+from collections.abc import Callable
 from typing import ClassVar
 
 import torch
@@ -8,6 +9,8 @@ from torch.nn.attention.flex_attention import BlockMask
 from transformers import PretrainedConfig
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEmbedding
 
+from speculators.models.context_encoders.base import ContextEncoder
+from speculators.models.context_encoders.dense import DenseContextEncoder
 from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
 from speculators.models.utils import flatten_rope_parameters
 
@@ -21,6 +24,9 @@ class DFlashBackbone(nn.Module):
         self,
         tl_config: PretrainedConfig,
         num_target_layers: int,
+        context_encoder_factory: Callable[
+            [PretrainedConfig, int], ContextEncoder
+        ] = DenseContextEncoder,
         **decoder_layer_kwargs: int,
     ) -> None:
         super().__init__()
@@ -49,15 +55,7 @@ class DFlashBackbone(nn.Module):
         rotary_config = flatten_rope_parameters(tl_config)
         self.rotary_emb = Qwen3RotaryEmbedding(rotary_config)  # type: ignore[arg-type]
 
-        self.fc = nn.Linear(
-            num_target_layers * tl_config.hidden_size,
-            tl_config.hidden_size,
-            bias=False,
-        )
-        self.hidden_norm = Qwen3RMSNorm(
-            tl_config.hidden_size,
-            eps=tl_config.rms_norm_eps,  # type: ignore[arg-type]
-        )
+        self.context_encoder = context_encoder_factory(tl_config, num_target_layers)
 
     def post_init(self) -> None:
         """Run variant initialization after the enclosing model initializes weights."""
@@ -77,8 +75,7 @@ class DFlashBackbone(nn.Module):
     ) -> torch.Tensor:  # [1, num_blocks * block_size, hidden_size]
         """Return normalized draft-slot hidden states, without logits or targets."""
 
-        fc_output = self.fc(target_hidden)
-        fc_output = self.hidden_norm(fc_output)
+        context = self.context_encoder(target_hidden)
         # shape: [1, total_seq_len, hidden_size]
 
         # the hidden_states shape doesn't match position_ids but doesn't need
@@ -89,7 +86,7 @@ class DFlashBackbone(nn.Module):
         for layer_idx, layer in enumerate(self.layers):
             hidden = layer(
                 hidden_states=hidden,
-                target_hidden=fc_output,
+                target_hidden=context,
                 attention_mask=sliding_window_attn_mask
                 if layer_idx in self.sliding_window_indices
                 else full_attn_mask,
