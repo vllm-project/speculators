@@ -145,6 +145,11 @@ class ClientItem(TypedDict):
     """If provided, pass `messages` to Chat Completions API
     instead of passing `token_ids` to Completions API."""
 
+    render_params: NotRequired[dict]
+    """Prompt-affecting settings to replay on the re-render (whitelisted
+    top-level fields plus a ``chat_template_kwargs`` entry) so its tokens
+    match `input_ids` for templates that encode them in the prompt."""
+
 
 def has_multimodal_content(messages: list[dict]) -> bool:
     """True when any turn carries non-text content (images, video, audio).
@@ -287,16 +292,24 @@ async def generate_hidden_states_async(
             timeout=timeout,
         )
     else:
+        # The re-render must replay the row's prompt-affecting settings so
+        # its token stream matches the stored input_ids.
+        render_params = client_item.get("render_params") or {}
+        extra_body = {
+            "add_generation_prompt": False,
+            # Re-render to match the stored ``input_ids`` (model-dependent).
+            "continue_final_message": _continue_final_message_for(model),
+            "return_token_ids": True,
+        }
+        template_kwargs = render_params.get("chat_template_kwargs")
+        if template_kwargs:
+            extra_body["chat_template_kwargs"] = template_kwargs
         coro = client.chat.completions.create(
             model=model,
             messages=messages,
             max_tokens=1,
-            extra_body={
-                "add_generation_prompt": False,
-                # Re-render to match the stored ``input_ids`` (model-dependent).
-                "continue_final_message": _continue_final_message_for(model),
-                "return_token_ids": True,
-            },
+            extra_body=extra_body,
+            **{k: v for k, v in render_params.items() if k != "chat_template_kwargs"},
             timeout=timeout,
         )
 
@@ -335,16 +348,24 @@ def generate_hidden_states(
             timeout=timeout,
         )
     else:
+        # The re-render must replay the row's prompt-affecting settings so
+        # its token stream matches the stored input_ids.
+        render_params = client_item.get("render_params") or {}
+        extra_body = {
+            "add_generation_prompt": False,
+            # Re-render to match the stored ``input_ids`` (model-dependent).
+            "continue_final_message": _continue_final_message_for(model),
+            "return_token_ids": True,
+        }
+        template_kwargs = render_params.get("chat_template_kwargs")
+        if template_kwargs:
+            extra_body["chat_template_kwargs"] = template_kwargs
         res = client.chat.completions.create(
             model=model,
             messages=messages,
             max_tokens=1,
-            extra_body={
-                "add_generation_prompt": False,
-                # Re-render to match the stored ``input_ids`` (model-dependent).
-                "continue_final_message": _continue_final_message_for(model),
-                "return_token_ids": True,
-            },
+            extra_body=extra_body,
+            **{k: v for k, v in render_params.items() if k != "chat_template_kwargs"},
             timeout=timeout,
         )
 
