@@ -228,6 +228,56 @@ class DataArgs(_Group):
         gt=0,
         description="Maximum concurrent hidden-state transfers per dataloader worker.",
     )
+    simulated_memory: bool = Field(
+        default=False,
+        description="DNeo: train rejection memory on-policy. Speculative rounds are "
+        "simulated along each rollout with the current drafter (greedy drafts "
+        "accepted while they match the rollout); the target's features at the "
+        "rejected drafts come from the extraction server (--vllm-endpoint), one "
+        "request per branch over its prefix-cached prefix. Needs --on-missing "
+        "generate; run the server with --block-size 16 and a connector that "
+        "honors dump_from (launch_vllm.py's file backend by default), else whole "
+        "sequences are saved per branch.",
+    )
+    memory_branches: int = Field(
+        default=1024,
+        gt=0,
+        description="DNeo --simulated-memory: rejected branches per document given "
+        "memory (a random subset when there are more). Serving gives memory to "
+        "every round after a rejection: keep it above the rounds per document.",
+    )
+    memory_concurrency: int = Field(
+        default=256,
+        gt=0,
+        description="DNeo --simulated-memory: branch extraction requests in flight "
+        "at once (the engine batches concurrent requests into one iteration).",
+    )
+    memory_masked: bool = Field(
+        default=False,
+        description="DNeo --simulated-memory: one masked extraction request per "
+        "document holding all its branches, instead of one per branch. Needs a "
+        "server whose model supports branch prefill: with hs_connectors "
+        "installed and HS_CONNECTORS_BRANCH_PREFILL=1, Qwen3 targets served with "
+        "--hf-overrides "
+        '\'{"architectures": ["Qwen3ForBranchPrefill"]}\' --attention-backend '
+        "FLEX_ATTENTION.",
+    )
+    memory_anchors: Literal["walk", "sampled"] = Field(
+        default="walk",
+        description="DNeo --simulated-memory: 'walk' drafts at every anchor and walks "
+        "each document's rounds; 'sampled' drafts only at --memory-branches random "
+        "anchors per document, one round each.",
+    )
+    memory_lookahead: bool = Field(
+        default=False,
+        description="DNeo --simulated-memory: extract each batch's branch features "
+        "in the background while the previous batch trains (one step off-policy).",
+    )
+    max_memory_rows: int = Field(
+        default=8192,
+        gt=0,
+        description="DNeo --simulated-memory: memory rows per packed batch (padded).",
+    )
     max_anchors: int = Field(
         default=512,
         description="Maximum anchor positions for DFlash-family and P-EAGLE training "
@@ -622,6 +672,32 @@ class XPressArgs(_Group):
     )
 
 
+class DNeoArgs(_Group):
+    """DNeo-exclusive knobs (arXiv:2611.21925)."""
+
+    prefix_only_attention: bool = Field(
+        default=True,
+        description="DNeo: draft positions attend to the context features and "
+        "their block's anchor slot only, not to each other.",
+    )
+    causal_head_rank: int = Field(
+        default=256,
+        description="DNeo: rank of the fused causal head (0 disables it).",
+    )
+    dneo_conv_kernel_size: int = Field(
+        default=2, description="DNeo: local convolution kernel size."
+    )
+    dneo_conv_group_size: int = Field(
+        default=16, description="DNeo: channel group size for local convolution."
+    )
+    num_target_layers: int = Field(
+        default=7,
+        description="DNeo: number of target layers the DNeo protocol selects when "
+        "--target-layer-ids is unset (the first layer's input plus the rest from "
+        "the second half of the target).",
+    )
+
+
 class PEagleArgs(_Group):
     num_depths: int = Field(
         default=8,
@@ -662,6 +738,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
     "xpress": XPressArgs,
+    "dneo": DNeoArgs,
     "peagle": PEagleArgs,
     "mtp": MTPArgs,
 }
@@ -759,7 +836,7 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, xpress, dneo, peagle, mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -787,6 +864,7 @@ class TrainConfig(BaseSettings):
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
+    dneo: DNeoArgs = Field(default_factory=DNeoArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
     mtp: MTPArgs = Field(default_factory=MTPArgs)
 
@@ -828,6 +906,7 @@ class TrainConfig(BaseSettings):
             "dspark",
             "dflash2",
             "xpress",
+            "dneo",
         }
         if self.draft.draft_arch is None:
             self.draft.draft_arch = "llama" if is_eagle3 else "qwen3"

@@ -194,6 +194,18 @@ class FileBackend(HiddenStatesBackend):
             default="/tmp/hidden_states",  # noqa: S108
             help="The directory to save hidden states to. Default '/tmp/hidden_states'",
         )
+        _add_argument_if_absent(
+            parser,
+            "--stock-hidden-states-connector",
+            action="store_true",
+            help=(
+                "Serve with vLLM's ExampleHiddenStatesConnector instead of "
+                "SuffixHiddenStatesConnector, which also honors a request's "
+                "kv_transfer_params dump_from (saves only its rows from there on; "
+                "used by DNeo rejection-memory extraction) and otherwise saves the "
+                "same files. For serving that never sets dump_from."
+            ),
+        )
 
     @staticmethod
     def from_train_args(
@@ -209,8 +221,14 @@ class FileBackend(HiddenStatesBackend):
 
     @staticmethod
     def build_kv_transfer_config(args: argparse.Namespace) -> dict[str, Any]:
+        connector: dict[str, Any] = {
+            "kv_connector": "SuffixHiddenStatesConnector",
+            "kv_connector_module_path": "hs_connectors.suffix_hidden_states_connector",
+        }
+        if getattr(args, "stock_hidden_states_connector", False):
+            connector = {"kv_connector": "ExampleHiddenStatesConnector"}
         return {
-            "kv_connector": "ExampleHiddenStatesConnector",
+            **connector,
             "kv_role": "kv_producer",
             "kv_connector_extra_config": {
                 "shared_storage_path": args.hidden_states_path,
