@@ -16,6 +16,7 @@ from safetensors.torch import load_file
 
 from hs_connectors.fp8_utils import SCALES_KEY, dequantize_fp8_tensor
 from hs_connectors.mooncake_store import MooncakeHiddenStatesStore, MooncakeStoreConfig
+from hs_connectors.readonly_views import load_file_views, views_enabled
 
 if TYPE_CHECKING:
     import argparse
@@ -141,6 +142,10 @@ def _load_hs_file(file_path: Path) -> dict[str, torch.Tensor] | None:
         wait_for_lock(lock_path)
 
     if file_path.exists():
+        if views_enabled():
+            sample = load_file_views(file_path)
+            if sample is not None:
+                return sample
         return load_file(file_path)
 
     return None
