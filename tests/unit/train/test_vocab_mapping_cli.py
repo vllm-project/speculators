@@ -1,6 +1,7 @@
 """Tests for training CLI vocabulary-mapping resolution and caching."""
 
 import argparse
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -134,8 +135,8 @@ def test_parse_vocab_mappings_uses_full_vocab_without_draft_vocab_size(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(
-        train_cli.AutoConfig,
-        "from_pretrained",
+        train_cli,
+        "get_verifier_config",
         lambda *_args, **_kwargs: SimpleNamespace(vocab_size=151936),
     )
 
@@ -210,3 +211,27 @@ def test_parse_vocab_mappings_broadcasts_to_nonzero_rank(
     assert not (tmp_path / "d2t-4.npy").exists()
     assert not (tmp_path / "t2d-4.npy").exists()
     broadcast_mock.assert_called_once()
+
+
+def test_parse_vocab_mappings_full_vocab_unrecognized_model_type(tmp_path: Path):
+    model_dir = tmp_path / "unrecognized_vlm"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "unrecognized_vlm",
+                "text_config": {
+                    "model_type": "unrecognized_vlm_text",
+                    "vocab_size": 248320,
+                },
+            }
+        )
+    )
+    args = _args(tmp_path, None)
+    args.verifier_name_or_path = str(model_dir)
+
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(args)
+
+    assert d2t is None
+    assert t2d is None
+    assert draft_vocab_size == 248320
