@@ -19,7 +19,8 @@ import logging
 import multiprocessing as mp
 import queue
 import threading
-from typing import TYPE_CHECKING
+import weakref
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.utils.data import DataLoader
@@ -76,10 +77,13 @@ class SlotDataLoader(DataLoader):
             raise ValueError("SlotDataLoader needs a dataset with a slot_pool")
         self.pool = dataset.slot_pool
         self._copied: queue.Queue = queue.Queue()
-        threading.Thread(target=self._release_copied, daemon=True).start()
+        # The thread must not reference the loader, so a dropped loader is freed.
+        args = (self._copied, self.pool)
+        threading.Thread(target=_release_copied, args=args, daemon=True).start()
+        weakref.finalize(self, self._copied.put, None)
 
     def __iter__(self) -> Iterator[BatchType]:  # type: ignore[override]
-        self._release_unread()
+        self._release_in_flight()
         for batch in super().__iter__():
             slot = batch.pop(SLOT_KEY, None)
             if slot is None:  # e.g. an empty placeholder batch, nothing to release
@@ -94,26 +98,31 @@ class SlotDataLoader(DataLoader):
                 # recorded now completes once the slot is no longer read.
                 self._copied.put((_record_event(), slot))
 
-    def _release_unread(self) -> None:
-        """Read the previous epoch to its end and release the slots of its batches.
+    def _release_in_flight(self) -> None:
+        """Release the slots of the batches the previous epoch left in flight.
 
         A consumer that stops early (e.g. ``islice``) leaves batches in flight, and
         persistent workers drop those when the next epoch starts, so their slots
-        would never return to the pool.
+        would never return to the pool. Only these batches are read, no new ones
+        are requested.
         """
-        if self._iterator is None:
+        it: Any = self._iterator  # torch's _MultiProcessingDataLoaderIter
+        if it is None:
             return
-        for batch in self._iterator:
-            slot = batch.get(SLOT_KEY)
-            if slot is not None:
-                self.pool.release(slot)
+        while it._tasks_outstanding > 0:  # noqa: SLF001
+            _, batch = it._get_data()  # noqa: SLF001
+            it._tasks_outstanding -= 1  # noqa: SLF001
+            if isinstance(batch, dict) and SLOT_KEY in batch:
+                self.pool.release(batch[SLOT_KEY])
 
-    def _release_copied(self) -> None:
-        while True:
-            event, slot = self._copied.get()
-            if event is not None:
-                event.synchronize()
-            self.pool.release(slot)
+
+def _release_copied(copied: queue.Queue, pool: SlotPool) -> None:
+    """Return each slot to the pool once its copy to the device has finished."""
+    while (item := copied.get()) is not None:
+        event, slot = item
+        if event is not None:
+            event.synchronize()
+        pool.release(slot)
 
 
 def _record_event() -> torch.cuda.Event | None:

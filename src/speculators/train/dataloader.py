@@ -32,6 +32,8 @@ from speculators.train.slot_loader import SlotDataLoader, SlotPool
 logger = logging.getLogger(__name__)
 
 BatchType = dict[str, Any]
+# Validation runs once per epoch, a few slots keep its loader busy.
+VAL_LOADER_SLOTS = 4
 # Packing a batch is one large copy per tensor: a few threads per worker make it
 # several times faster, and only the workers holding a slot pack at the same time.
 SLOT_PACK_THREADS = 4
@@ -240,7 +242,7 @@ def create_train_val_loaders(
         hidden_states_dtype=hidden_states_dtype,
         num_target_layers=num_target_layers,
         preprocess=preprocess,
-        slot_pool=make_slot_pool(),
+        slot_pool=make_slot_pool(num_slots=min(loader_slots, VAL_LOADER_SLOTS)),
     )
 
     # FileTransfer workers load hidden states to CPU only.
