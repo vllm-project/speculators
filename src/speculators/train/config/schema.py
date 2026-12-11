@@ -551,6 +551,41 @@ class DFlash2Args(_Group):
     )
 
 
+class PaPaSpecArgs(_Group):
+    """PaPaSpec-exclusive depth-causal conditioning and layer-looping knobs."""
+
+    num_loops: int = Field(
+        default=3,
+        ge=1,
+        description="PaPaSpec: maximum number of times the middle block is looped.",
+    )
+    loop_start_layer: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "PaPaSpec: first drafter layer in the looped block (default: middle)."
+        ),
+    )
+    loop_end_layer: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "PaPaSpec: last drafter layer in the looped block, inclusive "
+            "(default: middle)."
+        ),
+    )
+    randomize_loops: bool = Field(
+        default=True,
+        description="PaPaSpec: sample 1 or num_loops per training step.",
+    )
+    depth_causal_rho: float = Field(
+        default=0.9,
+        gt=0.0,
+        lt=1.0,
+        description="PaPaSpec: geometric acceptance-length prior success probability.",
+    )
+
+
 class DSparkArgs(_Group):
     """DSpark-exclusive heads (sequential Markov head + confidence head)."""
 
@@ -661,6 +696,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "dflash": DFlashArgs,
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
+    "papaspec": PaPaSpecArgs,
     "xpress": XPressArgs,
     "peagle": PEagleArgs,
     "mtp": MTPArgs,
@@ -672,9 +708,10 @@ _GROUPS: dict[str, type[_Group]] = {
 # falls back to the generic default below.
 _DEFAULT_LOSS_FN: dict[str, str] = {
     "dflash": "ce",
+    "papaspec": "ce",
     "xpress": '{"ce": 0.1, "tv": 0.9}',
 }
-_DEFAULT_BLOCK_SIZE: dict[str, int] = {"dflash": 16, "xpress": 16}
+_DEFAULT_BLOCK_SIZE: dict[str, int] = {"dflash": 16, "papaspec": 16, "xpress": 16}
 
 # Default block size of torch flex attention block masks. Kept here rather than
 # imported, so this module does not import torch.
@@ -786,6 +823,7 @@ class TrainConfig(BaseSettings):
     dflash: DFlashArgs = Field(default_factory=DFlashArgs)
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
+    papaspec: PaPaSpecArgs = Field(default_factory=PaPaSpecArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
     mtp: MTPArgs = Field(default_factory=MTPArgs)
@@ -827,6 +865,7 @@ class TrainConfig(BaseSettings):
             "dflash",
             "dspark",
             "dflash2",
+            "papaspec",
             "xpress",
         }
         if self.draft.draft_arch is None:
@@ -843,7 +882,9 @@ class TrainConfig(BaseSettings):
             self.draft.num_layers = 5 if is_dflash_family else 1
         if self.dflash.per_position_loss_weight is None:
             self.dflash.per_position_loss_weight = (
-                "dpace" if is_dflash else "fixed-exp-decay"
+                "dpace"
+                if is_dflash or self.speculator_type == "papaspec"
+                else "fixed-exp-decay"
             )
         if self.loss.loss_fn is None:
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
