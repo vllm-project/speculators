@@ -228,6 +228,15 @@ class DataArgs(_Group):
         gt=0,
         description="Maximum concurrent hidden-state transfers per dataloader worker.",
     )
+    loader_slots: int = Field(
+        default=4,
+        ge=0,
+        description="The main process allocates N pinned-memory buffers in RAM, and "
+        "the workers (running in subprocesses) fill them with hidden states, one "
+        "batch per buffer. Increasing N requires more RAM. The train loader gets N "
+        "buffers and the validation loader min(N, 4). 0 uses PyTorch's regular "
+        "DataLoader (slower).",
+    )
     max_anchors: int = Field(
         default=512,
         description="Maximum anchor positions for DFlash-family and P-EAGLE training "
