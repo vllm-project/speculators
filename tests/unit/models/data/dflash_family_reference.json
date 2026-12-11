@@ -2205,9 +2205,7 @@
         "refiner_head.in_proj.weight",
         "refiner_head.mlp_down.weight",
         "refiner_head.mlp_gate.weight",
-        "refiner_head.mlp_up.weight",
-        "refiner_head.readout.weight",
-        "refiner_head.token_embed.weight"
+        "refiner_head.mlp_up.weight"
       ],
       "adamw": [
         "hidden_norm.weight",
@@ -2216,7 +2214,9 @@
         "layers.0.self_attn.k_norm.weight",
         "layers.0.self_attn.q_norm.weight",
         "norm.weight",
-        "refiner_head.mix_l"
+        "refiner_head.mix_l",
+        "refiner_head.readout.weight",
+        "refiner_head.token_embed.weight"
       ],
       "outputs": {
         "hidden": {
@@ -2638,9 +2638,7 @@
         "refiner_head.in_proj.weight",
         "refiner_head.mlp_down.weight",
         "refiner_head.mlp_gate.weight",
-        "refiner_head.mlp_up.weight",
-        "refiner_head.readout.weight",
-        "refiner_head.token_embed.weight"
+        "refiner_head.mlp_up.weight"
       ],
       "adamw": [
         "hidden_norm.weight",
@@ -2649,7 +2647,9 @@
         "layers.0.self_attn.k_norm.weight",
         "layers.0.self_attn.q_norm.weight",
         "norm.weight",
-        "refiner_head.mix_l"
+        "refiner_head.mix_l",
+        "refiner_head.readout.weight",
+        "refiner_head.token_embed.weight"
       ],
       "outputs": {
         "hidden": {

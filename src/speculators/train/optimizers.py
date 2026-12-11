@@ -20,13 +20,13 @@ import logging
 
 import torch
 from torch import Tensor
-from torch.nn import Module
+from torch.nn import Embedding, Module
 
 logger = logging.getLogger("speculators")
 
 # Names of parameters that are 2D but should still be optimized with AdamW rather than
 # Muon, following the convention from Keller Jordan's Muon (embeddings, embedding-like
-# codebooks, Markov vocabulary factors, and output heads are excluded from the
+# codebooks, Markov/XPress vocabulary factors, and output heads are excluded from the
 # orthogonalized update).
 _ADAMW_NAME_HINTS = (
     "embed_tokens",
@@ -34,6 +34,8 @@ _ADAMW_NAME_HINTS = (
     "codebook",
     "markov_w1",
     "markov_w2",
+    "token_embed",
+    "readout",
 )
 
 # Muon only orthogonalizes 2D weight matrices.
@@ -54,6 +56,12 @@ def split_named_params_for_muon(
     :param model: The model whose parameters should be partitioned.
     :return: A ``(muon_params, adamw_params)`` tuple of named parameter lists.
     """
+    embedding_param_ids = {
+        id(param)
+        for module in model.modules()
+        if isinstance(module, Embedding)
+        for param in module.parameters(recurse=False)
+    }
     muon_params: list[tuple[str, Tensor]] = []
     adamw_params: list[tuple[str, Tensor]] = []
     for name, param in model.named_parameters():
@@ -62,6 +70,7 @@ def split_named_params_for_muon(
         if (
             param.ndim == _MATRIX_NDIM
             and min(param.shape) > 1  # exclude degenerate [1, N] / [N, 1] vectors
+            and id(param) not in embedding_param_ids
             and not any(hint in name for hint in _ADAMW_NAME_HINTS)
         ):
             muon_params.append((name, param))

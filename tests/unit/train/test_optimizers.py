@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from speculators.train.config import TrainConfig
-from speculators.train.optimizers import build_optimizers
+from speculators.train.optimizers import build_optimizers, split_named_params_for_muon
 
 
 def _model() -> torch.nn.Module:
@@ -79,3 +79,20 @@ def test_step_runs(optimizer, implementation):
 def test_unsupported_optimizer_raises():
     with pytest.raises(ValueError, match="Unsupported optimizer"):
         build_optimizers(_model(), _config("sgd"))
+
+
+def test_embedding_modules_route_to_adamw_regardless_of_name():
+    class _ModelWithCustomEmbedding(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.custom_lookup = torch.nn.Embedding(32, 8)
+            self.frozen_lookup = torch.nn.Embedding(32, 8)
+            self.frozen_lookup.requires_grad_(False)
+            self.proj = torch.nn.Linear(8, 8, bias=False)
+
+    muon, adamw = split_named_params_for_muon(_ModelWithCustomEmbedding())
+    muon_names = {name for name, _ in muon}
+    adamw_names = {name for name, _ in adamw}
+
+    assert muon_names == {"proj.weight"}
+    assert adamw_names == {"custom_lookup.weight"}
