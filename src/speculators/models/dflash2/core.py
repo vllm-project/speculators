@@ -5,7 +5,7 @@ from transformers import PretrainedConfig
 
 from speculators.losses import LossConfig, kl_div_loss, resolve_loss_config
 from speculators.model import SpeculatorModel
-from speculators.models.components import BlockLayout
+from speculators.models.components import BackboneOutput, BlockLayout
 from speculators.models.dflash.config import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dflash2.backbone import DFlash2Backbone
@@ -146,7 +146,7 @@ class DFlash2DraftModel(DFlashDraftModel):
 
     def apply_training_correction(
         self,
-        hidden,
+        output: BackboneOutput,
         logits,
         targets,
         layout,
@@ -169,7 +169,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         )
         candidate_logits = self.candidate_selector.score_candidates(
             unary_logits,
-            hidden,
+            output.hidden,
             predecessor_ids.reshape(1, -1),
             training_candidate_ids,
         )

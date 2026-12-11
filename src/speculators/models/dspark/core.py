@@ -5,7 +5,7 @@ from transformers import PretrainedConfig
 
 from speculators.losses import LossConfig, kl_div_loss, resolve_loss_config
 from speculators.model import SpeculatorModel
-from speculators.models.components import BlockLayout
+from speculators.models.components import BackboneOutput, BlockLayout
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.config import DSparkSpeculatorConfig
 from speculators.models.dspark.metrics import compute_metrics
@@ -143,14 +143,21 @@ class DSparkDraftModel(DFlashDraftModel):
         )
 
     def apply_training_correction(
-        self, hidden, logits, _targets, layout, input_ids, _document_ids, **_kwargs
+        self,
+        output: BackboneOutput,
+        logits,
+        _targets,
+        layout,
+        input_ids,
+        _document_ids,
+        **_kwargs,
     ):
         # DSpark: add the Markov logit bias and predict per-position confidence.
         num_blocks = layout.anchor_positions.numel()
         block = self.block_size
         mask_tokens_size = num_blocks * block
         prev_token_ids = layout.predecessor_ids(input_ids)
-        hidden_blocks = hidden.view(num_blocks, block, -1)
+        hidden_blocks = output.hidden.view(num_blocks, block, -1)
         prev_emb = None
         if self.markov_head is not None:
             prev_emb = self.markov_head.prev_embeddings(prev_token_ids)
