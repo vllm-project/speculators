@@ -241,7 +241,7 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 
 - **`--prefetch-factor`** (int, default: `4`) Number of batches to prefetch per worker.
 
-- **`--loader-slots`** (int, default: `4`) Number of pinned memory buffers that the dataloader workers write batches into. More buffers load data faster, until loading is no longer the bottleneck, but each one costs RAM (one batch, e.g. 3.2 GB for Qwen3-8B with `--total-seq-len 65536`). We measured the default on Hopper (H100), where 4 keeps the trainer busy. Faster GPUs may need more. `0` uses PyTorch's regular DataLoader (slower).
+- **`--loader-slots`** (int, default: `4`) Number of pinned memory buffers that the dataloader workers write batches into. More buffers load data faster, until loading is no longer the bottleneck, but each one costs RAM (one batch, e.g. 3.2 GB for Qwen3-8B with `--total-seq-len 65536`). We measured the default on H100 and B200, where 4 keeps the trainer busy. `0` uses PyTorch's regular DataLoader (slower).
 
 ### Checkpoint Arguments
 
