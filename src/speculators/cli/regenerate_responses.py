@@ -401,6 +401,33 @@ def _sample_from_response(
     return sample, assistant_msg, tool_calls
 
 
+def _conversation_overrides(
+    reasoning_effort: str | None,
+    temperature: float | None,
+    thinking: bool | None,
+    sampling_params: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the per-conversation sampling overrides for one request.
+
+    Non-None settings win over ``sampling_params``; a sampled thinking mode
+    merges into ``chat_template_kwargs`` preserving user-supplied keys.
+    """
+    overrides = {
+        k: v
+        for k, v in (
+            ("reasoning_effort", reasoning_effort),
+            ("temperature", temperature),
+        )
+        if v is not None
+    }
+    if thinking is not None:
+        overrides["chat_template_kwargs"] = {
+            **(sampling_params.get("chat_template_kwargs") or {}),
+            "enable_thinking": thinking,
+        }
+    return overrides
+
+
 async def regenerate_conversation(
     post_fn,
     item: dict[str, Any],
@@ -413,6 +440,7 @@ async def regenerate_conversation(
     detokenize: Callable[[list[int]], str],
     reasoning_effort: str | None = None,
     temperature: float | None = None,
+    thinking: bool | None = None,
 ) -> bool:
     """Regenerate one conversation into per-generation boundary samples.
 
@@ -445,14 +473,9 @@ async def regenerate_conversation(
         # Tool-call loop: a tool call splices a cached result and continues;
         # a final answer ends the turn.
         while True:
-            overrides = {
-                k: v
-                for k, v in (
-                    ("reasoning_effort", reasoning_effort),
-                    ("temperature", temperature),
-                )
-                if v is not None
-            }
+            overrides = _conversation_overrides(
+                reasoning_effort, temperature, thinking, sampling_params
+            )
             recorded_params = {**sampling_params, **overrides}
             payload: dict[str, Any] = {
                 # Spread first: the keys below are ours to own and must not be
@@ -610,6 +633,7 @@ async def _worker(
                 detokenize=detokenize,
                 reasoning_effort=item.get("reasoning_effort"),
                 temperature=item.get("temperature"),
+                thinking=item.get("thinking"),
             )
             # Written only after the conversation finishes -- a clean truncation
             # included, since rerunning it would truncate again. An exception
@@ -697,6 +721,7 @@ async def _run(  # noqa: C901
     max_retries: int,
     reasoning_effort_dist: dict[str, float] | None,
     temperature_dist: dict[str, float] | None,
+    thinking_dist: dict[bool, float] | None,
     seed: int | None,
 ) -> None:
     """Main async function to process dataset through vLLM endpoints."""
@@ -711,7 +736,9 @@ async def _run(  # noqa: C901
         typer.echo(f"Reasoning effort distribution: {reasoning_effort_dist}")
     if temperature_dist:
         typer.echo(f"Temperature distribution: {temperature_dist}")
-    if reasoning_effort_dist or temperature_dist:
+    if thinking_dist:
+        typer.echo(f"Thinking distribution: {thinking_dist}")
+    if reasoning_effort_dist or temperature_dist or thinking_dist:
         typer.echo(f"Sampling seed: {seed}")
 
     # Decoder for the review-only `text` twin; see build_detokenizer.
@@ -860,6 +887,10 @@ async def _run(  # noqa: C901
                             weights=list(temperature_dist.values()),
                         )[0]
                     )
+                if thinking_dist is not None:
+                    queue_item["thinking"] = rng.choices(
+                        list(thinking_dist), weights=list(thinking_dist.values())
+                    )[0]
                 await queue.put(queue_item)
                 processed_count += 1
 
@@ -889,6 +920,33 @@ def _validate_dataset(value: str) -> str:
     if not dataset_path.is_file():
         raise typer.BadParameter(f"dataset file does not exist: {value}")
     return str(dataset_path)
+
+
+def _parse_enable_thinking(value: str | None) -> dict[bool, float] | None:
+    """Parse ``--enable-thinking``: fixed bool or JSON weights dict.
+
+    ``true``/``false`` normalize to a single-entry distribution; a JSON
+    object must have ``"true"``/``"false"`` keys. Raises ``BadParameter``
+    on anything else.
+    """
+    if value is None:
+        return None
+    stripped = value.strip().lower()
+    if stripped in ("true", "false"):
+        return {stripped == "true": 1.0}
+    try:
+        raw = json.loads(value)
+    except json.JSONDecodeError as e:
+        raise typer.BadParameter(f"--enable-thinking is not valid JSON: {e}") from e
+    if (
+        not isinstance(raw, dict)
+        or not raw
+        or not all(k in ("true", "false") for k in raw)
+    ):
+        raise typer.BadParameter(
+            '--enable-thinking must be a non-empty JSON object with keys "true"/"false"'
+        )
+    return {k == "true": float(v) for k, v in raw.items()}
 
 
 def regenerate_responses(
@@ -997,6 +1055,17 @@ def regenerate_responses(
             ),
         ),
     ] = None,
+    enable_thinking: Annotated[
+        str | None,
+        typer.Option(
+            help=(
+                "Thinking on/off per conversation: either a fixed value "
+                "'true' or 'false', or a JSON dict of value to weight for "
+                "random selection, weights must sum to 1.0, e.g. "
+                '\'{"true": 0.7, "false": 0.3}\''
+            ),
+        ),
+    ] = None,
     seed: Annotated[
         int | None,
         typer.Option(
@@ -1033,10 +1102,13 @@ def regenerate_responses(
     )
     parsed_temperature = json.loads(temperature) if temperature is not None else None
 
+    parsed_thinking_dist = _parse_enable_thinking(enable_thinking)
+
     weight_tol = 1e-6
     for flag, dist in [
         ("--reasoning-effort", parsed_reasoning_effort),
         ("--temperature", parsed_temperature),
+        ("--enable-thinking", parsed_thinking_dist),
     ]:
         if dist is not None and abs(sum(dist.values()) - 1.0) > weight_tol:
             total = sum(dist.values())
@@ -1065,6 +1137,7 @@ def regenerate_responses(
                 max_retries=max_retries,
                 reasoning_effort_dist=parsed_reasoning_effort,
                 temperature_dist=parsed_temperature,
+                thinking_dist=parsed_thinking_dist,
                 seed=seed,
             )
         )
