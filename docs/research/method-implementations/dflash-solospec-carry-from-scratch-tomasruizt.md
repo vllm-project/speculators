@@ -52,7 +52,7 @@ AL over 100 GSM8K test and 100 HumanEval prompts, K=15, greedy, `max_tokens` 102
 
 | Seed (schedule) | Checkpoint | Thinking | Control | Carry on | Carry off | Carry on minus control (95% CI) |
 | --------------- | ---------- | -------- | ------- | -------- | --------- | ------------------------------- |
-| 42 (2 epochs)   | epoch 1    | on       | 2.930   | 2.984    | 2.856     | +0.053 (+0.032 to +0.074)       |
+| 42 (2 epochs)   | epoch 1    | on       | 2.930   | 2.976    | 2.856     | +0.046 (+0.027 to +0.064)       |
 | 42 (2 epochs)   | epoch 2    | on       | 3.323   | 3.380    | 3.231     | +0.057 (+0.035 to +0.081)       |
 | 42 (2 epochs)   | epoch 1    | off      | 2.786   | 2.821    | 2.716     | +0.036 (+0.014 to +0.056)       |
 | 42 (2 epochs)   | epoch 2    | off      | 3.204   | 3.249    | 3.087     | +0.045 (+0.016 to +0.073)       |
