@@ -8,8 +8,9 @@ import torch
 from transformers import Qwen3Config
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
-from speculators.convert.dflash.converter import DFlashConverter
+from speculators.convert.dflash.converter import DFlash2Converter, DFlashConverter
 from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
+from speculators.models.dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 _HIDDEN = 16
@@ -38,6 +39,35 @@ def _tiny_dflash_config(num_aux_layers=1):
         mask_token_id=1,
         speculators_config=SpeculatorsConfig(
             algorithm="dflash",
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(name_or_path="dummy", architectures=[]),
+        ),
+    )
+
+
+def _tiny_dflash2_config(num_aux_layers=1):
+    return DFlash2SpeculatorConfig(
+        transformer_layer_config=Qwen3Config(
+            vocab_size=32,
+            hidden_size=_HIDDEN,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=_NUM_HEADS,
+            num_key_value_heads=_NUM_KV_HEADS,
+            head_dim=_HEAD_DIM,
+            max_position_embeddings=32,
+        ),
+        draft_vocab_size=32,
+        block_size=4,
+        aux_hidden_state_layer_ids=list(range(num_aux_layers)),
+        mask_token_id=1,
+        conv_kernel_size=2,
+        conv_group_size=4,
+        selector_rank=8,
+        selector_top_k=4,
+        speculators_config=SpeculatorsConfig(
+            algorithm="dflash2",
             proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
             default_proposal_method="greedy",
             verifier=VerifierConfig(name_or_path="dummy", architectures=[]),
@@ -292,3 +322,152 @@ class TestMultimodalVerifier:
         )
         with pytest.raises(ValueError, match="Architecture mismatch"):
             DFlashConverter()._build_config(_source_config(), "some/model", None)
+
+
+class TestDFlash2Converter:
+    @staticmethod
+    def _dflash2_source_config(**overrides):
+        config = _source_config(
+            architectures=["DFlash2DraftModel"],
+            block_size=None,
+            dflash_config={
+                "block_size": 8,
+                "mask_token_id": 248077,
+                "target_layer_ids": [1, 9, 17, 25, 33],
+                "conv_kernel_size": 3,
+                "conv_group_size": 8,
+                "selector_rank": 128,
+                "selector_top_k": 4,
+            },
+        )
+        config.update(overrides)
+        return config
+
+    @staticmethod
+    def _mock_verifier_weights() -> dict[str, torch.Tensor]:
+        return {
+            "embed_tokens.weight": torch.ones(32, _HIDDEN),
+            "lm_head.weight": torch.ones(32, _HIDDEN),
+            "model.norm.weight": torch.ones(_HIDDEN),
+        }
+
+    @patch("speculators.convert.dflash.converter.PretrainedConfig.get_config_dict")
+    def test_build_config_reads_dflash2_knobs(self, mock_get_config):
+        mock_get_config.return_value = (
+            {
+                "hidden_size": 4096,
+                "num_hidden_layers": 36,
+                "architectures": ["Qwen3ForCausalLM"],
+            },
+            None,
+        )
+        config = DFlash2Converter()._build_config(
+            self._dflash2_source_config(), "Qwen/Qwen3-8B", None
+        )
+
+        assert isinstance(config, DFlash2SpeculatorConfig)
+        assert config.speculators_model_type == "dflash2"
+        assert config.speculators_config.algorithm == "dflash2"
+        assert config.block_size == 8
+        assert config.mask_token_id == 248077
+        assert config.conv_kernel_size == 3
+        assert config.conv_group_size == 8
+        assert config.selector_rank == 128
+        assert config.selector_top_k == 4
+        assert config.aux_hidden_state_layer_ids == [2, 10, 18, 26, 34]
+
+    @patch("speculators.convert.dflash.converter.PretrainedConfig.get_config_dict")
+    def test_build_config_missing_knobs_use_defaults(self, mock_get_config):
+        mock_get_config.return_value = (
+            {"hidden_size": 4096, "num_hidden_layers": 36},
+            None,
+        )
+        source = self._dflash2_source_config(
+            dflash_config={"block_size": 8, "target_layer_ids": [1, 9]}
+        )
+        config = DFlash2Converter()._build_config(source, "Qwen/Qwen3-8B", None)
+
+        assert isinstance(config, DFlash2SpeculatorConfig)
+        assert config.conv_kernel_size == 2
+        assert config.conv_group_size == 16
+        assert config.selector_rank == 256
+        assert config.selector_top_k == 16
+
+    @patch("speculators.convert.dflash.converter.PretrainedConfig.get_config_dict")
+    def test_build_config_top_level_knobs_stripped_from_transformer_config(
+        self, mock_get_config
+    ):
+        mock_get_config.return_value = (
+            {"hidden_size": 4096, "num_hidden_layers": 36},
+            None,
+        )
+        source = self._dflash2_source_config(
+            dflash_config={"block_size": 8, "target_layer_ids": [1, 9]},
+            conv_kernel_size=3,
+            selector_rank=64,
+        )
+        config = DFlash2Converter()._build_config(source, "Qwen/Qwen3-8B", None)
+
+        assert config.conv_kernel_size == 3
+        assert config.selector_rank == 64
+        assert not hasattr(config.transformer_layer_config, "conv_kernel_size")
+        assert not hasattr(config.transformer_layer_config, "selector_rank")
+
+    @patch("speculators.convert.dflash.converter.PretrainedConfig.get_config_dict")
+    def test_build_config_rejects_bool_knob(self, mock_get_config):
+        mock_get_config.return_value = (
+            {"hidden_size": 4096, "num_hidden_layers": 36},
+            None,
+        )
+        source = self._dflash2_source_config()
+        source["dflash_config"]["conv_kernel_size"] = True
+        with pytest.raises(ValueError, match="conv_kernel_size"):
+            DFlash2Converter()._build_config(source, "Qwen/Qwen3-8B", None)
+
+    def test_save_and_validate_roundtrip(self, tmp_path):
+        config = _tiny_dflash2_config()
+        source_model = DFlash2DraftModel(config=config)
+        verifier_keys = {
+            "embed_tokens.weight",
+            "lm_head.weight",
+            "verifier_lm_head.weight",
+            "verifier_norm.weight",
+        }
+        flat_weights = {
+            key.removeprefix("backbone."): tensor.to(torch.bfloat16).contiguous()
+            for key, tensor in source_model.state_dict().items()
+            if key not in verifier_keys
+        }
+
+        with patch(
+            "speculators.utils.loading.load_model_layers",
+            return_value=self._mock_verifier_weights(),
+        ):
+            saved = DFlash2Converter()._save(config, flat_weights, tmp_path)
+            DFlash2Converter()._validate(saved)
+
+    def test_validate_catches_nan_in_selector_weights(self, tmp_path):
+        model = DFlash2DraftModel(config=_tiny_dflash2_config())
+        with torch.no_grad():
+            model.candidate_selector.hidden_projection.weight.fill_(float("nan"))
+        model.save_pretrained(str(tmp_path))
+
+        with (
+            patch(
+                "speculators.utils.loading.load_model_layers",
+                return_value=self._mock_verifier_weights(),
+            ),
+            pytest.raises(
+                ValueError,
+                match=(
+                    r"Converted checkpoint has NaN in "
+                    r"candidate_selector\.hidden_projection\.weight"
+                ),
+            ),
+        ):
+            DFlash2Converter()._validate(tmp_path)
+
+    def test_unexpected_keys_error_names_dflash2_model(self, tmp_path):
+        config = _tiny_dflash2_config()
+        with pytest.raises(ValueError, match="DFlash2DraftModel"):
+            DFlash2Converter()._save(config, {"bogus.weight": torch.zeros(1)}, tmp_path)
