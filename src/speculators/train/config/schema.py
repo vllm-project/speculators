@@ -313,6 +313,15 @@ class LossArgs(_Group):
         "fused_linear (DFlash only) computes the loss from hidden states in row "
         "chunks without materializing the draft logits.",
     )
+    anchor_chunk_size: int = Field(
+        default=0,
+        ge=0,
+        description="DFlash only: chunk the vocab projections (draft logits and "
+        "verifier targets) this many anchors at a time; 0 disables chunking. "
+        "Bounds the projection/loss peak at O(anchor_chunk_size * block_size * "
+        "vocab) instead of O(positions * vocab). Requires a fused loss "
+        "implementation.",
+    )
     loss_fn: str | None = Field(
         default=None,
         description="Loss function specification. A name (kl_div, rkl, jsd, ce, tv, "

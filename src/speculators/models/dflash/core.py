@@ -15,6 +15,7 @@ from speculators.models.dflash.attention import create_anchor_block_mask_mod
 from speculators.models.dflash.backbone import DFlashBackbone
 from speculators.models.dflash.metrics import (
     compute_metrics,
+    compute_metrics_chunked_from_hidden,
     compute_metrics_from_hidden,
 )
 from speculators.models.dflash.utils import (
@@ -318,9 +319,15 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             Tuple of (train_call_kwargs, val_call_kwargs)
         """
         implementation = kwargs.get("loss_implementation", "fused")
+        anchor_chunk_size = kwargs.get("anchor_chunk_size", 0)
         # fused_linear computes the same fused losses from hidden states; the
         # config is resolved as "fused" and forward takes the hidden-state path.
-        fused_linear = implementation == "fused_linear"
+        fused_linear = implementation == "fused_linear" or anchor_chunk_size > 0
+        if anchor_chunk_size > 0 and implementation == "eager":
+            raise ValueError(
+                "--anchor-chunk-size requires a fused loss implementation; eager "
+                "terms cannot be computed chunk-wise from hidden states."
+            )
         loss_config = resolve_loss_config(
             kwargs["loss_fn"], "fused" if fused_linear else implementation
         )
@@ -337,6 +344,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
             "fused_linear": fused_linear,
+            "anchor_chunk_size": anchor_chunk_size,
         }
         return dict(shared), dict(shared)
 
@@ -412,25 +420,39 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
         return full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid
 
+    def _target_indices(
+        self,
+        verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
+        block_positions: torch.Tensor,  # [num_blocks * block_size]
+    ) -> torch.Tensor:
+        """Row indices into the verifier states feeding each target position."""
+        total_seq_len = verifier_last_hidden_states.shape[1]
+        if self.config.sample_from_anchor:
+            return block_positions
+        # Equivalent to the ``torch.roll(..., 1, dims=1)`` shift in
+        # ``_build_targets``, expressed as an index so the verifier head can
+        # be applied per chunk instead of over the full sequence.
+        return (block_positions - 1) % total_seq_len
+
     def _build_targets(
         self,
         verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
         block_positions: torch.Tensor,  # [num_blocks * block_size]
     ) -> torch.Tensor:  # [1, num_blocks * block_size, draft_vocab_size]
         """Build verifier-logit targets for the selected draft block positions."""
-        total_seq_len = verifier_last_hidden_states.shape[1]
-
         with torch.no_grad():
             # If there are fewer block positions than base positions, compute
             # the verifier head only for the positions used as targets.
-            if block_positions.numel() < total_seq_len:
-                target_indices = (
-                    block_positions
-                    if self.config.sample_from_anchor
-                    else (block_positions - 1) % total_seq_len
-                )
+            if block_positions.numel() < verifier_last_hidden_states.shape[1]:
                 return self.verifier_lm_head(
-                    self.verifier_norm(verifier_last_hidden_states[:, target_indices])
+                    self.verifier_norm(
+                        verifier_last_hidden_states[
+                            :,
+                            self._target_indices(
+                                verifier_last_hidden_states, block_positions
+                            ),
+                        ]
+                    )
                 )
 
             verifier_logits = self.verifier_lm_head(
@@ -532,6 +554,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         materialize_logits: bool = True,
         *,
         fused_linear: bool = False,
+        anchor_chunk_size: int = 0,
         correction_kwargs=None,
         loss_kwargs=None,
         **backbone_kwargs,
@@ -540,6 +563,29 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
         )
         hidden = self.backbone(*inputs, **backbone_kwargs)
+        if anchor_chunk_size > 0:
+            # RFC #1250: chunk both vocab projections (draft logits and
+            # verifier targets) over whole anchor blocks; neither is ever
+            # materialized over the full position range.
+            loss, metrics = compute_metrics_chunked_from_hidden(
+                hidden,
+                self.lm_head.weight,
+                verifier_last_hidden_states,
+                self._target_indices(
+                    verifier_last_hidden_states, layout.block_positions
+                ),
+                layout.loss_mask,
+                self.verifier_lm_head,
+                self.verifier_norm,
+                anchor_chunk_size,
+                self.block_size,
+                loss_config=loss_config,
+                gamma=gamma,
+                per_position_loss_weight=per_position_loss_weight,
+                dpace_alpha=dpace_alpha,
+                sample_from_anchor=self.config.sample_from_anchor,
+            )
+            return None, loss, metrics
         logits = (
             self.lm_head(hidden) if materialize_logits and not fused_linear else hidden
         )
