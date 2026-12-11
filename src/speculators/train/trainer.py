@@ -37,6 +37,7 @@ from speculators.train.distributed import (
     is_distributed,
 )
 from speculators.train.graceful_shutdown import with_graceful_shutdown
+from speculators.train.hostcensus import host_census_probe
 from speculators.train.optimizers import build_optimizers
 from speculators.train.recovery import BatchRecoveryCoordinator
 from speculators.train.utils import normalize_counted_metrics
@@ -833,6 +834,7 @@ class Trainer:
                     extra={"step": self.global_step},
                 )
             self.global_step += 1
+            host_census_probe(self, self.global_step)
             if step_callback is not None:
                 step_callback()
 
