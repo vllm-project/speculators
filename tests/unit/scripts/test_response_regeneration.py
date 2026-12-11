@@ -786,6 +786,63 @@ def test_extract_conversation_pairs_hermes_results_with_tool_names():
 # --- per-response validation guards (the empty-content-is-a-tool-call bug fix) ---
 
 
+def test_sample_from_response_keeps_reasoning_cutoff_length_truncation():
+    """Thinking-only output cut by max_tokens is kept, flagged reasoning_cutoff."""
+
+    resp = {
+        "choices": [
+            {
+                "message": {"content": None, "reasoning": "let me think..."},
+                "finish_reason": "length",
+                "token_ids": [7, 8],
+            }
+        ],
+        "prompt_token_ids": [1, 2, 3],
+        "usage": {"completion_tokens": 2},
+    }
+    sample, assistant_msg, tool_calls = _sample_from_response(
+        resp,
+        detokenize=_detok,
+        conv_id="c",
+        sample_index=0,
+        idx=0,
+        endpoint="ep",
+        sampling_params={},
+    )
+
+    assert sample["metadata"]["reasoning_cutoff"] is True
+    assert sample["loss_mask"] == [0, 0, 0, 1, 1]
+    # The reasoning text keeps the multi-turn prefix coherent.
+    assert assistant_msg == {"role": "assistant", "content": "let me think..."}
+    assert tool_calls is None
+
+
+def test_sample_from_response_still_rejects_reasoning_without_truncation():
+    """Empty content with finish=stop stays an error (nothing usable)."""
+
+    resp = {
+        "choices": [
+            {
+                "message": {"content": None, "reasoning": "partial thought"},
+                "finish_reason": "stop",
+                "token_ids": [7, 8],
+            }
+        ],
+        "prompt_token_ids": [1, 2, 3],
+        "usage": {"completion_tokens": 2},
+    }
+    with pytest.raises(ValueError, match="empty assistant generation"):
+        _sample_from_response(
+            resp,
+            detokenize=_detok,
+            conv_id="c",
+            sample_index=0,
+            idx=0,
+            endpoint="ep",
+            sampling_params={},
+        )
+
+
 def test_sample_from_response_rejects_empty_and_missing_token_ids():
     # Neither content nor tool_calls -> empty generation.
     with pytest.raises(ValueError, match="empty assistant generation"):

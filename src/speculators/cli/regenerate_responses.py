@@ -353,11 +353,18 @@ def _sample_from_response(
     message = choice["message"]
     content = message.get("content")
     tool_calls = message.get("tool_calls")
+    reasoning = message.get("reasoning")
+    reasoning_cutoff = False
 
     # A tool call legitimately has empty content; only a wholly empty generation
-    # corrupts the next prefix and must fail the conversation.
+    # corrupts the next prefix and must fail the conversation. Thinking-only
+    # output cut off by max_tokens is kept as a valid sample.
     if not content and not tool_calls:
-        raise ValueError(f"empty assistant generation (sample {sample_index})")
+        if reasoning and choice.get("finish_reason") == "length":
+            content = reasoning
+            reasoning_cutoff = True
+        else:
+            raise ValueError(f"empty assistant generation (sample {sample_index})")
 
     prompt_token_ids = data.get("prompt_token_ids")
     completion_token_ids = choice.get("token_ids")
@@ -392,6 +399,7 @@ def _sample_from_response(
         "metadata": {
             "idx": idx,
             "finish_reason": choice.get("finish_reason"),
+            "reasoning_cutoff": reasoning_cutoff,
             "is_tool_call": bool(tool_calls),
             "usage": data.get("usage") or {},
             "endpoint": endpoint,
