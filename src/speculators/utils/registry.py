@@ -47,6 +47,21 @@ class ClassRegistryMixin:
     registry_populated: ClassVar[bool] = False
 
     @classmethod
+    def get_class(cls, name: str) -> type[Any]:
+        """Return the class registered under *name*.
+
+        Implementation modules must already have been imported. Raises a
+        ``KeyError`` with the available names when *name* is unknown.
+        """
+        registry = cls.registry or {}
+        try:
+            return registry[name]
+        except KeyError:
+            raise KeyError(
+                f"No class registered under '{name}'. Available: {sorted(registry)}"
+            ) from None
+
+    @classmethod
     def register(cls, name: str | None = None) -> Callable[[type[Any]], type[Any]]:
         """
         An invoked class decorator that registers that class with the registry under
