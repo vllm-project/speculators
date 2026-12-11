@@ -18,6 +18,7 @@ Classes:
         compatibility
 """
 
+import logging
 import os
 from importlib.metadata import version
 from typing import Any, ClassVar
@@ -29,12 +30,15 @@ from pydantic import (
     Field,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 from transformers import AutoConfig, PretrainedConfig
 
 from speculators.proposals import TokenProposalConfig
 from speculators.utils import PydanticClassRegistryMixin, ReloadableBaseModel
+
+logger = logging.getLogger("speculators")
 
 __all__ = [
     "SpeculatorModelConfig",
@@ -153,6 +157,39 @@ class SpeculatorsConfig(ReloadableBaseModel):
             "compatibility for a new verifier, if needed."
         ),
     )
+    languages: list[str] | None = Field(
+        default=None,
+        description=(
+            "BCP 47 tags (e.g. 'en', 'zh-Hans') of the languages the training data "
+            "and draft vocabulary were built for. Set only when the trainer declares "
+            "them; unset means unknown. Not written to the config when unset."
+        ),
+    )
+
+    @field_validator("languages", mode="before")
+    @classmethod
+    def _normalize_languages(cls, value: Any) -> list[str] | None:
+        # Strip tags. Treat malformed values as unset, as vLLM does: metadata must
+        # never block loading a checkpoint, and unset is not written back.
+        if value is None:
+            return None
+        if isinstance(value, list) and all(isinstance(tag, str) for tag in value):
+            tags = [tag.strip() for tag in value]
+            if tags and all(tags):
+                return tags
+        logger.warning(
+            "Ignoring speculators_config.languages=%r: expected a non-empty list of "
+            "BCP 47 tags such as ['en', 'zh-Hans'].",
+            value,
+        )
+        return None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_languages(self, handler) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("languages") is None:
+            data.pop("languages", None)
+        return data
 
     @model_validator(mode="after")
     def check_default_proposal_method(self) -> "SpeculatorsConfig":
