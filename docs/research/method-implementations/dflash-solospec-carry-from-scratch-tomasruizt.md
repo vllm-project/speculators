@@ -1,0 +1,134 @@
+---
+title: "SoloSpec-style top-k carry for DFlash: Speculators training and vLLM serving (@tomasruizt)"
+tags:
+  - DFlash
+  - SoloSpec
+  - Qwen3
+  - Training
+  - vLLM
+---
+
+<div class="entry-byline" markdown>
+[![tomasruizt](https://github.com/tomasruizt.png?size=64){ .entry-avatar }](https://github.com/tomasruizt)
+**[@tomasruizt](https://github.com/tomasruizt)** posted on **2026-12-11**
+</div>
+
+# SoloSpec-style top-k carry for DFlash: Speculators training and vLLM serving (@tomasruizt)
+
+## At a glance
+
+|                        |                                                                                                                                                                                                                                                                                                            |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Method**             | Top-k carry from SoloSpec ([vLLM PR #71887](https://github.com/vllm-project/vllm/pull/71887)): after a rejection, the next draft block starts each slot from the probability-weighted embedding of the verifier's top k tokens at that position, instead of the mask token.                                |
+| **Implemented in**     | Both. Training in Speculators ([tomasruizt/speculators `carry-dflash`](https://github.com/tomasruizt/speculators/tree/carry-dflash) at `1cfb8bc9`), serving in vLLM ([tomasruizt/vllm `carry-gate0`](https://github.com/tomasruizt/vllm/tree/carry-gate0) at `be5189c2bb`, on top of the SoloSpec branch). |
+| **Landed as**          | Not submitted. Both are fork branches.                                                                                                                                                                                                                                                                     |
+| **Scope**              | DFlash, Qwen3-4B target with the z-lab b16 drafter architecture, BF16, greedy decoding, TP1 serving, DDP training. Carry is trained on simulated speculative rounds (rejection memory).                                                                                                                    |
+| **Not supported**      | Sampling with temperature > 0 was not tested. vLLM's torch.compile cache does not key on the carry setting, so a cached graph from a run with carry off silently drops the carry. Evals must set `VLLM_DISABLE_COMPILE_CACHE=1`.                                                                           |
+| **Correctness check**  | Indirect. A drafter trained with carry loses 0.06 to 0.15 AL when served with carry off, so vLLM delivers a carry the model was trained to use. No direct train/serve parity check of the carry rows.                                                                                                      |
+| **Status**             | Prototype                                                                                                                                                                                                                                                                                                  |
+| **Smoke-test numbers** | Carry on minus control: +0.02 to +0.10 AL (about 1 to 3%) across 2 seeds, 2 checkpoints each and thinking on/off. Absolute AL 2.4 to 3.4, untuned.                                                                                                                                                         |
+
+## Summary
+
+We implemented top-k carry training for DFlash in Speculators and carry serving in vLLM, and trained two drafters from scratch for each of two seeds, one with carry and one without (control). Carry on beats the control in all 8 comparisons, by +0.02 to +0.10 AL, and the paired 95% CI excludes 0 in 6 of them. The gain is small. This report reaches "runs" and "correct" (indirectly), with a small, untuned acceptance gain.
+
+## Results
+
+### Does it run?
+
+- Training: 4 DDP trainers plus 4 vLLM extraction engines (data parallel) on one 8×A100 node per arm, 262K tokens per step, at about 6.9 s per step. The extraction engines are the bottleneck.
+- Serving: `vllm.LLM` with DFlash, K=15, greedy, max 32 sequences, torch.compile and CUDA graphs at their defaults, prefix caching off, one A100 per eval.
+
+### Is it correct?
+
+| Check                           | Reference                                                                                                                      | Result                                                                                                         |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| The served model uses the carry | Same checkpoint served with carry off                                                                                          | Carry off is 0.06 to 0.15 AL below carry on in every eval (paired CI excludes 0)                               |
+| Carry training path             | Overfit test on 16 samples with an oracle carry (the true token), against the same training without carry (`carry_overfit.py`) | Held-out accuracy on carried slots rises from 0.25 to 0.61 with the oracle carry, and stays at 0.34 without it |
+
+### Smoke-test performance
+
+AL over 100 GSM8K test and 100 HumanEval prompts, K=15, greedy, `max_tokens` 1024. The CI is a paired bootstrap over prompts of carry on minus control. It covers eval noise only, not training noise. Untuned.
+
+| Seed (schedule) | Checkpoint | Thinking | Control | Carry on | Carry off | Carry on minus control (95% CI) |
+| --------------- | ---------- | -------- | ------- | -------- | --------- | ------------------------------- |
+| 42 (2 epochs)   | epoch 1    | on       | 2.93    | 2.98     | 2.86      | +0.03 to +0.07                  |
+| 42 (2 epochs)   | epoch 2    | on       | 3.32    | 3.38     | 3.23      | +0.04 to +0.08                  |
+| 42 (2 epochs)   | epoch 1    | off      | 2.79    | 2.89     | 2.78      | +0.08 to +0.13                  |
+| 42 (2 epochs)   | epoch 2    | off      | 3.21    | 3.31     | 3.16      | +0.07 to +0.13                  |
+| 1 (1 epoch)     | half epoch | on       | 2.53    | 2.55     | 2.47      | +0.01 to +0.04                  |
+| 1 (1 epoch)     | epoch 1    | on       | 2.93    | 2.94     | 2.86      | -0.00 to +0.04                  |
+| 1 (1 epoch)     | half epoch | off      | 2.39    | 2.41     | 2.32      | -0.00 to +0.05                  |
+| 1 (1 epoch)     | epoch 1    | off      | 2.76    | 2.82     | 2.69      | +0.03 to +0.08                  |
+
+Train and validation loss of the two arms overlap (seed 42 validation loss after 2 epochs: carry 0.615, control 0.616). Carry only changes the rounds right after a rejection, so a gain of a few percent in AL does not show in the averaged loss.
+
+For reference, the published `z-lab/Qwen3-4B-DFlash-b16` reaches AL 6.44 with thinking off and 2.68 with thinking on in the same harness. Our drafters are far weaker with thinking off because all their training responses were generated with thinking on.
+
+## Observations
+
+- Carry must come from simulated rounds. In DFlash training, the verifier's top k at a teacher-forced position are the loss targets, so a teacher-forced carry leaks the answer. We build the carry from the verifier's logits on the prefix plus the drafter's own rejected drafts, with branch requests to a vLLM extraction server.
+- Fine-tuning the published z-lab drafter with carry did not help. Without a gate, carry on fell from 3.82 (control) to 3.10 AL. With a zero-initialized per-dimension gate, carry on, carry off and the control all reached 3.60, and the learned gate stayed near 0. Training from scratch is where the carry gained AL.
+- The runs differ from seed to seed: the gain at the end of training is +0.06 AL for seed 42 and +0.02 for seed 1 with thinking on. Two seeds are too few to estimate that variance well.
+- The training data are 64K records (about 149M tokens) of Qwen3-4B responses with thinking on. About a quarter were truncated at 3072 tokens. This limits absolute AL, especially with thinking off.
+- The evals run with thinking on are cut at 1024 tokens, so they measure AL on the start of the reasoning trace.
+- The trainer's mid-epoch checkpoints are overwritten by the end-of-epoch save. The branch adds `--keep-mid-epoch-checkpoints` to keep a copy of each.
+
+## Setup
+
+- Target: `Qwen/Qwen3-4B`, BF16
+- Drafter: z-lab b16 DFlash architecture (`z-lab/Qwen3-4B-DFlash-b16` converted with Speculators), random init, aux layers 2, 10, 18, 26, 34
+- Training: Muon (lr 6e-4, Muon lr 3e-3), cosine schedule with 5% warmup, 65,536 tokens per trainer per step (262K global), sampled anchors (40 per document, at most 1536 per batch), carry top 8, seed 42 for 2 epochs or seed 1 for 1 epoch
+- Data: Qwen3-4B responses (thinking on, `--max-tokens 3072`) to MagPie (29,076 records), GSM8K train (7,473) and UltraChat (27,696 per-turn records), packed to 4096 tokens
+- Evaluation: 100 GSM8K test and 100 HumanEval prompts, chat template with thinking on or off, K=15, temperature 0, `max_tokens` 1024, `VLLM_DFLASH_CARRY_TOP_K` 8 (carry on) or 0, `VLLM_DISABLE_COMPILE_CACHE=1`
+- Software: vLLM `be5189c2bb` (main `a43016526d` from 2026-12-06 plus the SoloSpec and carry commits), Speculators `1cfb8bc9`, PyTorch 2.14.1, transformers 5.19.0, CUDA 13.0
+- Hardware: 8× A100-SXM4-80GB per training arm, 1 A100 per eval
+
+## Reproduction
+
+Scripts, setup at the pinned commits and exact commands: [vllm-scripts `experiments/carry_gate0`](https://github.com/tomasruizt/vllm-scripts/tree/master/experiments/carry_gate0).
+
+- Data: [tomasruiz/qwen3-4b-dflash-carry-data](https://huggingface.co/datasets/tomasruiz/qwen3-4b-dflash-carry-data)
+- Checkpoints: [tomasruiz/qwen3-4b-dflash-b16-carry-scratch](https://huggingface.co/tomasruiz/qwen3-4b-dflash-b16-carry-scratch), as `<seed>/<arm>/<checkpoint>`, each with its `train_command.txt`
+
+Training one arm (on its own node, from the experiment dir, after `setup.sh` and the data):
+
+```bash
+ARM=carry CARRY_TOP_K=8 bash scratch.sh     # control: ARM=control CARRY_TOP_K=0
+```
+
+which runs the trainers on 4 GPUs
+
+```bash
+SPECULATORS_VLLM_DP=4 python -m torch.distributed.run --standalone --nproc-per-node 4 -m speculators.train \
+    --speculator-type dflash --from-pretrained scratch-init \
+    --verifier-name-or-path Qwen/Qwen3-4B --data-path data50k/prepared \
+    --vllm-endpoint http://localhost:8200/v1 --on-missing generate \
+    --simulated-memory --memory-lookahead --carry-top-k 8 \
+    --block-size 16 --total-seq-len 65536 --epochs 2 \
+    --lr 6e-4 --scheduler-type cosine --scheduler-warmup-ratio 0.05 --seed 42 \
+    --optimizer muon --muon-lr 3e-3 --memory-anchors sampled --memory-branches 40 \
+    --max-anchors 1536 --max-memory-rows 24576 --checkpoint-freq 0.5 \
+    --keep-mid-epoch-checkpoints --train-data-ratio 0.98 --save-path runs/carry/checkpoints
+```
+
+against an extraction server on the other 4 GPUs:
+
+```bash
+HS_CONNECTORS_BRANCH_PREFILL=1 python scripts/launch_vllm.py Qwen/Qwen3-4B \
+    --hidden-states-path /tmp/carry_hs --target-layer-ids 2 10 18 26 34 --include-last-layer \
+    --provenance-dir runs/carry -- \
+    --port 8200 --block-size 16 --max-model-len 4096 --data-parallel-size 4 \
+    --max-num-batched-tokens 16384
+```
+
+Both processes have the Speculators branch's `src` and `hs_connectors/src` on `PYTHONPATH`. The reported runs did not yet pass `--provenance-dir` (the vLLM commit is pinned above). The seed-1 runs predate `--keep-mid-epoch-checkpoints`, so their half-epoch models were copied out by hand right after the save.
+
+Evals, one GPU per case (`evals.sh`):
+
+```bash
+VLLM_DFLASH_CARRY_TOP_K=8 VLLM_DISABLE_COMPILE_CACHE=1 python carry_run.py \
+    --drafter runs/carry/checkpoints/1 --out-dir results/s_carry_on_e1   # add --no-thinking for thinking off
+```
+
+`carry_run.py` builds `LLM(model="Qwen/Qwen3-4B", speculative_config={"method": "dflash", "model": <drafter>, "num_speculative_tokens": 15}, max_num_seqs=32, max_model_len=4096, enable_prefix_caching=False)` and logs every draft step to `carry_log.jsonl`. `al_compare.py` computes AL and the paired bootstrap CI from those logs.
