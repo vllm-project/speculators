@@ -210,7 +210,7 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             tc.hidden_size,
             eps=tc.rms_norm_eps,  # type: ignore[arg-type]
         )
-        self.verifier_norm.weight.requires_grad = False
+        self.verifier_norm.requires_grad_(False)
         # The layer only reads the prefix KV (see _TTTCache), so it may keep the
         # cache under gradient checkpointing.
         self.mtp_layers[0]._can_checkpoint_with_cache = True  # type: ignore[assignment]  # noqa: SLF001

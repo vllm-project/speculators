@@ -152,9 +152,14 @@ class DraftVocabMixin(nn.Module):
         if verifier_config.name_or_path is None:
             return
 
-        # Determine which weights to load based on model attributes
+        # Determine which weights to load based on model attributes.
+        # Parameterless norms (e.g. nn.Identity for verifiers with no final
+        # norm) do not request or load model.norm.weight.
+        has_verifier_norm_weight = (
+            getattr(getattr(self, "verifier_norm", None), "weight", None) is not None
+        )
         weights_to_load = ["embed_tokens.weight", "lm_head.weight"]
-        if hasattr(self, "verifier_norm"):
+        if has_verifier_norm_weight:
             weights_to_load.append("model.norm.weight")
 
         verifier_weights = load_model_layers(
@@ -195,8 +200,8 @@ class DraftVocabMixin(nn.Module):
             {"weight": lm_head_weight.detach().clone()}, strict=False
         )
 
-        # Load verifier norm weights if the model has verifier_norm
-        if hasattr(self, "verifier_norm"):
+        # Load verifier norm weights if the model has a parameterized verifier_norm
+        if has_verifier_norm_weight:
             if "model.norm.weight" not in verifier_weights:
                 warnings.warn(
                     f"Could not find final norm weights in "
@@ -215,7 +220,7 @@ class DraftVocabMixin(nn.Module):
         self.lm_head.weight.requires_grad_(False)
         self.verifier_lm_head.weight.requires_grad_(False)
         if hasattr(self, "verifier_norm"):
-            self.verifier_norm.weight.requires_grad_(False)  # type: ignore[union-attr]
+            self.verifier_norm.requires_grad_(False)  # type: ignore[union-attr]
 
 
 class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc]

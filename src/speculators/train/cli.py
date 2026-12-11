@@ -329,8 +329,13 @@ def load_draft_transformer_layer_config(
     """
     config_dict, _ = PretrainedConfig.get_config_dict(draft_config)
     if "transformer_layer_config" in config_dict:
-        # A full speculator config was passed; use only the decoder definition.
-        config_dict = config_dict["transformer_layer_config"]
+        # A full speculator config was passed; use only the decoder definition
+        # and strip verifier-specific aux_hidden_state pass-through metadata.
+        config_dict = {
+            k: v
+            for k, v in config_dict["transformer_layer_config"].items()
+            if k != "aux_hidden_state"
+        }
 
     model_type = config_dict.get("model_type")
     if not model_type:

@@ -123,18 +123,17 @@ def test_resolve_key_prefers_shortest_suffix():
     """When several keys share the searched suffix, the shortest (most specific)
     one wins via ``min(matches, key=len)``.
 
-    None of the keys match an alias here, so resolution falls through to the
-    generic ``norm.weight`` suffix scan and the tie-break is exercised directly
-    rather than short-circuited by an alias hit (see ``test_resolve_key_llm_aliases``
-    for the alias path).
+    None of the keys match a specific alias here, so resolution falls through to
+    the generic ``norm.weight`` suffix scan and the tie-break is exercised
+    directly rather than short-circuited by an alias hit (see
+    ``test_resolve_key_llm_aliases`` for the alias path).
     """
     wm = {
-        "model.audio.final_norm.weight": "shard-a.safetensors",
+        "model.text.decoder.norm.weight": "shard-a.safetensors",
         "model.text.norm.weight": "shard-b.safetensors",
     }
-    # Both keys end in "norm.weight" (reached via the model.norm.weight ->
-    # norm.weight alias); the shorter, more-specific key must win over the audio
-    # tower's norm.
+    # Both keys end in ".norm.weight" (reached via the model.norm.weight ->
+    # norm.weight alias); the shorter, more-specific key must win.
     assert _resolve_key("model.norm.weight", wm) == "model.text.norm.weight"
 
 
@@ -214,6 +213,128 @@ def test_resolve_key_llm_aliases():
     assert _resolve_key("embed_tokens.weight", wm) == "model.llm.embed.weight"
     assert _resolve_key("lm_head.weight", wm) == "model.llm.unembed.weight"
     assert _resolve_key("model.norm.weight", wm) == "model.llm.norm.weight"
+
+
+@pytest.mark.smoke
+def test_resolve_key_enforces_dot_segment_boundary():
+    """Suffix matching requires a dot boundary so partial segment names never match."""
+    wm = {
+        "mtp.layers.0.self_attn.q_norm.weight": "s0.safetensors",
+        "model.language_model.hyper_connection_mixer.hc_norm.weight": "s0.safetensors",
+        "model.layers.0.input_layernorm.weight": "s0.safetensors",
+        "model.custom_norm.weight": "s0.safetensors",
+        "model.audio.final_norm.weight": "s0.safetensors",
+        "model.custom_embed_tokens.weight": "s0.safetensors",
+        "model.custom_lm_head.weight": "s0.safetensors",
+    }
+    assert _resolve_key("model.norm.weight", wm) is None
+    assert _resolve_key("embed_tokens.weight", wm) is None
+    assert _resolve_key("lm_head.weight", wm) is None
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("wm", "expected"),
+    [
+        # RecurrentGemma layout: model.final_norm.weight alongside per-layer norms.
+        (
+            {
+                "model.layers.0.temporal_pre_norm.weight": "s0.safetensors",
+                "model.layers.0.channel_pre_norm.weight": "s0.safetensors",
+                "model.final_norm.weight": "s1.safetensors",
+            },
+            "model.final_norm.weight",
+        ),
+        # Unprefixed final_norm.weight exact alias match.
+        (
+            {"final_norm.weight": "s0.safetensors"},
+            "final_norm.weight",
+        ),
+        # Auxiliary audio final_norm must not hijack top-level model.final_norm.
+        (
+            {
+                "model.audio.final_norm.weight": "s0.safetensors",
+                "model.final_norm.weight": "s1.safetensors",
+            },
+            "model.final_norm.weight",
+        ),
+    ],
+    ids=["recurrent_gemma", "bare_final_norm", "prefers_text_over_audio_final_norm"],
+)
+def test_resolve_key_final_norm_alias(wm, expected):
+    """RecurrentGemma/Inkling ``final_norm.weight`` resolves while excluding aux."""
+    assert _resolve_key("model.norm.weight", wm) == expected
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "wm",
+    [
+        # Qwen4 multimodal layout: no text final norm, only vision/per-layer/MTP norms.
+        {
+            "model.language_model.embed_tokens.weight": "s0.safetensors",
+            "lm_head.weight": "s1.safetensors",
+            "model.visual.merger.norm.weight": "s2.safetensors",
+            "model.language_model.layers.0.linear_attn.norm.weight": "s0.safetensors",
+            "model.language_model.hyper_connection_mixer.hc_norm.weight": (
+                "s1.safetensors"
+            ),
+            "mtp.layers.0.self_attn.q_norm.weight": "s2.safetensors",
+        },
+        # Text-only / auxiliary-tower variants without a language-model final norm.
+        {
+            "model.language_model.embed_tokens.weight": "s0.safetensors",
+            "lm_head.weight": "s1.safetensors",
+            "mtp.norm.weight": "s2.safetensors",
+            "mtp_head.norm.weight": "s2.safetensors",
+            "mtp_layers.0.norm.weight": "s2.safetensors",
+            "model.vision_tower.norm.weight": "s2.safetensors",
+            "model.audio_tower.norm.weight": "s2.safetensors",
+            "backbone.layers.0.norm.weight": "s0.safetensors",
+        },
+    ],
+    ids=["qwen4_multimodal", "mtp_vision_audio_per_layer"],
+)
+def test_resolve_key_final_norm_rejects_auxiliary_and_per_layer_norms(wm):
+    """Non-text, per-layer, and MTP norms must not hijack a missing final norm."""
+    assert _resolve_key("model.norm.weight", wm) is None
+    assert (
+        _resolve_key("embed_tokens.weight", wm)
+        == "model.language_model.embed_tokens.weight"
+    )
+    assert _resolve_key("lm_head.weight", wm) == "lm_head.weight"
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("wm", "expected"),
+    [
+        # Qwen3.5 multimodal layout: shorter mtp/visual norms must not hijack text norm.
+        (
+            {
+                "mtp.norm.weight": "s0.safetensors",
+                "model.visual.merger.norm.weight": "s1.safetensors",
+                "model.language_model.layers.0.linear_attn.norm.weight": (
+                    "s1.safetensors"
+                ),
+                "model.language_model.norm.weight": "s2.safetensors",
+            },
+            "model.language_model.norm.weight",
+        ),
+        # Gemma3/Llama4 layout: language_model.model.norm.weight.
+        (
+            {
+                "vision_tower.vision_model.norm.weight": "shard-0.safetensors",
+                "language_model.model.norm.weight": "shard-1.safetensors",
+            },
+            "language_model.model.norm.weight",
+        ),
+    ],
+    ids=["qwen3_5_multimodal", "language_model_model_norm"],
+)
+def test_resolve_key_final_norm_preserves_nested_text_prefixes(wm, expected):
+    """Valid nested language-model final norms still resolve alongside aux norms."""
+    assert _resolve_key("model.norm.weight", wm) == expected
 
 
 # _resolve_file Tests

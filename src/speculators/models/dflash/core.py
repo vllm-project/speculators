@@ -24,6 +24,7 @@ from speculators.models.dflash.utils import (
 )
 from speculators.models.utils import (
     conditional_torch_compile,
+    resolve_aux_hidden_state,
     resolve_target_layer_ids,
     resolve_verifier_norm_class,
 )
@@ -100,7 +101,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             config.transformer_layer_config.hidden_size,
             eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
         )
-        self.verifier_norm.weight.requires_grad = False
+        self.verifier_norm.requires_grad_(False)
+        if not config.aux_hidden_state:
+            config.aux_hidden_state = resolve_aux_hidden_state(config)
         self.block_size = config.block_size
 
         # Warn if using DFlash with sample_from_anchor=True (may not be supported)

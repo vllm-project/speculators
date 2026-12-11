@@ -20,6 +20,7 @@ from speculators.models.eagle3.model_definitions import model_classes
 from speculators.models.utils import (
     conditional_torch_compile,
     flatten_rope_parameters,
+    resolve_aux_hidden_state,
     resolve_target_layer_ids,
     resolve_verifier_norm_class,
 )
@@ -120,7 +121,9 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
         self.verifier_norm = resolve_verifier_norm_class(config)(
             self.hidden_size, eps=tl_config.rms_norm_eps
         )
-        self.verifier_norm.weight.requires_grad = False
+        self.verifier_norm.requires_grad_(False)
+        if not config.aux_hidden_state:
+            config.aux_hidden_state = resolve_aux_hidden_state(config)
 
         if config.norm_before_fc:
             self.input_norm = self._model_definitions.norm_class(

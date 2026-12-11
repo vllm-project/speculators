@@ -316,7 +316,16 @@ class SpeculatorModelConfig(PydanticClassRegistryMixin, PretrainedConfig):
     @field_serializer("transformer_layer_config", check_fields=False)
     def serialize_transformer_config(self, value: PretrainedConfig) -> dict[str, Any]:
         """Serialize a decoder config using the Transformers diff format."""
-        return value.to_diff_dict()
+        diff_dict = value.to_diff_dict()
+        # Mirror non-None aux_hidden_state into transformer_layer_config so vLLM's
+        # SpeculatorsConfig.extract_transformers_pre_trained_config surfaces it on
+        # draft_model_config.hf_config during serving/eval; strip when unset.
+        aux_hidden_state = getattr(self, "aux_hidden_state", None)
+        if aux_hidden_state:
+            diff_dict["aux_hidden_state"] = aux_hidden_state
+        else:
+            diff_dict.pop("aux_hidden_state", None)
+        return diff_dict
 
     @field_validator("transformer_layer_config", mode="before", check_fields=False)
     @classmethod
@@ -325,6 +334,7 @@ class SpeculatorModelConfig(PydanticClassRegistryMixin, PretrainedConfig):
         if not isinstance(value, dict):
             return value
 
+        value = {k: v for k, v in value.items() if k != "aux_hidden_state"}
         if "model_type" in value:
             config_class = AutoConfig.for_model(value["model_type"]).__class__
         else:
@@ -360,6 +370,9 @@ class SpeculatorModelConfig(PydanticClassRegistryMixin, PretrainedConfig):
             "_auto_class",
         ):
             config_dict.pop(key, None)
+
+        if not config_dict.get("aux_hidden_state"):
+            config_dict.pop("aux_hidden_state", None)
 
         return config_dict
 
