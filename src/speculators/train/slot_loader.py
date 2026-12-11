@@ -50,6 +50,11 @@ class SlotPool:
             {key: _pinned_shared(shape, dtype) for key, shape in shapes.items()}
             for _ in range(num_slots)
         ]
+        # Unpin before the memory is freed. Otherwise the driver keeps the range
+        # pinned, and later memory at the same addresses fails to copy.
+        tensors = [t for buffers in self.buffers_by_slot for t in buffers.values()]
+        pinned = [t.data_ptr() for t in tensors if t.is_pinned()]
+        weakref.finalize(self, _unpin, pinned).atexit = False
         self.free: mp.Queue = mp.get_context("spawn").Queue()
         for slot in range(num_slots):
             self.free.put(slot)
@@ -142,3 +147,8 @@ def _pinned_shared(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         if int(err) != 0:
             logger.warning("cudaHostRegister failed (%s), slot stays pageable", err)
     return tensor
+
+
+def _unpin(ptrs: list[int]) -> None:
+    for ptr in ptrs:
+        torch.cuda.cudart().cudaHostUnregister(ptr)
