@@ -203,12 +203,27 @@ class MooncakeHiddenStatesStore:
             if result != 0:
                 logger.warning("Mooncake unregister_buffer returned %s", result)
         capacity = -(-max(nbytes, 1) // _STAGING_GRANULE) * _STAGING_GRANULE
-        buffer = _empty_host(capacity, pin=role == "put")
-        _check_store_result(
-            "register_buffer",
-            f"<{role} staging>",
-            store.register_buffer(buffer.data_ptr(), capacity),
-        )
+        want_pin = role == "put"
+        buffer = _empty_host(capacity, pin=want_pin)
+        result = store.register_buffer(buffer.data_ptr(), capacity)
+        if result != 0 and want_pin:
+            # Some accelerators hand out pinned host memory the RDMA provider
+            # cannot register: on Ascend, torch_npu pins via aclrtMallocHost and
+            # the high-address pages fail ibv_reg_mr with EINVAL, so
+            # register_buffer reports an error even though pin_memory succeeded.
+            # The _empty_host fallback only covers pin_memory itself failing.
+            # Retry with pageable memory (always registrable) instead of
+            # crashing the transfer; platforms where pinned registration works
+            # are unaffected.
+            logger.warning(
+                "Mooncake register_buffer failed (%s) for pinned %s staging; "
+                "retrying with pageable memory",
+                result,
+                role,
+            )
+            buffer = _empty_host(capacity, pin=False)
+            result = store.register_buffer(buffer.data_ptr(), capacity)
+        _check_store_result("register_buffer", f"<{role} staging>", result)
         self._staging[slot] = buffer
         return buffer
 
