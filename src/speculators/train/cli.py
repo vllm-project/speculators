@@ -21,6 +21,7 @@ from hs_connectors import HiddenStatesBackend
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
+from speculators.models.g_mtp.data import shift_batch_g_mtp
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import (
     get_verifier_config,
@@ -699,7 +700,7 @@ def main(cfg: TrainConfig):  # noqa: C901
     # Get target layer IDs from the model (resolved at model level)
     num_target_layers = len(draft_model.target_layer_ids)  # type: ignore[arg-type]
 
-    if args.speculator_type == "mtp":
+    if args.speculator_type in ("mtp", "g_mtp"):
         args.num_speculative_steps = draft_model.config.num_speculative_steps
 
     # Dry-run: persist an initialized checkpoint and exit before training so the
@@ -730,6 +731,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         "eagle3": shift_batch,
         "peagle": shift_batch,
         "mtp": shift_batch_mtp,
+        "g_mtp": shift_batch_g_mtp,
     }
     preprocess = preprocess_fns.get(args.speculator_type)
 
