@@ -231,11 +231,11 @@ class DataArgs(_Group):
     loader_slots: int = Field(
         default=4,
         ge=0,
-        description="Pinned shared-memory slots that dataloader workers pack hidden "
-        "states into, skipping the per-batch shared-memory and pin-memory copies. "
-        "Each slot holds one batch (total_seq_len x (num_target_layers + 1) x "
-        "hidden_size). Loading throughput grows with the slot count, so raise it "
-        "if training waits for data. 0 uses the stock DataLoader.",
+        description="Number of pinned shared-memory slots that dataloader workers "
+        "pack the hidden states of a batch into. The default suits most runs. Each "
+        "slot pins one batch of host memory (total_seq_len x (num_target_layers + "
+        "1) x hidden_size), for the train and the validation loader each, so set "
+        "0 (the stock DataLoader) only if the host is short on RAM.",
     )
     max_anchors: int = Field(
         default=512,
