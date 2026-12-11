@@ -494,6 +494,16 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             .to(aligned_loss_mask.dtype)
         )  # shape: [1, num_anchors*block_size]
 
+        # zero out slots predicting a token of another packed document
+        predicted = anchored_block_indices + int(self.config.sample_from_anchor)
+        docs = document_ids[0].to(device)
+        same_document = docs[predicted.clamp(max=total_seq_len - 1)] == docs[
+            anchor_positions
+        ].repeat_interleave(self.block_size)
+        aligned_loss_mask = aligned_loss_mask * same_document.to(
+            aligned_loss_mask.dtype
+        )
+
         # For sample_from_anchor=False, mask slot 0 (anchor) since it's not trained
         if not self.config.sample_from_anchor:
             aligned_loss_mask[:, :: self.block_size] = 0
