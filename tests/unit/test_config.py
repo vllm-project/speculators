@@ -199,6 +199,7 @@ def test_speculators_config_initialization(
         algorithm="test_algorithm",
         proposal_methods=[sample_token_proposal_config],
         default_proposal_method="test_proposal",
+        draft_temperature_scale=0.6,
         verifier=sample_verifier_config,
     )
 
@@ -206,6 +207,7 @@ def test_speculators_config_initialization(
     assert len(config.proposal_methods) == 1
     assert config.proposal_methods[0].proposal_type == "test_proposal"
     assert config.default_proposal_method == "test_proposal"
+    assert config.draft_temperature_scale == 0.6
     assert config.verifier.name_or_path == "test/verifier"
 
 
@@ -223,6 +225,21 @@ def test_speculators_config_invalid_initialization(
     assert "verifier" in error_str
 
 
+@pytest.mark.parametrize("scale", [-0.1, float("inf"), float("nan")])
+@pytest.mark.smoke
+def test_speculators_config_rejects_invalid_temperature_scale(
+    scale, sample_token_proposal_config, sample_verifier_config
+):
+    with pytest.raises(ValidationError, match="draft_temperature_scale"):
+        SpeculatorsConfig(
+            algorithm="test_algorithm",
+            proposal_methods=[sample_token_proposal_config],
+            default_proposal_method="test_proposal",
+            draft_temperature_scale=scale,
+            verifier=sample_verifier_config,
+        )
+
+
 @pytest.mark.sanity
 def test_speculators_config_marshalling(
     sample_token_proposal_config, sample_verifier_config
@@ -231,6 +248,7 @@ def test_speculators_config_marshalling(
         algorithm="test_algorithm",
         proposal_methods=[sample_token_proposal_config],
         default_proposal_method="test_proposal",
+        draft_temperature_scale=0.6,
         verifier=sample_verifier_config,
     )
 
@@ -240,6 +258,7 @@ def test_speculators_config_marshalling(
     assert len(config_dict["proposal_methods"]) == 1
     assert config_dict["proposal_methods"][0]["proposal_type"] == "test_proposal"
     assert config_dict["default_proposal_method"] == "test_proposal"
+    assert config_dict["draft_temperature_scale"] == 0.6
 
     recreated_config = SpeculatorsConfig.model_validate(config_dict)
     assert recreated_config.algorithm == original_config.algorithm
@@ -251,6 +270,7 @@ def test_speculators_config_marshalling(
         recreated_config.default_proposal_method
         == original_config.default_proposal_method
     )
+    assert recreated_config.draft_temperature_scale == 0.6
     assert (
         recreated_config.verifier.name_or_path == original_config.verifier.name_or_path
     )
