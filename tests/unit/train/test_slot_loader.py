@@ -2,12 +2,17 @@
 
 import gc
 import weakref
+from collections.abc import Callable
 from itertools import islice
 from pathlib import Path
+from unittest.mock import Mock
 
 import datasets
+import pytest
 import torch
 
+from speculators.models.mtp.data import shift_batch_mtp
+from speculators.train import data
 from speculators.train.data import ArrowDataset, SpeculatorsDataset
 from speculators.train.dataloader import identity_fn, new_slot_pool
 from speculators.train.hidden_states_source import OfflineHiddenStatesSource
@@ -53,7 +58,27 @@ def test_dropped_loader_is_freed(tmp_path: Path):
     assert ref() is None
 
 
-def _slot_loader(tmp_path: Path, num_records: int) -> SlotDataLoader:
+def test_failed_packing_returns_its_slot(tmp_path: Path, monkeypatch):
+    pool = SlotPool(
+        num_slots=1, shapes={"hidden_states": SOME_SHAPE}, dtype=torch.bfloat16
+    )
+    dataset = _speculators_dataset(tmp_path, num_records=1, slot_pool=pool)
+    monkeypatch.setattr(data, "_pad_samples", Mock(side_effect=RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        dataset.__getitems__([0])
+    assert pool.free.get(timeout=5) == 0
+
+
+def test_batches_carry_only_the_buffers_written(tmp_path: Path):
+    loader = _slot_loader(tmp_path, num_records=2, preprocess=shift_batch_mtp)
+    batch = next(iter(loader))
+    assert batch["hidden_states"].shape == (1, *SOME_SHAPE)
+    assert "verifier_last_hidden_states" not in batch
+
+
+def _slot_loader(
+    tmp_path: Path, num_records: int, preprocess: Callable | None = None
+) -> SlotDataLoader:
     """Loader with 1 worker that has up to 2 batches in flight, and 2 slots."""
     max_len, hidden_size = SOME_SHAPE
     pool = new_slot_pool(
@@ -65,7 +90,7 @@ def _slot_loader(tmp_path: Path, num_records: int) -> SlotDataLoader:
         dtype=torch.bfloat16,
     )
     assert pool is not None
-    dataset = _speculators_dataset(tmp_path, num_records, slot_pool=pool)
+    dataset = _speculators_dataset(tmp_path, num_records, pool, preprocess)
     return SlotDataLoader(
         dataset,
         batch_size=1,
@@ -78,7 +103,10 @@ def _slot_loader(tmp_path: Path, num_records: int) -> SlotDataLoader:
 
 
 def _speculators_dataset(
-    tmp_path: Path, num_records: int, slot_pool: SlotPool
+    tmp_path: Path,
+    num_records: int,
+    slot_pool: SlotPool,
+    preprocess: Callable | None = None,
 ) -> SpeculatorsDataset:
     """Records of 3 tokens, with hidden states of 1 target layer from a cache."""
     records = datasets.Dataset.from_dict(
@@ -99,6 +127,7 @@ def _speculators_dataset(
         hidden_size=SOME_SHAPE[1],
         num_target_layers=1,
         slot_pool=slot_pool,
+        preprocess=preprocess,
     )
 
 

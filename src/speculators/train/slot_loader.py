@@ -90,13 +90,14 @@ class SlotDataLoader(DataLoader):
     def __iter__(self) -> Iterator[BatchType]:  # type: ignore[override]
         self._release_in_flight()
         for batch in super().__iter__():
-            slot = batch.pop(SLOT_KEY, None)
-            if slot is None:  # e.g. an empty placeholder batch, nothing to release
+            item = batch.pop(SLOT_KEY, None)
+            if item is None:  # e.g. an empty placeholder batch, nothing to release
                 yield batch
                 continue
+            slot, written = item
             buffers = self.pool.buffers(slot)
             try:
-                yield {**batch, **{k: v.unsqueeze(0) for k, v in buffers.items()}}
+                yield {**batch, **{k: buffers[k].unsqueeze(0) for k in written}}
             finally:
                 # The consumer asks for the next batch (or drops the iterator) only
                 # after queueing this batch's copy to the device, so an event
@@ -118,7 +119,7 @@ class SlotDataLoader(DataLoader):
             _, batch = it._get_data()  # noqa: SLF001
             it._tasks_outstanding -= 1  # noqa: SLF001
             if isinstance(batch, dict) and SLOT_KEY in batch:
-                self.pool.release(batch[SLOT_KEY])
+                self.pool.release(batch[SLOT_KEY][0])
 
 
 def _release_copied(copied: queue.Queue, pool: SlotPool) -> None:

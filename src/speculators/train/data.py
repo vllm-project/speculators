@@ -217,11 +217,18 @@ class SpeculatorsDataset(Dataset):
             else:
                 slot = self.slot_pool.acquire()
                 buffers = self.slot_pool.buffers(slot)
-            batch = _pad_samples(
-                valid_samples, self.max_len, self.hidden_states_dtype, buffers
-            )
-            if slot is not None:
-                batch[SLOT_KEY] = slot
+            try:
+                batch = _pad_samples(
+                    valid_samples, self.max_len, self.hidden_states_dtype, buffers
+                )
+            except BaseException:
+                if self.slot_pool is not None and slot is not None:
+                    self.slot_pool.release(slot)
+                raise
+            if slot is not None and buffers is not None:
+                # e.g. MTP's preprocess drops verifier_last_hidden_states
+                written = [key for key in buffers if key in valid_samples[0]]
+                batch[SLOT_KEY] = (slot, written)
             _add_document_ids(batch, self.max_len)
             locally_empty = False
         else:
