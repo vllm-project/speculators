@@ -568,6 +568,7 @@ def build_draft_model(
             t2d=t2d,
             d2t=d2t,
             verifier=args.verifier_name_or_path,
+            trust_remote_code=args.trust_remote_code,
         )
 
     if args.speculator_type == "mtp":
@@ -728,6 +729,7 @@ def main(cfg: TrainConfig):  # noqa: C901
     # Setup dataloaders
     preprocess_fns = {
         "eagle3": shift_batch,
+        "eagle4": shift_batch,
         "peagle": shift_batch,
         "mtp": shift_batch_mtp,
     }

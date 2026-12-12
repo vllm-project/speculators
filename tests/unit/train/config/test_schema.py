@@ -179,3 +179,45 @@ def test_from_flat_accepts_partial_working_dict():
     assert recovered.draft.num_layers == 6
     # Untouched fields fall back to their schema defaults.
     assert recovered.trainer.epochs == 20
+
+
+@pytest.mark.parametrize(
+    (
+        "speculator_type",
+        "draft_arch",
+        "norm_before_fc",
+        "fc_norm",
+        "norm_output",
+        "sliding_window",
+        "sliding_window_non_causal",
+        "num_layers",
+    ),
+    [
+        ("eagle3", "llama", True, False, True, 2048, False, 1),
+        ("eagle4", "llama", False, True, True, 4096, False, 1),
+        ("dflash", "qwen3", False, False, False, 2048, False, 5),
+        ("dflash2", "qwen3", False, False, False, 2048, True, 5),
+        ("dspark", "qwen3", False, False, False, 2048, False, 5),
+        ("xpress", "qwen3", False, False, False, 2048, False, 5),
+        ("peagle", "qwen3", False, False, False, 2048, False, 1),
+        ("mtp", "qwen3", False, False, False, 2048, False, 1),
+    ],
+)
+def test_flatten_resolves_draft_defaults_for_all_speculator_types(
+    speculator_type,
+    draft_arch,
+    norm_before_fc,
+    fc_norm,
+    norm_output,
+    sliding_window,
+    sliding_window_non_causal,
+    num_layers,
+):
+    flat = TrainConfig(speculator_type=speculator_type).flatten()
+    assert flat["draft_arch"] == draft_arch
+    assert flat["norm_before_fc"] is norm_before_fc
+    assert flat["fc_norm"] is fc_norm
+    assert flat["norm_output"] is norm_output
+    assert flat["sliding_window"] == sliding_window
+    assert flat["sliding_window_non_causal"] is sliding_window_non_causal
+    assert flat["num_layers"] == num_layers
