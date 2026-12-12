@@ -1,10 +1,14 @@
 # Algorithms
 
-Speculators supports seven speculative decoding algorithms. All are lossless -- they produce output from the same distribution as the target model.
+Speculators supports eight speculative decoding algorithms. All are lossless -- they produce output from the same distribution as the target model.
 
 ## [Eagle-3](eagle3.md)
 
 Predicts draft tokens autoregressively using Llama-style draft layers. The more established algorithm with mature support in both Speculators and vLLM.
+
+## [Eagle-4](eagle4.md)
+
+Extends Eagle-3 with per-layer auxiliary normalization, post-norm feedback, and sliding-window draft attention. Currently Stage 1 only -- the dense draft model is trainable, the low-rank candidate head and the native export format are not implemented yet.
 
 ## [P-EAGLE](peagle.md)
 
@@ -32,7 +36,7 @@ Finetunes the model's native multi-token prediction head on domain-specific data
 
 ## Choosing an Algorithm
 
-Most algorithms can be paired with any supported verifier model. DFlash2 currently requires the verifier's full vocabulary and an unquantized language-model head; MTP requires a model with native MTP layers. For help choosing between them, see the [Decision Guide](decision_guide.md).
+Most algorithms can be paired with any supported verifier model. Eagle-4 requires the verifier's full vocabulary. DFlash2 currently requires the verifier's full vocabulary and an unquantized language-model head; MTP requires a model with native MTP layers. For help choosing between them, see the [Decision Guide](decision_guide.md).
 
 ## Adding New Algorithms
 

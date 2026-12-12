@@ -101,14 +101,15 @@ def compute_metrics(
         loss_config=loss_config,
         decay_fn=partial(exp_loss_decay, gamma=ttt_step_loss_decay),
     )
-    s_loss = out.loss
-
-    # The ids arrive unaligned, so apply the same slicing align_for_step
-    # applies to the tensors they came from.
     if ttt_step > 0:
         pred_ids = pred_ids[:, :-ttt_step]
     target_ids = target_ids[:, ttt_step:]
+    return out.loss, step_metrics(
+        out, pred_ids, target_ids, s_loss_mask, s_prev_correct, ttt_step
+    )
 
+
+def step_metrics(out, pred_ids, target_ids, s_loss_mask, s_prev_correct, ttt_step):
     full_correct, full_total, cond_correct, cond_total = compute_accuracy_single_step(
         pred_ids, target_ids, s_loss_mask, s_prev_correct
     )
@@ -124,4 +125,4 @@ def compute_metrics(
     s_metrics[f"cond_acc_{ttt_step}_sum"] = cond_correct
     s_metrics[f"cond_acc_{ttt_step}_total"] = cond_total
 
-    return s_loss, s_metrics
+    return s_metrics

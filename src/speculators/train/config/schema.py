@@ -29,6 +29,7 @@ from speculators.data_generation.vllm_client import (
     DEFAULT_REQUEST_TIMEOUT,
 )
 from speculators.losses import resolve_loss_config
+from speculators.models.eagle4.config import DEFAULT_EAGLE4_SLIDING_WINDOW
 
 # A bool that must render as an argparse ``--x/--no-x`` (``BooleanOptionalAction``)
 # even though it defaults to False. Bools defaulting to True or None get that form
@@ -98,7 +99,7 @@ class DraftArgs(_Group):
     draft_arch: Literal["llama", "qwen3"] | None = Field(
         default=None,
         description="Architecture for draft decoder layers "
-        "(default: 'llama' for eagle3, 'qwen3' otherwise).",
+        "(default: 'llama' for eagle3/eagle4, 'qwen3' otherwise).",
     )
     draft_hidden_act: str = Field(
         default="silu",
@@ -141,9 +142,12 @@ class DraftArgs(_Group):
         description="Token id used to mask positions during training. Resolved from "
         "the verifier tokenizer when unset.",
     )
-    norm_before_residual: bool = Field(
-        default=True,
-        description="Toggle normalization before residual connections (default: True).",
+    norm_before_residual: bool | None = Field(
+        default=None,
+        description=(
+            "Toggle normalization before residual connections "
+            "(default: False for eagle4, True otherwise)."
+        ),
     )
     embed_requires_grad: bool = Field(
         default=False,
@@ -157,22 +161,24 @@ class DraftArgs(_Group):
         "per-layer alternative from the Eagle 3.1 paper. "
         "(default: True for eagle3, False otherwise).",
     )
-    fc_norm: bool = Field(
-        default=False,
+    fc_norm: bool | None = Field(
+        default=None,
         description="Apply per-layer RMSNorm to each auxiliary hidden state before "
-        "concatenation and FC projection (Eagle 3.1 paper approach).",
+        "concatenation and FC projection (Eagle 3.1 / EAGLE-4). "
+        "(default: True for eagle4, False otherwise).",
     )
     norm_output: bool | None = Field(
         default=None,
         description="Feed post-norm hidden states back across TTT steps to stabilize "
         "magnitude drift across speculation depths "
-        "(default: True for eagle3, False otherwise).",
+        "(default: True for eagle3/eagle4, False otherwise).",
     )
-    sliding_window: int = Field(
-        default=2048,
+    sliding_window: int | None = Field(
+        default=None,
         gt=0,
         description="Sliding window size for sliding window attention layers "
-        "(default: 2048). All draft layers use sliding window by default (except mtp).",
+        "(default: 4096 for eagle4, 2048 otherwise). All draft layers use sliding "
+        "window by default (except mtp).",
     )
     full_attention_indices: list[int] = Field(
         default_factory=list,
@@ -764,7 +770,7 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp).",
+        "(eagle3, eagle4, dflash, dflash2, dspark, xpress, peagle, mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -794,6 +800,35 @@ class TrainConfig(BaseSettings):
     xpress: XPressArgs = Field(default_factory=XPressArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
     mtp: MTPArgs = Field(default_factory=MTPArgs)
+
+    def _resolve_draft_defaults(self) -> None:
+        is_eagle3 = self.speculator_type == "eagle3"
+        is_eagle4 = self.speculator_type == "eagle4"
+        is_eagle = is_eagle3 or is_eagle4
+        is_dflash_family = self.speculator_type in {
+            "dflash",
+            "dspark",
+            "dflash2",
+            "xpress",
+        }
+        if self.draft.draft_arch is None:
+            self.draft.draft_arch = "llama" if is_eagle else "qwen3"
+        if self.draft.norm_before_residual is None:
+            self.draft.norm_before_residual = not is_eagle4
+        if self.draft.norm_before_fc is None:
+            self.draft.norm_before_fc = is_eagle3
+        if self.draft.fc_norm is None:
+            self.draft.fc_norm = is_eagle4
+        if self.draft.norm_output is None:
+            self.draft.norm_output = is_eagle
+        if self.draft.sliding_window is None:
+            self.draft.sliding_window = (
+                DEFAULT_EAGLE4_SLIDING_WINDOW if is_eagle4 else 2048
+            )
+        if self.draft.sliding_window_non_causal is None:
+            self.draft.sliding_window_non_causal = self.speculator_type == "dflash2"
+        if self.draft.num_layers is None:
+            self.draft.num_layers = 5 if is_dflash_family else 1
 
     @model_validator(mode="after")
     def _resolve_derived_defaults(self) -> "TrainConfig":
@@ -826,26 +861,10 @@ class TrainConfig(BaseSettings):
         Idempotent: a concrete value (as produced by :meth:`flatten`) is left
         untouched, so :meth:`from_flat` round-trips.
         """
-        is_eagle3 = self.speculator_type == "eagle3"
         is_dflash = self.speculator_type == "dflash"
-        is_dflash_family = self.speculator_type in {
-            "dflash",
-            "dspark",
-            "dflash2",
-            "xpress",
-        }
-        if self.draft.draft_arch is None:
-            self.draft.draft_arch = "llama" if is_eagle3 else "qwen3"
-        if self.draft.norm_before_fc is None:
-            self.draft.norm_before_fc = is_eagle3
-        if self.draft.norm_output is None:
-            self.draft.norm_output = is_eagle3
-        if self.draft.sliding_window_non_causal is None:
-            self.draft.sliding_window_non_causal = self.speculator_type == "dflash2"
+        self._resolve_draft_defaults()
         if self.optimizer.muon_lr is None:
             self.optimizer.muon_lr = self.optimizer.lr
-        if self.draft.num_layers is None:
-            self.draft.num_layers = 5 if is_dflash_family else 1
         if self.dflash.per_position_loss_weight is None:
             self.dflash.per_position_loss_weight = (
                 "dpace" if is_dflash else "fixed-exp-decay"
@@ -879,13 +898,13 @@ class TrainConfig(BaseSettings):
         of the flex attention block size. Batches are padded to ``total_seq_len``, so
         checking it here covers every batch."""
         if (
-            self.speculator_type == "eagle3"
+            self.speculator_type in {"eagle3", "eagle4"}
             and self.draft.draft_attn_impl == "simple_flex_attention"
             and self.data.total_seq_len % FLEX_ATTENTION_BLOCK_SIZE != 0
         ):
             raise ValueError(
                 "--total-seq-len must be a multiple of "
-                f"{FLEX_ATTENTION_BLOCK_SIZE} for eagle3 with "
+                f"{FLEX_ATTENTION_BLOCK_SIZE} for {self.speculator_type} with "
                 f"--draft-attn-impl=simple_flex_attention, got "
                 f"{self.data.total_seq_len}"
             )
