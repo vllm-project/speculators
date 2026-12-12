@@ -145,6 +145,17 @@ class SpeculatorsConfig(ReloadableBaseModel):
             "Must be the proposal_type for one of items in the proposal_methods list."
         ),
     )
+    draft_temperature_scale: float | None = Field(
+        default=None,
+        ge=0,
+        allow_inf_nan=False,
+        description=(
+            "Optional scale for draft proposal temperatures: "
+            "T_draft = scale * T_target. Zero selects greedy drafting; positive "
+            "values require probabilistic drafting. Serving stacks may use this "
+            "as a per-checkpoint default."
+        ),
+    )
     verifier: VerifierConfig = Field(
         description=(
             "The config for the verifier the speculator was created for. "
