@@ -85,7 +85,7 @@ def _make_val_trainer(n_batches: int, *, is_distributed: bool) -> "Trainer":
     trainer.val_loader = loader
     trainer.is_distributed = is_distributed
     trainer.rank = 1
-    trainer.local_rank = 0
+    trainer.local_rank = torch.device("cpu")
     trainer.device_type = "cpu"
     trainer.global_step = 0
     trainer.config = TrainerConfig(
