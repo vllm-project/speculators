@@ -241,7 +241,7 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 
 - **`--prefetch-factor`** (int, default: `4`) Number of batches to prefetch per worker.
 
-- **`--loader-slots`** (int, default: `4`) Number `N` of pinned memory buffers that the dataloader workers write batches into. More buffers load data faster, until loading is no longer the bottleneck, but each one costs RAM (one batch, e.g. 3.2 GB for Qwen3-8B with `--total-seq-len 65536`). The training loader gets N buffers and the validation loader min(N, 4), so the default takes about 26 GB per trainer GPU in that setup. We measured the default on H100 and B200, where 4 keeps the trainer busy. `N=0` uses PyTorch's regular DataLoader (slower).
+- **`--loader-slots`** (int, default: `4`) Number `N` of pinned memory buffers that the dataloader workers write batches into. More buffers load data faster, until loading is no longer the bottleneck, but each one costs RAM (one batch, e.g. 3.2 GB for Qwen3-8B with `--total-seq-len 65536`). The training loader gets N buffers and the validation loader min(N, 4), so the default takes about 26 GB per trainer GPU in that setup. We measured the default on H100 and B200, where 4 keeps the trainer busy. `N=0` uses PyTorch's regular DataLoader (slower). With N > 0 batches arrive in completion order, so a mid-epoch resume does not skip exactly the batches trained before ([#1544](https://github.com/vllm-project/speculators/issues/1544)). Start a run with `N=0` if it needs an exact resume.
 
 ### Checkpoint Arguments
 

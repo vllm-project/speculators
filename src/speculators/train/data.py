@@ -211,25 +211,7 @@ class SpeculatorsDataset(Dataset):
                 valid_samples.append(item)
 
         if valid_samples:
-            if self.slot_pool is None:
-                slot = None
-                buffers = None
-            else:
-                slot = self.slot_pool.acquire()
-                buffers = self.slot_pool.buffers(slot)
-            try:
-                batch = _pad_samples(
-                    valid_samples, self.max_len, self.hidden_states_dtype, buffers
-                )
-            except BaseException:
-                if self.slot_pool is not None and slot is not None:
-                    self.slot_pool.release(slot)
-                raise
-            if slot is not None and buffers is not None:
-                # e.g. MTP's preprocess drops verifier_last_hidden_states
-                written = [key for key in buffers if key in valid_samples[0]]
-                batch[SLOT_KEY] = (slot, written)
-            _add_document_ids(batch, self.max_len)
+            batch = self._collate(valid_samples)
             locally_empty = False
         else:
             # Create empty batch which then gets padded to full batch size if no
@@ -251,6 +233,28 @@ class SpeculatorsDataset(Dataset):
         if metadata.failure_count or metadata.locally_empty:
             batch[RECOVERY_METADATA_KEY] = metadata
 
+        return batch
+
+    def _collate(self, samples: list[BatchType]) -> BatchType:
+        """Pad the samples into one batch. With a slot pool, its hidden states go
+        into a free slot, which returns to the pool if building the batch fails."""
+        if self.slot_pool is None:
+            batch = _pad_samples(samples, self.max_len, self.hidden_states_dtype)
+            _add_document_ids(batch, self.max_len)
+            return batch
+        slot = self.slot_pool.acquire()
+        buffers = self.slot_pool.buffers(slot)
+        try:
+            batch = _pad_samples(
+                samples, self.max_len, self.hidden_states_dtype, buffers
+            )
+            _add_document_ids(batch, self.max_len)
+        except BaseException:
+            self.slot_pool.release(slot)
+            raise
+        # e.g. MTP's preprocess drops verifier_last_hidden_states
+        written = [key for key in buffers if key in samples[0]]
+        batch[SLOT_KEY] = (slot, written)
         return batch
 
     def close(self) -> None:

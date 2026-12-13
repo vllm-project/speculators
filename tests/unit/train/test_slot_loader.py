@@ -58,12 +58,13 @@ def test_dropped_loader_is_freed(tmp_path: Path):
     assert ref() is None
 
 
-def test_failed_packing_returns_its_slot(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("failing_step", ["_pad_samples", "_add_document_ids"])
+def test_failed_packing_returns_its_slot(tmp_path: Path, monkeypatch, failing_step):
     pool = SlotPool(
         num_slots=1, shapes={"hidden_states": SOME_SHAPE}, dtype=torch.bfloat16
     )
     dataset = _speculators_dataset(tmp_path, num_records=1, slot_pool=pool)
-    monkeypatch.setattr(data, "_pad_samples", Mock(side_effect=RuntimeError("boom")))
+    monkeypatch.setattr(data, failing_step, Mock(side_effect=RuntimeError("boom")))
     with pytest.raises(RuntimeError, match="boom"):
         dataset.__getitems__([0])
     assert pool.free.get(timeout=5) == 0

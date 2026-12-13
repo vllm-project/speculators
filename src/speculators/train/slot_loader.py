@@ -74,6 +74,13 @@ class SlotDataLoader(DataLoader):
 
     Batches are yielded in completion order (``in_order=False``), so a worker
     waiting for a free slot never blocks batches that other workers finished.
+    The batch order is therefore not deterministic, and a mid-epoch resume does not
+    skip exactly the batches trained before (runs started with ``--loader-slots 0``
+    do).
+
+    A batch's hidden states live in its slot, which is reused once the consumer
+    asks for the next batch: copy them to the device before that, and don't read
+    the CPU tensors afterwards.
     """
 
     def __init__(self, dataset: SpeculatorsDataset, **loader_kwargs):
