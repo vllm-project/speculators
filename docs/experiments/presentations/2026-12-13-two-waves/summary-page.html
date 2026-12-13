@@ -1,0 +1,366 @@
+<title>What Two Waves Taught Us</title>
+<meta name="claude:search" content="A presentation page collecting the EAGLE3 dynamic-LoRA generator experiments as questions and answers, with interactive figures: where the long-answer gain comes from, acceptance gain by position in a long answer, writer capacity before and after a rank-16 dynamic pair, borrowed versus own-past LoRAs, representation quality, and which component does the learning. Question cards can be filtered by verdict. Dark serif report.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,800&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* VOICE work: a talk handout for people who know the project
+   IDEA a question board: each experiment is one question card with its verdict stamped on it, each wave opens with a live figure
+   PICTURE the headline bars of where the long-answer gain comes from; per wave a figure the audience can poke
+   COLOUR black ground (series identity), ink #f4f1ea, yes #7dff5a, no #ff5a6e, partly #ffd23f, static #9aa7b8, oracle #ff4fa0, generator #2de2ff
+   TYPE Fraunces display + Source Serif 4 text, JetBrains Mono for numbers
+   LAYOUT one 1000px column; figure plates full width, cards two-up on laptops, stacked on phones */
+:root{color-scheme:dark;--bg:#000;--plate:#0c0c0f;--line:#25252b;--dim:#8d8d97;--ink:#f4f1ea;--soft:#cfccc5;
+  --yes:#7dff5a;--no:#ff5a6e;--part:#ffd23f;--static:#9aa7b8;--oracle:#ff4fa0;--gen:#2de2ff;--short:#b98cff;
+  --f-d:"Fraunces",Georgia,serif;--f-b:"Source Serif 4",Georgia,serif;--f-m:"JetBrains Mono",ui-monospace,Menlo,monospace}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:17px/1.6 var(--f-b);overflow-x:clip;margin:0;padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px));padding-bottom:5rem}
+.col{max-width:1000px;margin:0 auto}
+h1,h2,h3{font-family:var(--f-d);font-weight:600;line-height:1.1;margin:0;text-wrap:balance}
+h1{font-size:clamp(2.3rem,6vw,3.8rem);font-weight:800;letter-spacing:-.02em}
+h2{font-size:clamp(1.5rem,3.4vw,2.1rem)}
+h3{font-size:1.12rem;line-height:1.25}
+p{margin:.45rem 0}
+section{padding-top:3.4rem}
+.lede{font-size:1.18rem;color:var(--soft);max-width:68ch;margin-top:.9rem}
+.m{font-family:var(--f-m);font-size:.85em}
+.dim{color:var(--dim)}
+.plate{background:var(--plate);border:1px solid var(--line);border-radius:14px;padding:1.3rem;margin-top:1.2rem}
+.plate .hint{font-size:.9rem;color:var(--dim);margin-top:.2rem}
+.bars{display:flex;flex-direction:column;gap:.55rem;margin-top:1rem}
+.bar{display:grid;grid-template-columns:minmax(0,16em) minmax(0,1fr) 5.2em;gap:.7rem;align-items:center;font-size:.95rem;cursor:default}
+.bar:hover .lab,.bar:focus .lab{color:var(--ink)}
+.bar .lab{color:var(--soft)}
+.track{position:relative;height:18px}
+.zero{position:absolute;top:-4px;bottom:-4px;width:1px;background:#5a5a66}
+.fill{position:absolute;top:0;bottom:0;border-radius:3px;transition:left .35s,width .35s}
+.val{font-family:var(--f-m);font-size:.85rem;text-align:right;white-space:nowrap}
+.note{font-size:.92rem;color:var(--soft);min-height:2.8em;margin-top:.9rem;border-top:1px solid var(--line);padding-top:.7rem}
+.cap{font-size:.88rem;color:var(--dim);margin-top:.8rem;max-width:78ch}
+.seg{display:flex;gap:.4rem;flex-wrap:wrap;margin-top:.8rem}
+.seg button{font-family:var(--f-m);font-size:.78rem;background:transparent;color:var(--soft);border:1px solid var(--line);border-radius:99px;padding:.4rem .85rem;min-height:36px;cursor:pointer}
+.seg button[aria-pressed=true]{color:#000;background:var(--ink);border-color:var(--ink)}
+.seg button:focus-visible{outline:2px solid var(--gen);outline-offset:2px}
+.fig{position:relative;width:100%;height:340px;margin-top:.6rem}
+.fig svg{position:absolute;inset:0;width:100%;height:100%}
+svg text{font-family:var(--f-m);paint-order:stroke;stroke:var(--plate);stroke-width:4px}
+.tip{position:absolute;pointer-events:none;background:#17171c;border:1px solid var(--line);border-radius:8px;padding:.35rem .6rem;font-family:var(--f-m);font-size:.76rem;color:var(--ink);white-space:nowrap;z-index:2}
+.tl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:.8rem;margin-top:1.2rem}
+.st{border:1px solid var(--line);border-radius:12px;padding:.9rem 1rem;background:var(--plate)}
+.st b{font-family:var(--f-d);font-size:1.05rem;display:block}
+.st .d{font-family:var(--f-m);font-size:.75rem;color:var(--dim)}
+.st p{font-size:.92rem;color:var(--soft);margin:.35rem 0 0}
+.sub{font-size:.98rem;color:var(--soft);margin-top:.4rem;max-width:72ch}
+.wave .d{font-family:var(--f-m);font-size:.8rem;color:var(--dim);display:block;margin-top:.3rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:1rem;margin-top:1.1rem}
+.q{background:var(--plate);border:1px solid var(--line);border-radius:14px;padding:1.1rem 1.2rem;display:flex;flex-direction:column;gap:.5rem}
+.q .top{display:flex;gap:.7rem;align-items:flex-start;justify-content:space-between}
+.v{font-family:var(--f-m);font-size:.78rem;font-weight:600;padding:.12rem .6rem;border-radius:99px;border:1.5px solid currentColor;white-space:nowrap;flex:none}
+.yes{color:var(--yes)} .no{color:var(--no)} .part{color:var(--part)}
+.ans{font-size:1rem;color:var(--ink);font-weight:600}
+.q p{font-size:.94rem;color:var(--soft);margin:0}
+.nums{font-family:var(--f-m);font-size:.82rem;color:var(--ink);border-top:1px solid var(--line);padding-top:.5rem;line-height:1.7}
+.filter{position:sticky;top:env(safe-area-inset-top,0px);z-index:3;background:var(--bg);padding:.6rem 0;border-bottom:1px solid var(--line);margin-top:2rem;display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}
+.filter .seg{margin:0}
+.filter span{font-size:.9rem;color:var(--dim)}
+.take{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:1rem;margin-top:1.1rem}
+.t{border-left:3px solid var(--c);padding:.2rem 0 .2rem 1rem}
+.t b{font-family:var(--f-d);font-size:1.08rem;display:block}
+.t p{font-size:.95rem;color:var(--soft);margin:.3rem 0 0}
+.gloss{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:.4rem 1.4rem;font-size:.92rem;color:var(--soft);margin-top:1rem}
+.gloss b{color:var(--ink);font-family:var(--f-m);font-size:.85rem}
+.stack{display:flex;height:42px;border-radius:6px;overflow:hidden;margin-top:1rem}
+.stack div{transition:flex-basis .4s;cursor:default}
+.legend{display:flex;flex-wrap:wrap;gap:.4rem 1.2rem;font-family:var(--f-m);font-size:.78rem;color:var(--soft);margin-top:.7rem}
+.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:.35rem;vertical-align:-1px}
+footer{margin-top:3.5rem;font-size:.86rem;color:var(--dim);max-width:80ch}
+@media(max-width:600px){.bar{grid-template-columns:minmax(0,1fr) 4.6em}.bar .lab{grid-column:1/-1}.fig{height:300px}}
+</style>
+
+<div class="col">
+
+<section style="padding-top:3.4rem">
+  <h1>What Two Waves Taught Us</h1>
+  <p class="lede">EAGLE3 on Qwen3-8B. The gain on long answers comes from training one adapter on long data. A per-answer adapter can add about 0.06 τ more, but no generator, router or borrowed adapter has captured it yet, and the encoder still does almost no learning.</p>
+  <div class="plate">
+    <h3>Where the long-answer gain comes from</h3>
+    <p class="hint">Change in τ on long thinking answers. Hover or tap a bar for what it means.</p>
+    <div class="bars" id="hb"></div>
+    <div class="note" id="hbnote">Each bar compares two adapters on the same answers. Zero is the reference named in the row.</div>
+  </div>
+  <div class="gloss">
+    <div><b>No adapter</b> the drafter as released</div>
+    <div><b>Short-data LoRA</b> our original static LoRA, trained on short thinking-off answers</div>
+    <div><b>Long-data LoRA</b> the short-data LoRA trained further on long thinking answers</div>
+    <div><b>Own-past LoRA</b> fitted on this answer's own earlier tokens, scored on the next 512: the per-answer ceiling</div>
+    <div><b>Borrowed LoRA</b> another answer's own-past LoRA, from the most similar answer or a random one</div>
+    <div><b>Domain LoRAs</b> 4 adapters, one per domain, picked by the true domain</div>
+    <div><b>Domain × phase LoRAs</b> 16 adapters, one per domain and stretch of the answer (0–1K, 1–4K, 4–8K, 8K+)</div>
+    <div><b>Prompt-reading / answer-reading / blind generator</b> writes a LoRA from the prompt, from the answer so far, or from nothing</div>
+    <div><b>Same-window LoRA</b> fitted on the very tokens it is scored on (memorises)</div>
+    <div><b>TTS (test-time training)</b> Test-Time Speculation: gradient steps on the drafter during generation</div>
+    <div><b>τ</b> accepted tokens per 3-token draft, bonus included; higher is faster decoding</div>
+  </div>
+</section>
+
+<section>
+  <h2>Two waves, one thread</h2>
+  <div class="tl">
+    <div class="st"><span class="d">before</span><b>Starting point</b><p>Generators collapse to one adapter per domain, on EAGLE3 and on DFlash.</p></div>
+    <div class="st"><span class="d">wave 1 · part A</span><b>Headroom on short answers</b><p>Is there per-answer gain? Can the writer store it? Does the answer so far help?</p></div>
+    <div class="st"><span class="d">wave 1 · part B</span><b>Long thinking answers</b><p>Drift, long-data training, TTS, four collapse fixes, more writer capacity.</p></div>
+    <div class="st"><span class="d">wave 2</span><b>Refresh benchmark</b><p>A frozen benchmark: domain and phase LoRAs, the own-past ceiling, borrowed LoRAs, representation quality.</p></div>
+  </div>
+</section>
+
+<div class="filter" role="group" aria-label="Filter questions by verdict"><span>Show questions:</span><div class="seg" id="vf">
+  <button type="button" data-v="all" aria-pressed="true">All</button><button type="button" data-v="yes" aria-pressed="false">Yes</button><button type="button" data-v="no" aria-pressed="false">No</button><button type="button" data-v="part" aria-pressed="false">Partly</button></div></div>
+
+<section style="padding-top:2rem">
+  <div class="wave"><h2>Before the waves</h2><span class="d">first generator runs, short data</span></div>
+  <div class="cards">
+    <div class="q" data-v="no"><div class="top"><h3>Does the generator write prompt-specific adapters?</h3><span class="v no">no</span></div>
+      <div class="ans">It writes about one adapter per domain.</div>
+      <p>Swapping in another prompt from the same domain costs almost nothing; another domain costs about 30× more. Four other architectures and two encoder learning rates gave the same picture, and the DFlash study saw it across 8 backbones.</p>
+      <div class="nums">best generator +0.041 τ over the short-data LoRA · encoder ≈ 1 % of the loss drop · 1–3 of 32–39 directions used</div></div>
+  </div>
+</section>
+
+<section>
+  <div class="wave"><h2>Wave 1 · Part A · Headroom on short answers</h2><span class="d">thinking-off answers, up to 4K tokens</span></div>
+  <p class="sub">First we measured what is possible before building anything, with own-past LoRAs and memorisation tests.</p>
+  <div class="plate">
+    <h3>Can per-sample adapters even be stored?</h3>
+    <p class="hint">τ on the training rows themselves, starting near 2.85. Switch the number of samples and the writer.</p>
+    <div class="seg" id="capN"><button type="button" data-n="64" aria-pressed="true">64 samples</button><button type="button" data-n="512" aria-pressed="false">512 samples</button></div>
+    <div class="seg" id="capW"><button type="button" data-w="core" aria-pressed="true">32×32 core only</button><button type="button" data-w="dyn" aria-pressed="false">+ rank-16 dynamic pair</button></div>
+    <div class="bars" id="capbars"></div>
+    <div class="note" id="capnote"></div>
+  </div>
+  <div class="cards">
+    <div class="q" data-v="part"><div class="top"><h3>Is there gain beyond domain routing?</h3><span class="v part">partly</span></div>
+      <div class="ans">Yes, but late in the answer, and only from the answer itself.</div>
+      <p>The own-past LoRA beats the domain LoRAs from 2K tokens on. The prompt-reading generator adds a little, near the start.</p>
+      <div class="nums">own-past LoRA +0.034 to +0.057 over the domain LoRAs at 2–3K · prompt-reading generator +0.009 / +0.016 at the start</div></div>
+    <div class="q" data-v="no"><div class="top"><h3>Is the same-window LoRA a ceiling?</h3><span class="v no">no</span></div>
+      <div class="ans">It memorises that window.</div>
+      <p>It wins hugely on the tokens it was fitted on and loses on the next 512, so it says nothing about reachable gain. We dropped it.</p>
+      <div class="nums">own window +0.56 to +1.03 · next window −0.08 to −0.16</div></div>
+    <div class="q" data-v="no"><div class="top"><h3>Can a 32×32 core store one adapter per sample?</h3><span class="v no">no</span></div>
+      <div class="ans">The writer was the bottleneck.</div>
+      <p>Even with a free learned code per sample and no encoder at all, per-sample adapters fit worse than one shared LoRA. Higher learning rates did not change it.</p>
+      <div class="nums">64 samples: per-sample 3.02 vs shared LoRA 3.28 · 512 samples: 2.85 vs 2.95</div></div>
+    <div class="q" data-v="no"><div class="top"><h3>Does reading the answer so far help the generator?</h3><span class="v no">no</span></div>
+      <div class="ans">The answer-reading generator equals the prompt-reading one.</div>
+      <p>It read only the last token at the cut, which does not tell answers apart.</p>
+      <div class="nums">answer-reading − prompt-reading ±0.01 at every cut · both beat the blind generator by +0.01 to +0.03</div></div>
+    <div class="q" data-v="part"><div class="top"><h3>How much adapter variation is just noise?</h3><span class="v part">measured</span></div>
+      <div class="ans">About a third, from the old LoRA bank.</div>
+      <p>LoRAs trained on different subsets of the same domain agree far more than across domains. Domain is the dominant signal.</p>
+      <div class="nums">domain share of variance 61–68 % · same-domain cosine 0.64–0.69 vs 0.15–0.19</div></div>
+  </div>
+</section>
+
+<section>
+  <div class="wave"><h2>Wave 1 · Part B · Long thinking answers</h2><span class="d">up to 1,240 thinking-on answers</span></div>
+  <p class="sub">TTS's gains appear after 10K tokens, so we generated long thinking answers and retested.</p>
+  <div class="plate">
+    <h3>Deeper into the answer, the long-data LoRA pulls away</h3>
+    <p class="hint">τ gain over the short-data LoRA at each position, 48 long answers (23 at 12K). Tap a series to hide or show it; hover a point for its value.</p>
+    <div class="seg" id="lpSeg"></div>
+    <div class="fig" id="lpfig"><svg id="lpsvg" role="img" aria-label="Tau gain over the short-data LoRA by position in a long answer"></svg><div class="tip" id="lptip" hidden></div></div>
+    <p class="cap">The own-past LoRA and TTS sit almost on top of the long-data LoRA: most of what they gain over the short-data LoRA is what long-data training gives anyway.</p>
+  </div>
+  <div class="cards">
+    <div class="q" data-v="yes"><div class="top"><h3>Does the drafter drift on long answers?</h3><span class="v yes">yes</span></div>
+      <div class="ans">And training one LoRA on long data fixes most of it.</div>
+      <p>The short-data LoRA falls further behind as the answer grows. The long-data LoRA's lead grows with position, and more long data adds a bit more.</p>
+      <div class="nums">long-data vs short-data LoRA: +0.08 at the start → +0.37 at 12K · with 1,117 answers: +0.40 at 12K</div></div>
+    <div class="q" data-v="part"><div class="top"><h3>Is anything per-answer left on top of that?</h3><span class="v part">a little</span></div>
+      <div class="ans">About +0.08 to +0.09 τ, deep in the answer.</div>
+      <p>With 1,117 training answers, the own-past LoRA and TTS gain over the long-data LoRA, growing with position. TTS reaches 60–90 % of the own-past LoRA.</p>
+      <div class="nums">at 8K / 12K: own-past LoRA +0.082 / +0.093 · TTS +0.065 / +0.085</div></div>
+    <div class="q" data-v="no"><div class="top"><h3>Do generators trained on long data use their input?</h3><span class="v no">no</span></div>
+      <div class="ans">Prompt-reading and answer-reading generators equal the blind generator.</div>
+      <p>Their gain over the long-data LoRA is matched by the same extra updates without any input.</p>
+      <div class="nums">prompt-reading − blind −0.004 to +0.006 · matched extra training beats the generator by +0.018 to +0.027</div></div>
+    <div class="q" data-v="no"><div class="top"><h3>Do the collapse fixes break domain routing?</h3><span class="v no">no</span></div>
+      <div class="ans">The condition still encodes domain only.</div>
+      <p>A frozen static path, extra reader steps, a spread-out condition (VICReg) and a beat-the-domain-mean loss all leave the adapter equal to its domain average. The frozen static path was also 0.019 below the domain LoRAs.</p>
+      <div class="nums">own − domain-mean adapter ≤ 0.003 τ · domain readable 85–89 % (chance 33 %)</div></div>
+    <div class="q" data-v="yes"><div class="top"><h3>With a rank-16 dynamic pair, is the writer still the limit?</h3><span class="v yes">solved</span></div>
+      <div class="ans">No. It now stores per-sample adapters easily.</div>
+      <p>The generator also beats free codes, so the reader tells samples apart. Whether it uses their meaning was not retested. See the capacity figure above.</p>
+      <div class="nums">64 samples: 3.81 vs shared 3.28 · 512 samples: 3.46 vs 2.95 · free codes 3.73 / 3.11</div></div>
+    <div class="q" data-v="part"><div class="top"><h3>Does long-data training hurt short answers?</h3><span class="v part">slightly</span></div>
+      <div class="ans">Mixing short data back in avoids it.</div>
+      <p>The long + short mix LoRA keeps short answers intact but is weaker on long ones, because each long answer gets half the updates.</p>
+      <div class="nums">long-data LoRA −0.027 on short answers · long + short mix LoRA −0.004</div></div>
+  </div>
+</section>
+
+<section>
+  <div class="wave"><h2>Wave 2 · The refresh benchmark</h2><span class="d">600 held-out thinking answers, cuts from 0 to 16K tokens</span></div>
+  <p class="sub">One frozen benchmark on the DFlash team's thinking dataset, with the routing and representation questions the first wave left open.</p>
+  <div class="plate">
+    <h3>Only the answer's own past helps; borrowing never does</h3>
+    <p class="hint">Change in τ against the long-data LoRA on the same 301 windows. Hover a bar.</p>
+    <div class="seg" id="trSeg"><button type="button" data-r="0" aria-pressed="true">Without short-data LoRA</button><button type="button" data-r="1" aria-pressed="false">With short-data LoRA</button></div>
+    <div class="bars" id="trbars"></div>
+    <div class="note" id="trnote">Borrowed LoRAs come from another answer: its nearest neighbour under each representation, or a random one.</div>
+  </div>
+  <div class="plate">
+    <h3>Telling answers apart is not the same as knowing what they need</h3>
+    <p class="hint">Each dot is one representation of the answer so far. Right: better at identifying its own answer. Up: closer match between similar inputs and similar own-past LoRAs.</p>
+    <div class="fig" id="rpfig" style="height:320px"><svg id="rpsvg" role="img" aria-label="Retrieval versus alignment with own-past LoRAs for four representations"></svg><div class="tip" id="rptip" hidden></div></div>
+    <p class="cap">Retrieval: top-1 for windows 512 tokens apart, chance about 1/150. Alignment: CKA between the representation and the own-past LoRAs over the same cuts; position alone may lift the last token's value.</p>
+  </div>
+  <div class="plate">
+    <h3>Who does the learning</h3>
+    <p class="hint">Share of the training-loss drop by component in the joint generator run. Hover a block.</p>
+    <div class="stack" id="lstack"></div>
+    <div class="legend" id="llegend"></div>
+    <div class="note" id="lnote">The output head takes about 90 % of the learning; the encoder, which reads the input, about 1 %.</div>
+  </div>
+  <div class="cards">
+    <div class="q" data-v="yes"><div class="top"><h3>How much does one long-data LoRA give?</h3><span class="v yes">a lot</span></div>
+      <div class="ans">+0.17 τ over the short-data LoRA, rising to +0.68 at 16K.</div>
+      <p>The short-data LoRA and the drafter with no adapter decline after 4K tokens; the long-data LoRA keeps rising. On short answers it is 0.033 below the short-data LoRA.</p>
+      <div class="nums">long-data 2.684 · short-data 2.513 · no adapter 2.422 · short answers −0.033 [−0.036, −0.029]</div></div>
+    <div class="q" data-v="no"><div class="top"><h3>Does routing by domain or answer phase help?</h3><span class="v no">no</span></div>
+      <div class="ans">Neither the 4 domain LoRAs nor the 16 domain × phase LoRAs beat one long-data LoRA.</div>
+      <p>The domain LoRAs had about a quarter of the updates per adapter, so part of their loss is less training, not routing.</p>
+      <div class="nums">domain LoRAs −0.015 [−0.017, −0.014] · domain × phase LoRAs +0.003 [+0.002, +0.005] vs long-data LoRA</div></div>
+    <div class="q" data-v="yes"><div class="top"><h3>What is the per-answer ceiling over the long-data LoRA?</h3><span class="v yes">+0.059</span></div>
+      <div class="ans">The own-past LoRA adds +0.059 τ.</div>
+      <p>20 steps from the long-data LoRA on tokens [0, c), scored on [c, c + 512). This is the target a generator would have to reach.</p>
+      <div class="nums">own-past 2.816 vs long-data 2.757 · +0.059 [+0.050, +0.068] · 90 answers, 301 windows</div></div>
+    <div class="q" data-v="no"><div class="top"><h3>Can a similar answer's adapter be reused?</h3><span class="v no">no</span></div>
+      <div class="ans">A borrowed LoRA from the most similar answer is no better than one from a random answer.</div>
+      <p>Every borrowed LoRA is below the long-data LoRA, whatever similarity picks it. The per-answer gain is specific to that answer.</p>
+      <div class="nums">nearest by UltraBERT −0.026 to −0.029 · by last token −0.033 · random −0.028</div></div>
+    <div class="q" data-v="part"><div class="top"><h3>Does an UltraBERT window represent answers better than the last token?</h3><span class="v part">mixed</span></div>
+      <div class="ans">It identifies answers far better, but matches the own-past LoRAs less.</div>
+      <p>Answers that look alike in UltraBERT do not need alike adapters. The last token's higher alignment may partly come from position.</p>
+      <div class="nums">retrieval: UltraBERT 0.52–0.999 vs last token 0.05–0.09 · alignment with own-past LoRAs (CKA) 0.41–0.43 vs 0.60</div></div>
+    <div class="q" data-v="yes"><div class="top"><h3>Is the encoder still starved?</h3><span class="v yes">yes</span></div>
+      <div class="ans">The output head does almost all the learning.</div>
+      <p>Logged in the early updates of the joint run. This is the bottleneck the next experiments target.</p>
+      <div class="nums">head 88–92 % of the loss drop · encoder 0.4–2 % · condition path ≤ 0.2 %</div></div>
+  </div>
+</section>
+
+<section>
+  <h2>What the waves say together</h2>
+  <div class="take">
+    <div class="t" style="--c:var(--static)"><b>Long data does the heavy lifting</b><p>One LoRA trained on long thinking answers removes the drift: +0.17 overall, +0.4 to +0.7 deep in the answer. Mixing short data in keeps short answers safe.</p></div>
+    <div class="t" style="--c:var(--oracle)"><b>The per-answer gain is real and private</b><p>About +0.06 τ over that LoRA, more late in the answer. It does not transfer to similar answers, domains or phases; it has to be computed from the answer's own past.</p></div>
+    <div class="t" style="--c:var(--yes)"><b>Capacity is no longer the problem</b><p>With a rank-16 dynamic pair the writer stores per-sample adapters easily, and the reader tells samples apart.</p></div>
+    <div class="t" style="--c:var(--no)"><b>The encoder never gets the signal</b><p>Generators equal blind copies, collapse fixes leave domain routing, and the head takes about 90 % of the learning. The bottleneck is how the generator learns, not what it can hold.</p></div>
+  </div>
+  <div class="plate">
+    <h3>Next, under discussion</h3>
+    <p style="font-size:.96rem;color:var(--soft)"><b style="color:var(--ink)">Centering.</b> Subtract the batch mean from the reader's output and rescale, so no generic adapter can pass through the dynamic path; the generic part stays in the static LoRA. A ZeroKV agent used this to fix the same kind of collapse.</p>
+    <p style="font-size:.96rem;color:var(--soft)"><b style="color:var(--ink)">RL with the own-past LoRAs.</b> Sample several conditions per window, reward real acceptance on the next window, and compare samples of the same answer with each other. Shared gains cancel, so only answer-specific signal reaches the encoder; the own-past LoRAs serve as warm start and as the bar to beat.</p>
+  </div>
+</section>
+
+<footer>One seed per arm; τ is teacher-forced, not measured in serving. Sources: the Beyond Domain Routing and EAGLE3 Refresh Benchmark pages, with records under <span class="m">docs/experiments/results/benchmarks/</span>. Reference answers come from Qwen3-8B; the long data is the DFlash team's thinking release.</footer>
+</div>
+
+<script>
+{
+  const $=id=>document.getElementById(id);
+  const f=v=>(v>0?"+":"")+v.toFixed(3);
+  const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  function bars(el,rows,lo,hi,noteEl,fmt){
+    const X=v=>(v-lo)/(hi-lo)*100;
+    el.innerHTML=rows.map((r,i)=>{const a=Math.min(X(0),X(r.v)),w=Math.abs(X(r.v)-X(0));
+      return `<div class="bar" tabindex="0" data-i="${i}"><span class="lab">${esc(r.l)}</span><span class="track"><span class="zero" style="left:${X(0)}%"></span><span class="fill" style="left:${a}%;width:${Math.max(w,.6)}%;background:${r.c}"></span></span><span class="val">${(fmt||f)(r.v)}</span></div>`}).join("");
+    if(noteEl){const dflt=noteEl.textContent;el.querySelectorAll(".bar").forEach(b=>{const show=()=>{noteEl.textContent=rows[+b.dataset.i].n};b.addEventListener("mouseenter",show);b.addEventListener("focus",show);b.addEventListener("click",show);b.addEventListener("mouseleave",()=>{noteEl.textContent=dflt})})}
+  }
+  function seg(el,on){el.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{el.querySelectorAll("button").forEach(o=>o.setAttribute("aria-pressed",o===b?"true":"false"));on(b)}))}
+
+  bars($("hb"),[
+    {l:"Long-data LoRA vs short-data LoRA",v:.170,c:"var(--static)",n:"Wave 2, 577 answers: one LoRA trained further on long thinking answers. The largest single gain, and it grows to +0.68 at 16K tokens."},
+    {l:"Own-past LoRA vs long-data LoRA",v:.059,c:"var(--oracle)",n:"Wave 2, 90 answers: a LoRA fitted on the answer's own earlier tokens. The per-answer ceiling a generator would need to reach. 95 % interval +0.050 to +0.068."},
+    {l:"Domain × phase LoRAs vs long-data LoRA",v:.003,c:"var(--static)",n:"16 adapters picked by domain and position in the answer: no real gain over one long-data LoRA."},
+    {l:"Domain LoRAs vs long-data LoRA",v:-.015,c:"var(--static)",n:"4 adapters picked by domain: slightly worse, partly because each had a quarter of the updates."},
+    {l:"Borrowed LoRA, most similar answer",v:-.026,c:"var(--part)",n:"Another answer's own-past LoRA, chosen by UltraBERT similarity: below the long-data LoRA, same as a random donor (−0.028)."},
+    {l:"Prompt-reading generator vs same training, no input",v:-.022,c:"var(--gen)",n:"Wave 1, 96 long answers: the same extra updates without any input beat the generator by 0.018–0.027 (midpoint shown)."}],
+    -.05,.2,$("hbnote"));
+
+  const CAP={core:{64:{s:3.279,g:3.016,c:3.007},512:{s:2.945,g:2.854,c:2.852}},dyn:{64:{s:3.279,g:3.814,c:3.731},512:{s:2.945,g:3.459,c:3.110}}},CS={64:2.859,512:2.838};
+  let capN="64",capW="core";
+  function drawCap(){const d=CAP[capW][capN],s0=CS[capN];
+    bars($("capbars"),[
+      {l:"One shared LoRA",v:d.s-s0,c:"var(--static)",n:""},
+      {l:"Free codes (no encoder)",v:d.c-s0,c:"var(--part)",n:""},
+      {l:"Generator (reads the prompt)",v:d.g-s0,c:"var(--gen)",n:""}],0,1.0,null,v=>"+"+v.toFixed(3));
+    const win=d.g>d.s;
+    $("capnote").textContent=win?`With the rank-16 pair, per-sample adapters store more than one shared LoRA: generator τ ${d.g.toFixed(2)} vs ${d.s.toFixed(2)}. The writer is no longer the limit.`:`With only the 32×32 core, per-sample adapters stay below one shared LoRA: generator τ ${d.g.toFixed(2)} vs ${d.s.toFixed(2)}. The writer is the limit.`}
+  seg($("capN"),b=>{capN=b.dataset.n;drawCap()});seg($("capW"),b=>{capW=b.dataset.w;drawCap()});drawCap();
+
+  const T=[0,1024,2048,4096,8192,12288],TL=["0","1K","2K","4K","8K","12K"];
+  const LS=[
+    {k:"Long-data LoRA",c:"#9aa7b8",d:[.078,.087,.102,.125,.224,.366],on:true},
+    {k:"Own-past LoRA",c:"#ff4fa0",d:[null,.112,.104,.147,.234,.376],on:true},
+    {k:"TTS",c:"#7dff5a",d:[.019,.077,.080,.124,.233,.402],on:true},
+    {k:"Domain LoRAs",c:"#ffd23f",d:[.006,.002,.002,-.002,-.011,-.007],on:true},
+    {k:"No adapter",c:"#b98cff",d:[-.072,-.073,-.067,-.120,-.161,-.184],on:true}];
+  $("lpSeg").innerHTML=LS.map((s,i)=>`<button type="button" data-i="${i}" aria-pressed="true" style="border-color:${s.c}">${esc(s.k)}</button>`).join("");
+  $("lpSeg").querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{const s=LS[+b.dataset.i];s.on=!s.on;b.setAttribute("aria-pressed",s.on?"true":"false");drawLP()}));
+  const lfig=$("lpfig"),lsvg=$("lpsvg"),ltip=$("lptip");
+  function drawLP(){const W=lfig.clientWidth,H=lfig.clientHeight,m={l:58,r:18,t:16,b:36},lo=-.22,hi=.45;
+    const x=i=>m.l+(W-m.l-m.r)*i/(T.length-1),y=v=>m.t+(H-m.t-m.b)*(hi-v)/(hi-lo);
+    let h="";for(let v=-.2;v<=.4001;v+=.1){const vv=Math.round(v*10)/10;h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(vv)}" y2="${y(vv)}" stroke="${vv===0?"#5a5a66":"#1d1d22"}"/><text x="${m.l-8}" y="${y(vv)+4}" text-anchor="end" fill="#8d8d97" font-size="12">${vv>0?"+":""}${vv.toFixed(1)}</text>`}
+    T.forEach((t,i)=>{if(W<480&&i%2)return;h+=`<text x="${x(i)}" y="${H-12}" text-anchor="middle" fill="#8d8d97" font-size="12">${TL[i]}</text>`});
+    LS.forEach((s,j)=>{if(!s.on)return;const pts=s.d.map((v,i)=>v==null?null:[x(i),y(v),v,i]).filter(Boolean);
+      h+=`<path d="${pts.map((p,n)=>(n?"L":"M")+p[0]+" "+p[1]).join("")}" fill="none" stroke="${s.c}" stroke-width="2.5"/>`;
+      pts.forEach(p=>{h+=`<circle cx="${p[0]}" cy="${p[1]}" r="4.5" fill="${s.c}" stroke="#0c0c0f" stroke-width="2"/><circle class="hit" cx="${p[0]}" cy="${p[1]}" r="12" fill="transparent" data-j="${j}" data-i="${p[3]}"/>`})});
+    lsvg.innerHTML=h}
+  lsvg.addEventListener("pointermove",e=>{const t=e.target.closest(".hit");if(!t){ltip.hidden=true;return}const s=LS[+t.dataset.j],i=+t.dataset.i,r=lfig.getBoundingClientRect();
+    ltip.textContent=`${s.k} at ${TL[i]}: ${f(s.d[i])}`;ltip.hidden=false;ltip.style.left=Math.max(4,Math.min(e.clientX-r.left+12,r.width-ltip.offsetWidth-4))+"px";ltip.style.top=(e.clientY-r.top-34)+"px"});
+  lsvg.addEventListener("pointerleave",()=>{ltip.hidden=true});
+  const lro=new ResizeObserver(drawLP);lro.observe(lfig);
+
+  const TR=[
+    {l:"Own-past LoRA",v:.059,c:"var(--oracle)",n:"Fitted on this answer's own earlier tokens: +0.059 [+0.050, +0.068]."},
+    {l:"Domain × phase LoRAs",v:-.002,c:"var(--static)",n:"16 routed adapters: −0.002 [−0.006, +0.002], no gain."},
+    {l:"Domain LoRAs",v:-.016,c:"var(--static)",n:"4 routed adapters: −0.016 [−0.021, −0.013]."},
+    {l:"Borrowed · nearest by UltraBERT 2,048",v:-.026,c:"var(--part)",n:"Another answer's own-past LoRA, the most similar under UltraBERT over 2,048 tokens."},
+    {l:"Borrowed · random answer",v:-.028,c:"#8d8d97",n:"A random other answer's own-past LoRA: −0.028 [−0.032, −0.024]. Similarity does no better than this."},
+    {l:"Borrowed · nearest by last token",v:-.033,c:"var(--part)",n:"The most similar answer under the last-token state: −0.033 [−0.038, −0.028]."},
+    {l:"Short-data LoRA",v:-.201,c:"var(--short)",n:"For scale: the original LoRA trained on short answers is 0.20 below."}];
+  function drawTR(withR){bars($("trbars"),withR?TR:TR.slice(0,6),withR?-.22:-.05,.08,$("trnote"))}
+  seg($("trSeg"),b=>drawTR(b.dataset.r==="1"));drawTR(false);
+
+  const RP=[{k:"Last token",x:.094,y:.602,c:"#b98cff"},{k:"UltraBERT 512",x:.829,y:.409,c:"#2de2ff"},{k:"UltraBERT 1,024",x:.984,y:.416,c:"#2de2ff"},{k:"UltraBERT 2,048",x:.999,y:.425,c:"#2de2ff"}];
+  const rfig=$("rpfig"),rsvg=$("rpsvg"),rtip=$("rptip");
+  function drawRP(){const W=rfig.clientWidth,H=rfig.clientHeight,m={l:58,r:24,t:18,b:44};
+    const x=v=>m.l+(W-m.l-m.r)*v,y=v=>m.t+(H-m.t-m.b)*(.7-v)/(.7-.3);
+    let h="";[0,.25,.5,.75,1].forEach(v=>{h+=`<line x1="${x(v)}" x2="${x(v)}" y1="${m.t}" y2="${H-m.b}" stroke="#1d1d22"/><text x="${x(v)}" y="${H-m.b+18}" text-anchor="middle" fill="#8d8d97" font-size="12">${v}</text>`});
+    [.3,.4,.5,.6,.7].forEach(v=>{h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(v)}" y2="${y(v)}" stroke="#1d1d22"/><text x="${m.l-8}" y="${y(v)+4}" text-anchor="end" fill="#8d8d97" font-size="12">${v.toFixed(1)}</text>`});
+    h+=`<text x="${(m.l+W-m.r)/2}" y="${H-6}" text-anchor="middle" fill="#8d8d97" font-size="12">identifies its own answer (retrieval top-1) →</text>`;
+    h+=`<text x="16" y="${(m.t+H-m.b)/2}" text-anchor="middle" fill="#8d8d97" font-size="12" transform="rotate(-90 16 ${(m.t+H-m.b)/2})">matches own-past LoRAs (CKA) →</text>`;
+    RP.forEach((p,i)=>{h+=`<circle cx="${x(p.x)}" cy="${y(p.y)}" r="8" fill="${p.c}" stroke="#0c0c0f" stroke-width="2"/><circle class="hit" cx="${x(p.x)}" cy="${y(p.y)}" r="16" fill="transparent" data-i="${i}"/>`});
+    h+=`<text x="${x(.094)+14}" y="${y(.602)+4}" fill="#b98cff" font-size="12">last token</text><text x="${x(.83)-12}" y="${y(.46)}" text-anchor="end" fill="#2de2ff" font-size="12">UltraBERT windows</text>`;
+    rsvg.innerHTML=h}
+  rsvg.addEventListener("pointermove",e=>{const t=e.target.closest(".hit");if(!t){rtip.hidden=true;return}const p=RP[+t.dataset.i],r=rfig.getBoundingClientRect();
+    rtip.textContent=`${p.k}: retrieval ${p.x.toFixed(3)} · CKA ${p.y.toFixed(3)}`;rtip.hidden=false;rtip.style.left=Math.max(4,Math.min(e.clientX-r.left+12,r.width-rtip.offsetWidth-4))+"px";rtip.style.top=(e.clientY-r.top-34)+"px"});
+  rsvg.addEventListener("pointerleave",()=>{rtip.hidden=true});
+  const rro=new ResizeObserver(drawRP);rro.observe(rfig);
+
+  const LC=[{k:"Output head",v:90,c:"#9aa7b8",n:"Output head: 88–92 % of the loss drop. It learns the adapter every answer shares."},
+    {k:"Other writer parts",v:8.6,c:"#4a4a55",n:"Decoder and remaining writer parts: the rest of the loss drop."},
+    {k:"Encoder",v:1.2,c:"#2de2ff",n:"Encoder, which reads the input: 0.4–2 %. Almost no learning reaches it."},
+    {k:"Condition path",v:.2,c:"#ff4fa0",n:"Condition path: at most 0.2 %."}];
+  $("lstack").innerHTML=LC.map((s,i)=>`<div tabindex="0" data-i="${i}" style="flex:0 0 ${s.v}%;background:${s.c};min-width:${s.v<1?4:0}px" title="${esc(s.k)}"></div>`).join("");
+  $("llegend").innerHTML=LC.map(s=>`<span><i style="background:${s.c}"></i>${esc(s.k)} ≈ ${s.v} %</span>`).join("");
+  const ln=$("lnote"),ld=ln.textContent;
+  $("lstack").querySelectorAll("div").forEach(d=>{const show=()=>{ln.textContent=LC[+d.dataset.i].n};d.addEventListener("mouseenter",show);d.addEventListener("focus",show);d.addEventListener("click",show);d.addEventListener("mouseleave",()=>{ln.textContent=ld})});
+
+  seg($("vf"),b=>{const v=b.dataset.v;document.querySelectorAll(".q").forEach(q=>{q.hidden=!(v==="all"||q.dataset.v===v)})});
+}
+</script>

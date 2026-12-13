@@ -1,0 +1,875 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>Beyond Domain Routing</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,800&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* VOICE work: a research plan to be read closely and argued over
+   IDEA the generator as plumbing: a wide shared pipe and a thin prompt pipe; every experiment tests or widens the thin one
+   PICTURE the two-pipe mechanism, then one drawing per experiment showing what is trained (yellow) and frozen (grey)
+   COLOUR black ground (the series' identity), ink #f4f1ea, shared #9aa7b8, prompt #2de2ff, trained #ffd23f, oracle #ff4fa0, within-sequence #7dff5a
+   TYPE Fraunces + Source Serif 4, JetBrains Mono for numbers and diagram labels
+   LAYOUT one centred column (same as the dynamics report); wide plates hold diagrams; phones stack */
+:root{color-scheme:dark;--bg:#000;--plate:#0b0b0d;--line:#26262b;--dim:#8b8b95;--ink:#f4f1ea;--soft:#c9c6bf;
+  --shared:#9aa7b8;--prompt:#2de2ff;--train:#ffd23f;--oracle:#ff4fa0;--seq:#7dff5a;--frozen:#5a5a66;--warn:#ff8a2b;
+  --f-display:"Fraunces","Iowan Old Style",Georgia,serif;--f-body:"Source Serif 4","Iowan Old Style",Georgia,serif;--f-mono:"JetBrains Mono",ui-monospace,Menlo,monospace}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:17px;line-height:1.62;overflow-x:clip;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:0 5rem}
+.col{max-width:960px;margin:0 auto;display:flex;flex-direction:column;align-items:center;text-align:center}
+.prose{max-width:64ch}
+.left{text-align:left}
+h1,h2,h3{font-family:var(--f-display);font-weight:600;text-wrap:balance;margin:0;line-height:1.1}
+h1{font-size:clamp(2.4rem,6.4vw,4.2rem);font-weight:800;letter-spacing:-.015em}
+h2{font-size:clamp(1.6rem,3.6vw,2.3rem)}
+h3{font-size:1.15rem}
+p{margin:0}
+a{color:var(--prompt)} a:focus-visible{outline:2px solid var(--prompt);outline-offset:3px}
+.mono{font-family:var(--f-mono);font-size:.82em}
+.dim{color:var(--dim)} .soft{color:var(--soft)}
+section{width:100%;padding-block:4rem 0;display:flex;flex-direction:column;align-items:center;gap:1.3rem}
+.hero{padding-block:4rem 0;gap:1.2rem}
+.lede{font-size:1.2rem;color:var(--soft)}
+.plate{width:100%;background:var(--plate);border:1px solid var(--line);border-radius:14px;padding:1.4rem 1.2rem;display:flex;flex-direction:column;gap:.9rem;align-items:center}
+.cap{font-size:.92rem;color:var(--dim);max-width:72ch}
+.scroll{width:100%;overflow-x:auto}
+.fig{width:100%} .fig svg{width:100%;height:auto;display:block}
+.scroll svg{min-width:640px}
+svg text{font-family:var(--f-mono)}
+.grid2{width:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:1.2rem}
+.grid3{width:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:1rem}
+.card{background:var(--plate);border:1px solid var(--line);border-radius:14px;padding:1.2rem;display:flex;flex-direction:column;gap:.6rem;align-items:center}
+.card p{font-size:.95rem;color:var(--soft)}
+.card .tag{font-family:var(--f-mono);font-size:.74rem}
+.card .read{font-size:.9rem;text-align:left;width:100%;border-top:1px solid var(--line);padding-top:.6rem;color:var(--soft)}
+.card .read b{color:var(--ink)}
+table{border-collapse:collapse;font-size:.9rem;margin:0 auto}
+th,td{padding:.5rem .7rem;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-family:var(--f-mono);font-size:.7rem;color:var(--dim);font-weight:400;letter-spacing:.06em}
+td.n{font-family:var(--f-mono);white-space:nowrap;text-align:right}
+.key{display:flex;flex-wrap:wrap;gap:.4rem 1.2rem;justify-content:center;font-family:var(--f-mono);font-size:.76rem;color:var(--soft)}
+.key i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:.35rem;vertical-align:-1px}
+.call{width:100%;border:1px solid var(--line);border-left:3px solid var(--fc,var(--train));border-radius:0 12px 12px 0;padding:1rem 1.2rem;text-align:left;display:flex;flex-direction:column;gap:.4rem;background:var(--plate)}
+.call b{font-family:var(--f-display);font-size:1.1rem}
+.call p{color:var(--soft);font-size:.97rem}
+.pill{font-family:var(--f-mono);font-size:.7rem;padding:.08rem .5rem;border-radius:99px;border:1px solid currentColor;white-space:nowrap}
+footer{margin-top:4rem;font-size:.85rem;color:var(--dim);max-width:72ch}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}}
+.status{font-family:var(--f-mono);font-size:.8rem;color:var(--soft);border:1px solid var(--line);border-radius:99px;padding:.25rem .8rem}
+.status b{color:var(--seq);font-weight:600}
+.find{width:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr));gap:1rem}
+.find .card{align-items:flex-start;text-align:left}
+.find .big{font-family:var(--f-mono);font-size:1.6rem;font-weight:600;line-height:1.1;white-space:nowrap}
+.find .lab{font-size:.92rem;color:var(--soft)}
+.chartfig{position:relative;width:100%;height:360px}
+.chartfig svg{position:absolute;inset:0;width:100%;height:100%}
+.seg{display:flex;gap:.4rem;flex-wrap:wrap;justify-content:center}
+.seg button{font-family:var(--f-mono);font-size:.78rem;background:transparent;color:var(--soft);border:1px solid var(--line);border-radius:99px;padding:.45rem .9rem;min-height:36px;cursor:pointer}
+.seg button[aria-pressed=true]{color:#000;background:var(--ink);border-color:var(--ink)}
+.seg button:focus-visible{outline:2px solid var(--prompt);outline-offset:2px}
+.tip{position:absolute;pointer-events:none;background:#16161a;border:1px solid var(--line);border-radius:8px;padding:.35rem .6rem;font-family:var(--f-mono);font-size:.74rem;color:var(--ink);white-space:nowrap}
+.runlog td{font-size:.88rem}
+.runlog td:first-child{font-family:var(--f-mono);font-size:.8rem;white-space:nowrap}
+.bars{width:100%;display:flex;flex-direction:column;gap:.45rem;text-align:left}
+.bar{display:grid;grid-template-columns:minmax(0,11em) minmax(0,1fr) 4.6em;gap:.6rem;align-items:center;font-size:.88rem}
+.bar .tr{height:14px;background:#141418;border-radius:3px;position:relative}
+.bar .fl{position:absolute;left:0;top:0;bottom:0;border-radius:0 4px 4px 0}
+.bar .v{font-family:var(--f-mono);font-size:.8rem;text-align:right;white-space:nowrap}
+.bars h4{font-family:var(--f-mono);font-size:.78rem;color:var(--dim);font-weight:400;margin:.6rem 0 0}
+</style>
+
+<div class="col">
+
+<section class="hero">
+  <h1>Beyond Domain Routing</h1>
+  <p class="lede prose">On EAGLE3 and on DFlash, every generator we have trained ends up writing roughly one adapter per domain, whatever the backbone, head size or learning rate. The goal is now the one Test-Time Speculation sets: an adapter that keeps helping across a long response. The generator would get there without gradient steps by re-reading the response so far every few hundred tokens. This plan first measures how much an adapter can gain at each point of a response, and how much of that gain needs the response so far, then attacks the collapse with mechanisms borrowed from fields that hit the same wall.</p>
+  <div class="plate">
+    <div class="scroll"><svg viewBox="0 0 900 300" role="img" aria-label="Two-pipe picture of the generator: a wide shared pipe and a thin prompt pipe feeding the adapter">
+      <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#8b8b95"/></marker>
+        <linearGradient id="gp" x1="0" x2="1"><stop offset="0" stop-color="#2de2ff"/><stop offset="1" stop-color="#2de2ff" stop-opacity=".25"/></linearGradient></defs>
+      <rect x="20" y="40" width="150" height="220" rx="12" fill="#0b0b0d" stroke="#3a3a42"/>
+      <text x="95" y="70" text-anchor="middle" fill="#f4f1ea" font-size="14">prompt x</text>
+      <g font-size="11" fill="#8b8b95"><text x="95" y="100" text-anchor="middle">math · code</text><text x="95" y="118" text-anchor="middle">science · chat</text><text x="95" y="150" text-anchor="middle">+ everything</text><text x="95" y="166" text-anchor="middle">specific to</text><text x="95" y="182" text-anchor="middle">this prompt</text></g>
+      <path d="M170 110C260 110 300 95 420 95L640 95" stroke="#9aa7b8" stroke-width="46" fill="none" stroke-linecap="round" opacity=".85"/>
+      <text x="420" y="100" text-anchor="middle" fill="#000" font-size="13" font-weight="600">shared path · static A·B, head biases, domain mean</text>
+      <path d="M170 200C260 200 300 215 420 215L640 215" stroke="url(#gp)" stroke-width="7" fill="none" stroke-linecap="round"/>
+      <text x="420" y="242" text-anchor="middle" fill="#2de2ff" font-size="12">prompt path · encoder → condition → modulation</text>
+      <text x="420" y="196" text-anchor="middle" fill="#8b8b95" font-size="11">1–6 directions used of 32–599 available</text>
+      <rect x="660" y="60" width="220" height="190" rx="12" fill="#1a1500" stroke="#ffd23f" stroke-width="1.6"/>
+      <text x="770" y="96" text-anchor="middle" fill="#ffd23f" font-size="14">adapter ΔW(x)</text>
+      <text x="770" y="130" text-anchor="middle" fill="#9aa7b8" font-size="12">≈ ΔW(domain of x)</text>
+      <text x="770" y="160" text-anchor="middle" fill="#c9c6bf" font-size="11">plus a small residual</text>
+      <text x="770" y="178" text-anchor="middle" fill="#c9c6bf" font-size="11">that mostly encodes</text>
+      <text x="770" y="196" text-anchor="middle" fill="#c9c6bf" font-size="11">which domain x is in</text>
+      <path d="M640 95L658 120M640 215L658 190" stroke="#8b8b95" stroke-width="1.5" marker-end="url(#ah)"/>
+    </svg></div>
+    <p class="cap">The shared path lowers the loss for every prompt at once, so training fills it first. The prompt path only ever learns the coarse part of the prompt, its domain. Two questions follow: is there more than domain information to learn, and if so, how do we make the generator learn it?</p>
+  </div>
+  <p class="status">2 Dec 2026 · <b>Round 2 done: long horizon on 96 rows, M1–M4, capacity with dyn16, follow-ups</b> · next step not yet chosen</p>
+</section>
+
+<!-- ============ RESULTS ============ -->
+<section id="results">
+  <h2>Results so far: prompt helps a little, the response so far is not yet used</h2>
+  <p class="prose soft">The first measurements say there is real gain beyond domain routing, but most of it sits late in a response and needs the response itself. A generator that reads the prompt beats the domain LoRA early in a response by about 0.01–0.02 τ. Giving it the response so far added nothing.</p>
+  <div class="find">
+    <div class="card"><span class="tag" style="color:var(--oracle)">O1 · prefix oracle, 2K–3K tokens</span><span class="big" style="color:var(--oracle)">+0.034 to +0.057</span><p class="lab">τ over the domain LoRA for a full LoRA fitted on the response so far. Near zero or negative before 1K tokens.</p></div>
+    <div class="card"><span class="tag" style="color:var(--prompt)">Refresh generator · prompt only, t = 0</span><span class="big" style="color:var(--prompt)">+0.009 / +0.016</span><p class="lab">τ over domain on set A / set B. The null-condition copy is 0.01–0.03 lower at every cut, so the prompt is used.</p></div>
+    <div class="card"><span class="tag" style="color:var(--warn)">Refresh generator · + response so far</span><span class="big" style="color:var(--warn)">±0.01</span><p class="lab">Prefix-reading minus prompt-only. Every interval contains 0: the generator did not learn the late gain the oracle shows.</p></div>
+    <div class="card"><span class="tag" style="color:var(--train)">O2–O4 · capacity, N = 64</span><span class="big" style="color:var(--train)">3.02 vs 3.28</span><p class="lab">Best per-sample τ (generator or free codes) vs one shared LoRA on the same 64 samples. Writer limit, not the reader.</p></div>
+  </div>
+
+  <div class="plate">
+    <h3>Gain over the domain LoRA by position in the response</h3>
+    <div class="seg" role="group" aria-label="Response set"><button type="button" data-set="B" aria-pressed="true">Set B · long math and STEM (40 rows)</button><button type="button" data-set="A" aria-pressed="false">Set A · all domains (128 rows)</button></div>
+    <div class="key" id="ckey"></div>
+    <div class="chartfig" id="cfig"><svg id="csvg" role="img" aria-label="Paired change in tau versus the domain LoRA at each cut position, per adapter"></svg><div class="tip" id="ctip" hidden></div></div>
+    <p class="cap">Δτ is paired per response against the domain LoRA, scored teacher-forced on the 512 tokens after cut t; whiskers are 95% bootstrap intervals over responses. The hindsight oracle, fitted on the scored window itself, sits far above this scale (+0.56 to +1.03) and falls to −0.08 to −0.16 on the following window, so it measures memorisation, not reachable gain. Set A has only 14 rows at 2K and 3 at 3K; read those points loosely.</p>
+    <details class="left" style="width:100%"><summary class="dim" style="cursor:pointer">Table view</summary><div class="scroll"><table id="ctable"></table></div></details>
+  </div>
+
+  <div class="grid2">
+    <div class="plate">
+      <h3>Capacity: per-sample adapters fall short of one shared LoRA</h3>
+      <div class="bars" id="capbars"></div>
+      <p class="cap">τ gained on the N training samples themselves, starting from R01 (τ 2.84–2.86). Free codes skip the reader entirely and still stop well short of a static LoRA, and raising the learning rate (1e-3, 3e-3) did not change that. The 32×32 core subspace limits what per-sample adapters can store; this is why the refresh generator got an extra rank-16 dynamic pair.</p>
+    </div>
+    <div class="plate">
+      <h3>Bank noise floor (old LoRA bank, CPU)</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Module</th><th>cos, same domain</th><th>cos, cross domain</th><th>Domain share of variance</th></tr></thead>
+        <tbody><tr><td>v_proj</td><td class="n">0.69</td><td class="n">0.15</td><td class="n">68%</td></tr><tr><td>o_proj</td><td class="n">0.64</td><td class="n">0.19</td><td class="n">61%</td></tr></tbody></table></div>
+      <p class="cap">Same-domain LoRAs trained on different 1,000-prompt subsets agree far more than cross-domain ones, so domain is the dominant, well-separated signal. About a third of the variance is subset noise, the floor any finer variation must rise above.</p>
+    </div>
+  </div>
+
+  <div class="plate">
+    <h3>What we ran, and why</h3>
+    <div class="scroll"><table class="runlog">
+      <thead><tr><th>Run</th><th>Why</th><th>What it measured</th><th>Outcome</th></tr></thead>
+      <tbody>
+        <tr><td>noise floor</td><td>Is adapter variation beyond domain just sampling noise?</td><td>ΔW Gram over the 20 bank LoRAs</td><td>Domain dominates (61–68%); a third is subset noise.</td></tr>
+        <tr><td>O1a domain</td><td>The rung every oracle is compared with</td><td>4 domain LoRAs from R01, 300 updates each</td><td>Beat static by +0.015 to +0.030 τ at every cut.</td></tr>
+        <tr><td>calibrate</td><td>Fit learning rate and steps per oracle mode before the sweep</td><td>8 rows, lr × step grid per family</td><td>First grid chose its lower edge and shared one step count; widened it and split steps by mode (o1 → o1r → o1r2).</td></tr>
+        <tr><td>O1b oracles</td><td>How much can an adapter gain, and when?</td><td>168 responses × cuts 0–3K: prefix, TTS-style, hindsight; core and full</td><td>Prefix full oracle +0.03 to +0.06 over domain from 2K on; core oracle ≈ domain; TTS-style below domain until 2K.</td></tr>
+        <tr><td>O2 · O3 · O4</td><td>Is the writer or the reader the limit?</td><td>Memorise N = 64 / 512 with free codes, the generator, and shuffled prompts</td><td>All per-sample kinds tie and stay far below static: a writer and subspace limit.</td></tr>
+        <tr><td>caplr</td><td>Rule out under-training of O2/O3</td><td>N = 64 at lr 1e-3 and 3e-3</td><td>No better (codes 3.007, generator 2.917 at 3e-3).</td></tr>
+        <tr><td>refresh dyn16</td><td>Can a generator learn the prefix oracle's late gain without gradient steps?</td><td>R01 frozen + rank-16 dynamic pair; arms read prompt + prefix, prompt only, or nothing; 1,500 updates each</td><td>Prompt beats null; prefix ≈ prompt; small early gain over domain, none of the late gain.</td></tr>
+        <tr><td>long gen</td><td>Which tasks give long responses?</td><td>240 hard prompts, Qwen3-8B thinking on, 30K cap (34 min)</td><td>Medians 5.9K–7.6K tokens; 91 of 240 at 8K or more; 5 hit the cap. Details in the long-horizon section.</td></tr>
+        <tr><td>static-long</td><td>Is the late gain just length drift?</td><td>R01 continued 300 updates on 181 long thinking-on responses</td><td>Loss 2.77 → 1.84 in 7 min; beats static R01 by +0.08 at t = 0 up to +0.37 at 12K.</td></tr>
+        <tr><td>long sweep</td><td>Does the response so far add anything on long outputs?</td><td>48 held-out responses ≥ 8K, cuts 0–12K, 6 adapters; TTS-style re-calibrated (lr 3e-4, 3 steps per 256-token chunk)</td><td>Prefix oracle and TTS-style land within ±0.04 of static-long overall; only science shows a per-response gain (+0.07 to +0.13).</td></tr>
+        <tr><td>M1 · M1n</td><td>Does freezing the static path make the core learn the prompt?</td><td>Frozen-static core from R01@1500, 1,500 updates; M1n with a constant condition</td><td>Crashed twice in round 1 (a backward bug, then a lost VM). Completed in round 2: 0.01–0.02 below the domain LoRA, condition still encodes domain only; see round 2.</td></tr>
+      </tbody></table></div>
+    <p class="cap">τ here is 1 + a₀ + a₁ + a₂ with cumulative full-sequence acceptance; the older readout formula 1 + a₀ + a₀a₁ + a₀a₁a₂ understates it (R01: 2.46 vs 2.84), so both are logged. Responses in our data are short (median 600–900 tokens), which is why the long cuts have few rows. All records and provenance: <span class="mono">docs/experiments/results/benchmarks/2026-11-30-headroom/</span>.</p>
+  </div>
+
+  <div class="grid2">
+    <div class="call" style="--fc:var(--prompt)"><b>What the evidence supports</b>
+      <p>There is gain beyond the domain adapter, and it grows with position in the response, as TTS reported. A prompt-reading generator captures a small, real early part of it. The late, response-specific part is learnable by gradient fitting on the prefix but has not been learned by a forward-only generator.</p></div>
+    <div class="call" style="--fc:var(--warn)"><b>Open questions</b>
+      <p>Why the prefix arm ignored the prefix: weak training signal at short cuts, too few long rows, or the reader design. Whether M1 (frozen static) moves the condition off domain routing. Whether the late gain keeps growing past 4K tokens: measured in the long-horizon section below.</p></div>
+  </div>
+</section>
+
+<!-- ============ LONG RESULTS ============ -->
+<section id="longres">
+  <h2>Long horizon: one long-trained LoRA recovers what the response so far would</h2>
+  <p class="prose soft">On thinking-on responses up to 12K tokens, the R01 static LoRA falls further behind as the response grows. A single LoRA trained on long thinking traces closes nearly all of that gap. A per-response adapter fitted on the response so far, and a TTS-style online adapter, add almost nothing on top of it, except on science.</p>
+  <div class="find">
+    <div class="card"><span class="tag" style="color:var(--shared)">Static-long − static R01, by position</span><span class="big" style="color:var(--shared)">+0.08 → +0.37</span><p class="lab">τ gain from t = 0 to t = 12K (48 rows; 23 at 12K). The gap grows with position, as TTS reported for drift.</p></div>
+    <div class="card"><span class="tag" style="color:var(--oracle)">Prefix oracle − static-long, 1K–12K</span><span class="big" style="color:var(--oracle)">+0.002 to +0.026</span><p class="lab">A full LoRA fitted on the response so far adds at most 0.03 τ over the long-trained static LoRA; at 8K and 12K the intervals contain 0.</p></div>
+    <div class="card"><span class="tag" style="color:var(--seq)">TTS-style − static-long, 1K–12K</span><span class="big" style="color:var(--seq)">−0.023 to +0.035</span><p class="lab">Re-calibrated online adapter from R01 (lr 3e-4, 3 steps per 256 tokens). It catches up with static-long by 4K and never clearly passes it overall.</p></div>
+    <div class="card"><span class="tag" style="color:var(--warn)">Exception · science at 8K–12K</span><span class="big" style="color:var(--warn)">+0.07 to +0.13</span><p class="lab">Prefix oracle and TTS-style over static-long on TextbookReasoning physics and chemistry; intervals exclude 0 but rest on 7–16 rows.</p></div>
+  </div>
+
+  <div class="plate">
+    <h3>Gain over static R01 by position in a long response</h3>
+    <div class="seg" role="group" aria-label="Family" id="lseg"><button type="button" data-g="all" aria-pressed="true">All (48)</button><button type="button" data-g="math" aria-pressed="false">Math (16)</button><button type="button" data-g="code" aria-pressed="false">Code (16)</button><button type="button" data-g="stem" aria-pressed="false">Science (16)</button></div>
+    <div class="key" id="lkey"></div>
+    <div class="chartfig" id="lfig"><svg id="lsvg" role="img" aria-label="Paired change in tau versus static R01 at each cut of the long responses"></svg><div class="tip" id="ltip" hidden></div></div>
+    <p class="cap">Δτ paired per response against static R01, teacher-forced on the 512 tokens after cut t, 95% bootstrap intervals over responses. Static R01's own τ is printed under each cut. At 12K only 23 responses (7–8 per family) are long enough. The prefix oracle has no point at t = 0, where there is no response yet.</p>
+    <details class="left" style="width:100%"><summary class="dim" style="cursor:pointer">Table view</summary><div class="scroll"><table id="ltable"></table></div></details>
+  </div>
+
+  <div class="grid3">
+    <div class="card"><span class="tag" style="color:var(--train)">How · long responses</span><h3>Make outputs long enough to test</h3>
+      <p>The first pass reached only 3K tokens with few rows there, because our trajectories were generated with thinking off and capped at 4,096. Long outputs come from thinking mode on hard problems, so 240 prompts (80 math, 80 code, 80 science) from the decontaminated pool were answered by Qwen3-8B with thinking on and a 30,000-token cap.</p>
+      <div class="read"><b>Gave:</b> the length distribution below, which says which tasks are worth generating at scale.</div></div>
+    <div class="card"><span class="tag" style="color:var(--shared)">How · static-long</span><h3>The fair baseline</h3>
+      <p>R01 (<span class="mono">azeeer/eagle3-nextarms-r01/step-00001500</span>) continued for 300 updates on the 181 long responses not held out. TTS attributes part of the drift to drafters trained on short sequences; if that is all it is, this one adapter fixes it and no per-response adapter is needed.</p>
+      <div class="read"><b>Kept disjoint:</b> none of the 48 sweep responses or 6 calibration responses was used in training.</div></div>
+    <div class="card"><span class="tag" style="color:var(--oracle)">How · sweep</span><h3>Six adapters at six cuts</h3>
+      <p>48 held-out responses of at least 8K tokens (16 per family), cut at t = 0, 1K, 2K, 4K, 8K and 12K, each adapter scored on the next 512 tokens: base drafter and static R01 (does acceptance fall with position?), static-long, the domain LoRA, the prefix oracle (the realistic target for a refresh generator) and TTS-style, re-calibrated on 6 rows with a learning-rate grid that extends past both ends.</p>
+      <div class="read"><b>Left out:</b> the hindsight oracle (it memorises), the 32×32 core (≈ +0.01 on short data) and any new generator training.</div></div>
+  </div>
+
+  <div class="grid2">
+    <div class="plate">
+      <h3>How long do thinking-on responses get?</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Family</th><th class="n">Median</th><th class="n">p25–p75</th><th class="n">≥8K</th><th class="n">≥12.8K</th><th class="n">Cap</th></tr></thead>
+        <tbody>
+          <tr><td>Math</td><td class="n">7.6K</td><td class="n">4.4K–15.6K</td><td class="n">38/80</td><td class="n">26</td><td class="n">4</td></tr>
+          <tr><td>Code</td><td class="n">5.9K</td><td class="n">3.9K–10.4K</td><td class="n">25/80</td><td class="n">12</td><td class="n">1</td></tr>
+          <tr><td>Science</td><td class="n">6.3K</td><td class="n">3.2K–11.0K</td><td class="n">28/80</td><td class="n">11</td><td class="n">0</td></tr>
+        </tbody></table></div>
+      <p class="cap">Sources: NuminaMath combinatorics, number theory and inequalities; KodCode; TextbookReasoning physics and chemistry. Qwen3-8B, thinking on, T 0.6, top-p 0.95, top-k 20, 30,000-token cap; 2.08M tokens in 34 min on one G4. No family clears the plan's ~8K median bar; math has the longest tail. These sources are easier than AIME or LiveCodeBench, so harder prompts are needed for 20K+ responses. Cap: responses that hit the 30K limit (not used).</p>
+    </div>
+    <div class="plate">
+      <h3>What each outcome would mean, and where we landed</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>If</th><th>Then</th><th>Measured</th></tr></thead>
+        <tbody>
+          <tr><td><span class="pill" style="color:var(--shared)">closest</span> static decays; static-long recovers most</td><td>mostly length drift: one long-trained LoRA is the cheap answer; a generator matters less</td><td>Static-long +0.22 at 8K and +0.37 at 12K over static; prefix oracle only +0.01 above static-long</td></tr>
+          <tr><td><span class="pill" style="color:var(--warn)">also true</span> prefix gain ≲ 0.05 even at 8K+</td><td>re-reading the response does not pay off for EAGLE3 at this scale</td><td>Measured against static-long; against static R01 the prefix gain is +0.23 / +0.38</td></tr>
+          <tr><td><span class="pill" style="color:var(--seq)">partly</span> TTS-style catches the prefix oracle</td><td>gradient steps are enough; test the generator as the warm start for TTS</td><td>Within ±0.04 of it at every cut from 4K</td></tr>
+          <tr><td><span class="pill" style="color:var(--oracle)">not met</span> prefix − static-long ≳ 0.15 by 8K+</td><td>refresh generator on long data, prefix-oracle distillation warm-up, attention reader over prefix chunks</td><td>Overall +0.010 at 8K, +0.009 at 12K; science alone +0.07 / +0.10</td></tr>
+        </tbody></table></div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="call" style="--fc:var(--warn)"><b>What limits this reading</b>
+      <p>Static-long was trained on thinking traces from the same three sources, so its gain mixes length adaptation with adapting to the thinking-trace style; it already gains +0.08 at t = 0. All numbers are teacher-forced acceptance on the target's own sampled responses, not served speculative decoding. One seed and one sample per prompt; the 12K cut has 7–8 rows per family. The refresh-dyn16 generator checkpoints were no longer on Drive, so the generator rows of the plan were not scored. Code: <span class="mono">scripts/headroom/generate_long.py</span>, <span class="mono">select_long.py</span>, <span class="mono">long.py</span>, <span class="mono">analyze_long.py</span>; run on one G4 on 1 Dec 2026, with vLLM provenance per AGENTS.md. Data, records and provenance: <span class="mono">docs/experiments/results/benchmarks/2026-12-01-long-headroom/</span>.</p></div>
+    <div class="call" style="--fc:var(--prompt)"><b>Open questions this raises</b>
+      <p>How much of static-long's gain is length and how much is thinking style (train it on short windows of the same traces)? Does the science-only per-response gain hold with more and longer rows? Does anything response-specific appear on top of static-long beyond 12K tokens, which needs harder prompts? And does a prompt- or prefix-conditioned generator still beat a single static-long LoRA once both are trained on long data?</p></div>
+  </div>
+</section>
+
+<!-- ============ ROUND 2 RESULTS ============ -->
+<section id="round2">
+  <h2>Round 2: the long-response gain comes from static training and test-time steps, not from conditioning</h2>
+  <p class="prose soft">Twice as many held-out long responses, a training set six times larger, generators trained on long data, four collapse fixes (M1–M4), the capacity test with the extra rank-16 pair, and three follow-ups. Run on one G4 between 1 and 2 Dec 2026. All numbers are teacher-forced τ with paired 95% bootstrap intervals over responses.</p>
+  <div class="find">
+    <div class="card"><span class="tag" style="color:var(--shared)">Matched static continuation − prompt generator, 1K–12K</span><span class="big" style="color:var(--shared)">+0.018 to +0.027</span><p class="lab">static:big continued for the same 1,000 extra updates the generators got, with no condition. At t = 0 it is +0.005 [−0.002, +0.011]. The generators' gain over static:big is matched by this extra training.</p></div>
+    <div class="card"><span class="tag" style="color:var(--prompt)">Prompt generator − null-condition generator</span><span class="big" style="color:var(--prompt)">−0.004 to +0.006</span><p class="lab">All 96 rows, every cut. The prefix-reading generator is within −0.011 to +0.021 of null per family, with no consistent sign. On long data neither generator used its input.</p></div>
+    <div class="card"><span class="tag" style="color:var(--seq)">TTS − static:big at 8K / 12K</span><span class="big" style="color:var(--seq)">+0.065 / +0.085</span><p class="lab">The only adapter that gains with position. The prefix oracle is +0.082 / +0.093, so TTS reaches 0.6–0.9 of it at 8K–12K. More steps (lr 1e-4 × 6) or a higher rate (3e-4 × 3) did not close the gap.</p></div>
+    <div class="card"><span class="tag" style="color:var(--warn)">M1–M4 · own − domain-mean adapter, t = 0</span><span class="big" style="color:var(--warn)">|Δ| ≤ 0.003</span><p class="lab">In all five generator runs, replacing each prompt's adapter with its domain's mean adapter changes τ by at most 0.003, and the domain can be read from the condition with 85–89% accuracy (chance 33%).</p></div>
+    <div class="card"><span class="tag" style="color:var(--train)">Capacity with the rank-16 pair, N = 64</span><span class="big" style="color:var(--train)">3.81 vs 3.28</span><p class="lab">Per-sample generator vs one shared static LoRA on the same rows (lr 1e-4). In round 1 the per-sample adapters reached only 3.02. The writer is no longer the limit.</p></div>
+    <div class="card"><span class="tag" style="color:var(--oracle)">Short/long mix · short responses vs R01</span><span class="big" style="color:var(--oracle)">−0.004</span><p class="lab">Long-only static adapters lose 0.027–0.028 on the short O1 responses; the mix loses 0.004. On long rows the mix equals static:long (±0.006) and is 0.020–0.034 below static:big.</p></div>
+  </div>
+
+  <div class="plate">
+    <h3>Gain over static:big by position in a long response</h3>
+    <div class="seg" role="group" aria-label="Family" id="r2seg"><button type="button" data-g="all" aria-pressed="true">All (96)</button><button type="button" data-g="math" aria-pressed="false">Math (32)</button><button type="button" data-g="code" aria-pressed="false">Code (32)</button><button type="button" data-g="stem" aria-pressed="false">Science (32)</button></div>
+    <div class="key" id="r2key"></div>
+    <div class="chartfig" id="r2fig"><svg id="r2svg" role="img" aria-label="Paired change in tau versus static:big at each cut of the long responses, per adapter"></svg><div class="tip" id="r2tip" hidden></div></div>
+    <p class="cap">static:big is R01 continued for 600 updates on all 1,117 long training responses (8.58M tokens). Δτ is paired per response, teacher-forced on the 512 tokens after cut t, with 95% bootstrap whiskers over responses; static:big's own τ is printed under each cut. Rows per cut: 96 to 4K, 89 at 8K, 51 at 12K (12 of them code). R01 (−0.09 at t = 0 to −0.40 at 12K) is in the table, not on the chart.</p>
+    <details class="left" style="width:100%"><summary class="dim" style="cursor:pointer">Table view</summary><div class="scroll"><table id="r2table"></table></div></details>
+  </div>
+
+  <div class="grid2">
+    <div class="plate">
+      <h3>M1–M4: the condition still encodes domain only</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Run</th><th>Change</th><th class="n">Cond. rank /64</th><th class="n">Domain acc.</th><th class="n">Own − dom. mean</th><th class="n">vs domain LoRA</th></tr></thead>
+        <tbody>
+          <tr><td>gB</td><td>baseline (round-1 dyn16 prompt arm)</td><td class="n">15.9</td><td class="n">0.887</td><td class="n">+0.001</td><td class="n">+0.012</td></tr>
+          <tr><td>M1</td><td>core only, static frozen</td><td class="n">11.8</td><td class="n">0.881</td><td class="n">−0.000</td><td class="n">−0.019</td></tr>
+          <tr><td>M2</td><td>3 reader steps per joint step, first 300 updates</td><td class="n">13.2</td><td class="n">0.851</td><td class="n">+0.003</td><td class="n">+0.010</td></tr>
+          <tr><td>M3</td><td>VICReg on the condition, weight 0.1</td><td class="n">23.0</td><td class="n">0.893</td><td class="n">−0.000</td><td class="n">+0.010</td></tr>
+          <tr><td>M4</td><td>hinge vs domain-mean adapter, weight 1.0</td><td class="n">17.5</td><td class="n">0.893</td><td class="n">−0.000</td><td class="n">+0.008</td></tr>
+        </tbody></table></div>
+      <p class="cap">t = 0, the 128 set-A O1 rows (short responses), prompt-only generators from R01, 1,500 updates each. M3 spread the condition (rank 23 of 64) without changing τ. M2–M4 are within ±0.014 of the round-1 prompt generator at every cut. Their gain over the domain LoRA is +0.01–0.02 at t ≤ 512 and near 0 later. Intervals and per-cut rows: <span class="mono">2026-12-02-generator-architecture/</span>.</p>
+    </div>
+    <div class="plate">
+      <h3>Capacity with the rank-16 dynamic pair</h3>
+      <div class="bars">
+        <h4>N = 64 · start 2.86</h4>
+        <div class="bar"><span>static LoRA (round 1)</span><span class="tr"><span class="fl" style="width:42.0%;background:#9aa7b8"></span></span><span class="v">3.279</span></div>
+        <div class="bar"><span>free codes + dyn16</span><span class="tr"><span class="fl" style="width:87.0%;background:#ffd23f"></span></span><span class="v">3.731</span></div>
+        <div class="bar"><span>generator + dyn16</span><span class="tr"><span class="fl" style="width:95.5%;background:#2de2ff"></span></span><span class="v">3.814</span></div>
+        <h4>N = 512 · start 2.84</h4>
+        <div class="bar"><span>static LoRA (round 1)</span><span class="tr"><span class="fl" style="width:10.7%;background:#9aa7b8"></span></span><span class="v">2.945</span></div>
+        <div class="bar"><span>free codes + dyn16</span><span class="tr"><span class="fl" style="width:27.2%;background:#ffd23f"></span></span><span class="v">3.110</span></div>
+        <div class="bar"><span>generator + dyn16</span><span class="tr"><span class="fl" style="width:62.1%;background:#2de2ff"></span></span><span class="v">3.459</span></div>
+      </div>
+      <p class="cap">τ on the memorised rows themselves (writer capacity, not generalisation); bars show the gain over the start on a 0–1.0 scale. At lr 3e-4, 3 of 8 dyn16 runs diverged (τ ≈ 1.0). At lr 1e-4, all 4 were stable. Condition size 16, 32 or 256 for free codes gave 3.67–3.70 at N = 64, so 64 dimensions is not the limit either. Per-sample adapters now store more than one shared LoRA, and the generator stores more than free codes at N = 512.</p>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="plate">
+      <h3>Long data: what was generated</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Family</th><th class="n">Rows</th><th class="n">Median</th><th class="n">p25–p75</th><th class="n">≥8K</th><th class="n">≥12.8K</th><th class="n">Cap</th></tr></thead>
+        <tbody>
+          <tr><td>Math</td><td class="n">530</td><td class="n">8,077</td><td class="n">4,680–13,100</td><td class="n">259</td><td class="n">138</td><td class="n">18</td></tr>
+          <tr><td>Code</td><td class="n">230</td><td class="n">6,212</td><td class="n">3,759–10,520</td><td class="n">76</td><td class="n">34</td><td class="n">1</td></tr>
+          <tr><td>Science</td><td class="n">480</td><td class="n">5,452</td><td class="n">2,788–10,778</td><td class="n">165</td><td class="n">85</td><td class="n">2</td></tr>
+        </tbody></table></div>
+      <p class="cap">1,240 responses: Qwen3-8B with thinking on, the same sources and sampling as round 1, a 30K cap, 3 h 05 min on one G4. Split: 96 held out (32 per family, all ≥ 8,192 tokens), 6 for calibration, 1,117 for training. The 21 capped responses were not used.</p>
+    </div>
+    <div class="plate">
+      <h3>Static variants and the short-response check</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Adapter</th><th>Training (all from R01, lr 1e-4)</th><th class="n">Long, 12K vs R01</th><th class="n">Short O1 vs R01</th></tr></thead>
+        <tbody>
+          <tr><td>static:short</td><td>181 first-batch rows, cap 2,048, 300 upd.</td><td class="n">+0.049</td><td class="n">−0.043</td></tr>
+          <tr><td>static:long</td><td>181 first-batch rows, cap 16,384, 300 upd.</td><td class="n">+0.368</td><td class="n">−0.032</td></tr>
+          <tr><td>static:big</td><td>1,117 rows, 600 upd.</td><td class="n">+0.398</td><td class="n">−0.027</td></tr>
+          <tr><td>static:big_more</td><td>static:big + 1,000 upd.</td><td class="n">+0.440</td><td class="n">−0.028</td></tr>
+          <tr><td>static:mix</td><td>1,117 long + 1,117 R01 short rows, 600 upd.</td><td class="n">+0.365</td><td class="n">−0.004</td></tr>
+        </tbody></table></div>
+      <p class="cap">Short O1: 168 responses, 593 windows. Bootstrap is over windows for the round-2 runs and over responses for the follow-ups. Two seeds of static:long agree within ±0.003 at every cut. static:short matches static:long at 1K but falls behind with position (−0.32 at 12K). The mix has half as many updates per long row as static:big, so the mix and the number of long-row updates are not separated.</p>
+    </div>
+  </div>
+
+  <div class="plate">
+    <h3>What we ran in round 2, and why</h3>
+    <div class="scroll"><table class="runlog">
+      <thead><tr><th>Run</th><th>Why</th><th>What it measured</th><th>Outcome</th></tr></thead>
+      <tbody>
+        <tr><td>lgenB</td><td>More and longer held-out rows; a real training set</td><td>1,240 thinking-on responses (1,000 new prompts)</td><td>Math median 8.1K; 1,117 train / 96 held out.</td></tr>
+        <tr><td>lL1</td><td>Is static-long's gain stable, and is it length?</td><td>static:long (2 seeds), static:short, static:big</td><td>Seeds agree within ±0.003; short-capped training does not carry to depth; big +0.019 to +0.030 over long.</td></tr>
+        <tr><td>gen:*</td><td>Does a generator trained on long data use the prompt or prefix?</td><td>prefix, prompt and null generators from static:big, 1,000 updates</td><td>All three +0.01–0.03 over static:big; prompt and prefix ≈ null.</td></tr>
+        <tr><td>lL2 · lL3</td><td>Where is the remaining headroom?</td><td>96 rows × 6 cuts; prefix oracle, TTS; short check</td><td>TTS and the oracle grow with position; long-trained adapters lose ~0.03 on short responses.</td></tr>
+        <tr><td>gB · M1–M4</td><td>Does any collapse fix make the generator go beyond domain?</td><td>Probe (rank, domain accuracy, own vs domain-mean) + τ on O1</td><td>No: own − domain-mean ≤ 0.003 in all five.</td></tr>
+        <tr><td>cap2 · capc · cap2lo</td><td>Is the writer still the limit with the dyn16 pair?</td><td>Memorise N = 64 / 512; condition sizes; lr 3e-4 and 1e-4</td><td>No: generator 3.81 (N = 64) and 3.46 (N = 512) vs static 3.28 / 2.95.</td></tr>
+        <tr><td>lX1 · lX2 · lX3</td><td>Follow-ups to the open questions of the long sweep</td><td>static:big_more, static:mix, two TTS settings, short check</td><td>Generator gain = extra updates; the mix avoids the short-response loss; TTS settings do not close the oracle gap.</td></tr>
+      </tbody></table></div>
+    <p class="cap">~15 h of one G4 in total, no serving. Code, records and provenance: <span class="mono">docs/experiments/results/benchmarks/2026-12-02-long-headroom-r2/</span> (including <span class="mono">followups/</span>) and <span class="mono">2026-12-02-generator-architecture/</span>. Generator and adapter weights are not archived.</p>
+  </div>
+
+  <div class="grid2">
+    <div class="call" style="--fc:var(--warn)"><b>What limits this reading</b>
+      <p>One seed per generator and per follow-up; one weight per regulariser. The M-series probe is at t = 0 on short responses only; the long-data generators were not probed. Generators were trained only from static:big with one schedule. TTS was calibrated on 6 rows, and the TTS settings were compared on 48 rows (23 at 12K). Held-out rows come from the same prompt pools as the training rows. Everything is teacher-forced; nothing was served, so TTS's wall-clock cost is not measured.</p></div>
+    <div class="call" style="--fc:var(--prompt)"><b>Decision point (open)</b>
+      <p><b style="font-size:1rem">M5, oracle distillation:</b> the writer has capacity to spare but no learnable per-prompt target. M5 would give it one: whether a target exists that the generator can learn from the prompt. <b style="font-size:1rem">Static-long + TTS:</b> the measured gains on long responses come from long-data static training (+0.40 at 12K over R01) and test-time steps (+0.085 more), and a mix keeps short-response τ. Open: a mix with as many long-row updates as static:big_more, TTS on top of big_more or mix, and TTS's serving cost. <b style="font-size:1rem">Another signal:</b> something other than the prompt or prefix states (for example a reader of the draft's own errors so far), since the prefix reader ignored its input.</p></div>
+  </div>
+</section>
+
+<!-- ============ EVIDENCE ============ -->
+<section id="evidence">
+  <h2>The same failure on two drafters</h2>
+  <p class="prose soft">Our EAGLE3 runs and the DFlash backbone study changed almost everything except the training signal, and got the same result.</p>
+  <div class="plate">
+    <div class="scroll"><table>
+      <thead><tr><th>Lesson</th><th>EAGLE3 (our runs)</th><th>DFlash (backbone study)</th></tr></thead>
+      <tbody>
+        <tr><td>Prompt variation uses few directions</td><td>1–2.75 of 32–39 available</td><td>1–6 of 256–599 available</td></tr>
+        <tr><td>It is mostly domain routing</td><td>other-domain swap costs ~30× a same-domain swap</td><td>prompt dependence is "mostly domain routing, little τ"</td></tr>
+        <tr><td>The shared path carries the gain</td><td>compact arms: 88–98% of the loss drop through static A·B</td><td>token arms: 59–96% of τ gain from the static path</td></tr>
+        <tr><td>The reading side is starved</td><td>encoder ≈ 1% of the loss drop</td><td>reading update 0.3–0.6× the writing side</td></tr>
+        <tr><td>Other architectures did not fix it</td><td>core, gates, gated core, perceiver</td><td>8 backbones, statistically tied</td></tr>
+        <tr><td>Bigger reader step size did not fix it</td><td>encoder LR ×4, ×16: still ~1%, condition rank falls 8.3 → 3.9</td><td>lr 5e-5 no better</td></tr>
+        <tr><td>Changing the objective did help</td><td>not tried</td><td><b>contrastive λ 0.1: the only run whose own LoRA beats its domain-mean LoRA</b></td></tr>
+      </tbody></table></div>
+  </div>
+</section>
+
+<!-- ============ WHY ============ -->
+<section id="why">
+  <h2>Why it happens, and who has seen it before</h2>
+  <p class="prose soft">When a model has a cheap path that helps every input, gradient descent fills that path first, and the input-specific part is left with a small, noisy residual. Four fields have named this and found fixes.</p>
+  <div class="plate">
+    <div class="scroll"><svg viewBox="0 0 900 270" role="img" aria-label="Schematic of training loss split into a shared part learned fast and a prompt-specific part learned slowly">
+      <line x1="80" y1="220" x2="860" y2="220" stroke="#3a3a42"/><line x1="80" y1="30" x2="80" y2="220" stroke="#3a3a42"/>
+      <text x="470" y="255" text-anchor="middle" fill="#8b8b95" font-size="11">training updates →</text>
+      <text x="40" y="125" text-anchor="middle" fill="#8b8b95" font-size="11" transform="rotate(-90 40 125)">loss</text>
+      <path d="M80 40C160 140 240 168 860 176" stroke="#9aa7b8" stroke-width="3" fill="none"/>
+      <path d="M80 176C380 176 520 172 860 160" stroke="#2de2ff" stroke-width="3" fill="none" stroke-dasharray="6 4"/>
+      <rect x="560" y="40" width="290" height="70" rx="8" fill="#0b0b0d" stroke="#26262b"/>
+      <text x="575" y="62" fill="#9aa7b8" font-size="12">— loss the shared path removes</text>
+      <text x="575" y="82" fill="#2de2ff" font-size="12">-- loss only a prompt-specific</text>
+      <text x="575" y="98" fill="#2de2ff" font-size="12">   adapter could remove</text>
+      <text x="200" y="138" fill="#9aa7b8" font-size="11">fast: same gradient for every prompt</text>
+      <text x="520" y="196" fill="#2de2ff" font-size="11">slow: gradient differs per prompt, averages out</text>
+    </svg></div>
+    <p class="cap">Schematic, not measured. The dashed curve's height is the unknown that O1 below measures.</p>
+  </div>
+  <div class="grid2">
+    <div class="card"><span class="tag" style="color:var(--prompt)">VAEs · posterior collapse</span><h3>The decoder ignores the code</h3>
+      <svg viewBox="0 0 300 110"><rect x="10" y="30" width="60" height="50" rx="6" fill="#2a2a30" stroke="#5a5a66"/><text x="40" y="60" text-anchor="middle" fill="#c9c6bf" font-size="11">encoder</text>
+        <line x1="70" y1="55" x2="130" y2="55" stroke="#2de2ff" stroke-width="1" stroke-dasharray="3 3"/><text x="100" y="47" text-anchor="middle" fill="#2de2ff" font-size="10">z ≈ prior</text>
+        <rect x="130" y="20" width="160" height="70" rx="6" fill="#1a1500" stroke="#ffd23f"/><text x="210" y="52" text-anchor="middle" fill="#ffd23f" font-size="11">strong decoder</text><text x="210" y="70" text-anchor="middle" fill="#8b8b95" font-size="10">does the work alone</text></svg>
+      <p>A powerful decoder explains the data without the latent code. He et al. show the inference network lags behind early in training; extra encoder updates per decoder update fix it. Free bits and annealing force the code to carry information.</p>
+      <div class="read"><b>Adopt:</b> several reader updates per writer update (M2); a minimum on how much the adapter must vary (free-bits style).</div></div>
+    <div class="card"><span class="tag" style="color:var(--warn)">Mixture of experts · router collapse</span><h3>One expert wins everything</h3>
+      <svg viewBox="0 0 300 110"><rect x="10" y="40" width="60" height="30" rx="6" fill="#2a2a30" stroke="#5a5a66"/><text x="40" y="60" text-anchor="middle" fill="#c9c6bf" font-size="11">router</text>
+        <path d="M70 55L150 25" stroke="#ff8a2b" stroke-width="5"/><path d="M70 55L150 55" stroke="#ff8a2b" stroke-width="1" opacity=".5"/><path d="M70 55L150 85" stroke="#ff8a2b" stroke-width="1" opacity=".5"/>
+        <rect x="150" y="12" width="90" height="26" rx="5" fill="#ff8a2b"/><rect x="150" y="42" width="90" height="26" rx="5" fill="#2a2a30" stroke="#5a5a66"/><rect x="150" y="72" width="90" height="26" rx="5" fill="#2a2a30" stroke="#5a5a66"/>
+        <text x="195" y="30" text-anchor="middle" fill="#000" font-size="10">favoured expert</text><text x="250" y="60" fill="#8b8b95" font-size="10">starved</text></svg>
+      <p>A rich-get-richer loop sends most inputs to a few experts. Load-balancing losses fix it but can erase specialisation; loss-free bias balancing avoids extra gradients.</p>
+      <div class="read"><b>Adopt:</b> watch for the same trade-off: a diversity penalty can create variation that does not help acceptance. Judge every fix on τ̂, not on ρ.</div></div>
+    <div class="card"><span class="tag" style="color:var(--seq)">Self-supervised learning · dimensional collapse</span><h3>Embeddings shrink to a few axes</h3>
+      <svg viewBox="0 0 300 110"><ellipse cx="80" cy="55" rx="60" ry="8" fill="none" stroke="#7dff5a"/><text x="80" y="85" text-anchor="middle" fill="#8b8b95" font-size="10">collapsed: 1 axis</text>
+        <ellipse cx="220" cy="55" rx="55" ry="40" fill="none" stroke="#7dff5a"/><text x="220" y="105" text-anchor="middle" fill="#8b8b95" font-size="10">VICReg: every axis has variance</text></svg>
+      <p>VICReg keeps each embedding dimension's variance above a floor and decorrelates dimensions. It prevents collapse, but needs a signal that makes the spread useful.</p>
+      <div class="read"><b>Adopt:</b> a variance and covariance term on the condition vector (M3). Our condition rank is 4–8 of 64.</div></div>
+    <div class="card"><span class="tag" style="color:var(--shared)">Deep learning theory · gradient starvation</span><h3>The easy feature starves the rest</h3>
+      <svg viewBox="0 0 300 110"><rect x="20" y="20" width="200" height="22" rx="4" fill="#9aa7b8"/><text x="230" y="36" fill="#9aa7b8" font-size="10">easy feature</text>
+        <rect x="20" y="60" width="26" height="22" rx="4" fill="#2de2ff"/><text x="56" y="76" fill="#2de2ff" font-size="10">harder feature, barely learned</text></svg>
+      <p>Pezeshki et al. show cross-entropy training stops once the easiest features fit, and other predictive features never get learned. Their fix decouples the learning dynamics.</p>
+      <div class="read"><b>Adopt:</b> remove the easy path while the prompt path learns: freeze the static LoRA (M1), the same trick ControlNet uses with a frozen base and a zero-initialised branch.</div></div>
+  </div>
+</section>
+
+<!-- ============ HEADROOM ============ -->
+<section id="headroom">
+  <h2>First question: how much is there to gain, and where?</h2>
+  <p class="prose soft">If an adapter fitted to one prompt barely beats the adapter for its domain, the generator is already doing the right thing and no mechanism will help. We have never measured that rung of the ladder.</p>
+  <div class="plate">
+    <div class="scroll"><svg viewBox="0 0 900 340" role="img" aria-label="Headroom ladder from base drafter to per-prompt oracles">
+      <g font-size="12">
+        <rect x="40" y="270" width="150" height="40" fill="#2a2a30" stroke="#5a5a66"/><text x="115" y="295" text-anchor="middle" fill="#c9c6bf">base EAGLE3</text>
+        <rect x="190" y="230" width="150" height="80" fill="#1d2228" stroke="#9aa7b8"/><text x="265" y="255" text-anchor="middle" fill="#9aa7b8">static LoRA</text><text x="265" y="275" text-anchor="middle" fill="#8b8b95" font-size="11">+0.20 τ̂ (measured)</text>
+        <rect x="340" y="195" width="150" height="115" fill="#1a1500" stroke="#ffd23f"/><text x="415" y="218" text-anchor="middle" fill="#ffd23f">generator ≈</text><text x="415" y="236" text-anchor="middle" fill="#ffd23f">domain routing</text><text x="415" y="256" text-anchor="middle" fill="#8b8b95" font-size="11">+0.041 over static</text>
+        <rect x="490" y="150" width="150" height="160" fill="#20101a" stroke="#ff4fa0" stroke-dasharray="5 4"/><text x="565" y="174" text-anchor="middle" fill="#ff4fa0">per-prompt core</text><text x="565" y="192" text-anchor="middle" fill="#ff4fa0">oracle</text><text x="565" y="214" text-anchor="middle" fill="#ff4fa0" font-size="20">?</text>
+        <rect x="640" y="100" width="150" height="210" fill="#20101a" stroke="#ff4fa0"/><text x="715" y="124" text-anchor="middle" fill="#ff4fa0">per-prompt full</text><text x="715" y="142" text-anchor="middle" fill="#ff4fa0">LoRA oracle</text><text x="715" y="166" text-anchor="middle" fill="#ff4fa0" font-size="20">?</text>
+        <text x="845" y="60" text-anchor="end" fill="#7dff5a" font-size="11">TTS is not a rung here: it adapts along the response,</text><text x="845" y="76" text-anchor="end" fill="#7dff5a" font-size="11">so compare it with the prefix oracle at the same position;</text><text x="845" y="92" text-anchor="end" fill="#7dff5a" font-size="11">at that position it can at best match the prefix oracle</text>
+      </g>
+      <text x="40" y="330" fill="#8b8b95" font-size="11">each rung: τ̂ on the held-out second half of each response; heights are schematic, the two "?" rungs are what O1 measures</text>
+    </svg></div>
+    <p class="cap">The prompt-specific headroom is the gap between the domain-routing rung and the per-prompt oracles. The core oracle fits only a 32×32 matrix between frozen static factors, so it is exactly the ceiling of the design in M1.</p>
+  </div>
+  <div class="call" style="--fc:var(--seq)"><b>What Test-Time Speculation shows</b>
+    <p>TTS adapts a DFlash or EAGLE-3 drafter during generation, one gradient step per verification round, and reports acceptance length up 41% on average, up to 72%. The gain grows with output length: on AIME 2024 with Qwen3-8B, +15% over the first 10K tokens but +183% over tokens 20K–30K. Resetting the adapter for every request still beats adapting one drafter across requests (OSD), so the gain is about this response, not about learning in general. Most of the headroom comes from the tokens being generated, which a prompt-only generator never sees.</p></div>
+</section>
+
+<!-- ============ GOAL ============ -->
+<section id="goal">
+  <h2>The goal: an adapter that keeps helping</h2>
+  <p class="prose soft">We take TTS's goal and keep our tool. Instead of a backward pass every round, the generator re-reads the prompt plus everything committed so far, every K tokens, and writes a fresh adapter. Prompt-only generation becomes the special case of a single refresh at token 0.</p>
+  <div class="plate">
+    <div class="scroll"><svg viewBox="0 0 900 330" role="img" aria-label="Timeline of one response under three adaptation strategies">
+      <g font-size="12">
+        <text x="20" y="28" fill="#8b8b95" font-size="11">one response, token 0 → 4,096 (our data cap)</text>
+        <line x1="190" y1="40" x2="880" y2="40" stroke="#3a3a42"/>
+        <g fill="#8b8b95" font-size="10"><text x="190" y="56" text-anchor="middle">0</text><text x="362" y="56" text-anchor="middle">1K</text><text x="535" y="56" text-anchor="middle">2K</text><text x="707" y="56" text-anchor="middle">3K</text><text x="880" y="56" text-anchor="middle">4K</text></g>
+
+        <text x="20" y="98" fill="#ffd23f">prompt once</text><text x="20" y="114" fill="#8b8b95" font-size="10">what we trained so far</text>
+        <rect x="190" y="88" width="690" height="20" rx="4" fill="#1a1500" stroke="#ffd23f"/>
+        <path d="M190 80L190 116" stroke="#ffd23f" stroke-width="3"/><text x="198" y="102" fill="#ffd23f" font-size="10">one adapter from the prompt, kept to the end</text>
+        <text x="880" y="128" text-anchor="end" fill="#8b8b95" font-size="10">cost: 1 forward pass</text>
+
+        <text x="20" y="170" fill="#7dff5a">TTS</text><text x="20" y="186" fill="#8b8b95" font-size="10">gradient step each round</text>
+        <rect x="190" y="160" width="690" height="20" rx="4" fill="url(#tts)"/>
+        <g id="ttsticks"></g>
+        <text x="198" y="174" fill="#000" font-size="10">starts from the plain drafter, improves as it sees tokens</text>
+        <text x="880" y="200" text-anchor="end" fill="#8b8b95" font-size="10">cost: a backward pass every round</text>
+
+        <text x="20" y="242" fill="#2de2ff">refresh generator</text><text x="20" y="258" fill="#8b8b95" font-size="10">the new hypothesis</text>
+        <g id="refblocks"></g>
+        <text x="880" y="290" text-anchor="end" fill="#8b8b95" font-size="10">cost: 1 forward pass every K tokens, no backward</text>
+        <text x="198" y="290" fill="#2de2ff" font-size="10">good from token 0 (reads the prompt), then re-reads prompt + response so far</text>
+      </g>
+      <defs><linearGradient id="tts" x1="0" x2="1"><stop offset="0" stop-color="#7dff5a" stop-opacity=".12"/><stop offset="1" stop-color="#7dff5a" stop-opacity=".9"/></linearGradient></defs>
+    </svg></div>
+    <p class="cap">Where each can win. Early in a response TTS has seen few tokens, so a generator that starts well should lead. Later, TTS has taken many steps on this exact response; the refresh generator must match it with forward passes only. The target hidden states of committed tokens are already computed during verification, so reading them costs no extra target work.</p>
+  </div>
+
+  <div class="plate">
+    <h3>What O1 will draw: gain by position in the response</h3>
+    <div class="scroll"><svg viewBox="0 0 900 340" role="img" aria-label="Schematic of the headroom curves O1 measures along the response">
+      <line x1="90" y1="280" x2="860" y2="280" stroke="#3a3a42"/><line x1="90" y1="30" x2="90" y2="280" stroke="#3a3a42"/>
+      <text x="475" y="318" text-anchor="middle" fill="#8b8b95" font-size="11">position t in the response where the adapter is used (cuts at 0, 512, 1K, 2K, 3K)</text>
+      <text x="40" y="155" text-anchor="middle" fill="#8b8b95" font-size="11" transform="rotate(-90 40 155)">τ̂ gain over static on [t, t+512)</text>
+      <path d="M90 92L860 70" stroke="#ff4fa0" stroke-width="2.5" fill="none"/><text x="855" y="60" text-anchor="end" fill="#ff4fa0" font-size="11">hindsight oracle: fitted on the window itself (upper bound)</text>
+      <path d="M90 250C250 200 480 150 860 120" stroke="#2de2ff" stroke-width="2.5" fill="none"/><text x="855" y="140" text-anchor="end" fill="#2de2ff" font-size="11">prefix oracle: fitted on the response so far</text>
+      <path d="M90 250C300 245 500 190 860 150" stroke="#7dff5a" stroke-width="2" fill="none" stroke-dasharray="6 4"/><text x="855" y="172" text-anchor="end" fill="#7dff5a" font-size="11">TTS-style: one step per chunk</text>
+      <path d="M90 250L860 250" stroke="#ffd23f" stroke-width="2" fill="none"/><text x="855" y="244" text-anchor="end" fill="#ffd23f" font-size="11">domain LoRA (prompt-once level)</text>
+      <path d="M90 280L860 280" stroke="#9aa7b8" stroke-width="2"/><text x="855" y="274" text-anchor="end" fill="#9aa7b8" font-size="11">static LoRA</text>
+      <path d="M100 250L100 92" stroke="#ff4fa0" stroke-width="1" stroke-dasharray="2 3"/><text x="108" y="200" fill="#ff4fa0" font-size="10">at t = 0: room for a</text><text x="108" y="214" fill="#ff4fa0" font-size="10">prompt-only generator</text>
+      <path d="M700 250L700 132" stroke="#2de2ff" stroke-width="1" stroke-dasharray="2 3"/><text x="692" y="200" text-anchor="end" fill="#2de2ff" font-size="10">later: gain learnable</text><text x="692" y="214" text-anchor="end" fill="#2de2ff" font-size="10">from the prefix</text>
+    </svg></div>
+    <p class="cap">Schematic shapes, not measurements. At t = 0 there is no prefix, so the gap between the hindsight oracle and the domain LoRA bounds what any prompt-only generator could add; that is the original O1 question and stays the first point of the curve. If the prefix-oracle curve rises with t, the refresh generator is the main line. The hindsight oracle can overfit its own window, so it is read only as an upper bound.</p>
+  </div>
+
+  <div class="grid2">
+    <div class="call" style="--fc:var(--warn)"><b>Data limit: 4,096 response tokens</b>
+      <p>Our trajectories stop at 4,096 response tokens and were generated with thinking off; TTS's large gains appear after 10K tokens of reasoning. The first sweep therefore tests only the start of the long-horizon story. What makes outputs long is thinking mode on hard problems: in TTS, gains are largest on AIME, LiveCodeBench, OlympiadBench and GPQA (33–72%) and smallest on MATH-500 (13%), and in multi-turn agent sessions they grow from 3.5% at turn 2 to 86% at turn 15. L1 therefore first measures length: thinking-on responses (32K cap) for ~50 hard prompts per family from our decontaminated pool (competition math, competitive programming, olympiad-level science), keeping only families whose median length clears ~8K. It also needs a static LoRA trained on those long traces as the baseline, since TTS shows part of the drift comes from drafters trained on short sequences. Run on 1 Dec 2026 with 80 prompts per family and a 30K cap: see the long-horizon results.</p></div>
+    <div class="call" style="--fc:var(--prompt)"><b>Already in the repo</b>
+      <p>The v4 ablations implemented verified-prefix refresh in vLLM (committed states only, <span class="mono">causal_stateful</span> draft KV) and replay training, but refresh quality was never measured and its benchmarks stop at 256 output tokens. That code is the serving path for later; the offline training below does not need it.</p></div>
+  </div>
+</section>
+
+<!-- ============ ARM 2 ============ -->
+<section id="arm2">
+  <h2>Arm 2 · Headroom and capacity experiments</h2>
+  <p class="prose soft">Four small experiments, each answering one question. Yellow is trained, grey is frozen, pink is an oracle fitted on the sample itself. O2–O4 use whatever the generator reads after O1: the prompt alone, or the prompt plus the response up to a cut.</p>
+  <div class="key"><span><i style="background:#ffd23f"></i>trained</span><span><i style="background:#5a5a66"></i>frozen</span><span><i style="background:#ff4fa0"></i>fitted per sample</span><span><i style="background:#2de2ff"></i>reads the prompt</span></div>
+  <div class="grid2">
+    <div class="card"><span class="tag" style="color:var(--oracle)">O1 · Headroom along the response</span><h3>How much can an adapter gain, and when?</h3>
+      <svg viewBox="0 0 320 150"><rect x="10" y="20" width="300" height="26" rx="4" fill="#2a2a30" stroke="#5a5a66"/><text x="16" y="38" fill="#c9c6bf" font-size="10">prompt</text>
+        <rect x="60" y="22" width="150" height="22" fill="#0a1a1d" stroke="#2de2ff"/><text x="135" y="37" text-anchor="middle" fill="#2de2ff" font-size="10">prefix [0, t): fit</text>
+        <rect x="212" y="22" width="60" height="22" fill="#20101a" stroke="#ff4fa0"/><text x="242" y="37" text-anchor="middle" fill="#ff4fa0" font-size="10">score</text>
+        <text x="212" y="62" fill="#8b8b95" font-size="9">t</text><text x="272" y="62" fill="#8b8b95" font-size="9">t+512</text>
+        <g font-size="9"><rect x="10" y="80" width="70" height="40" rx="5" fill="#2a2a30" stroke="#9aa7b8"/><text x="45" y="98" text-anchor="middle" fill="#9aa7b8">static</text><text x="45" y="111" text-anchor="middle" fill="#9aa7b8">· domain</text>
+        <rect x="88" y="80" width="70" height="40" rx="5" fill="#0a1a1d" stroke="#2de2ff"/><text x="123" y="98" text-anchor="middle" fill="#2de2ff">prefix</text><text x="123" y="111" text-anchor="middle" fill="#2de2ff">oracle</text>
+        <rect x="166" y="80" width="70" height="40" rx="5" fill="#0e1a10" stroke="#7dff5a"/><text x="201" y="98" text-anchor="middle" fill="#7dff5a">TTS-style</text><text x="201" y="111" text-anchor="middle" fill="#7dff5a">sequential</text>
+        <rect x="244" y="80" width="70" height="40" rx="5" fill="#20101a" stroke="#ff4fa0"/><text x="279" y="98" text-anchor="middle" fill="#ff4fa0">hindsight</text><text x="279" y="111" text-anchor="middle" fill="#ff4fa0">oracle</text></g>
+        <text x="160" y="142" text-anchor="middle" fill="#8b8b95" font-size="9">each fitted from static R01; core and full-LoRA families</text></svg>
+      <p>For 128 validation responses (32 per domain), cut at t = 0, 512, 1K, 2K and 3K where the response is long enough, and score every adapter on the next 512 tokens: static, a per-domain LoRA, a prefix oracle fitted on [0, t), a TTS-style adapter updated one step per 128-token chunk, and a hindsight oracle fitted on the window itself. The hindsight oracle sees the very tokens it is scored on, which no real system can, so it is only an upper bound: the most any adapter of that size could gain on that window. To catch memorisation it is also scored on the following 512 tokens.</p>
+      <div class="read"><b>Decides:</b> small everywhere (under ~0.01 τ̂ over domain) → no adapter is worth generating. Gap at t = 0 → prompt-only has room. Gap growing with t → the refresh generator is the main line, and the TTS-style curve is the bar to match. Core vs full oracle → whether M1's 32×32 subspace is big enough.</div></div>
+    <div class="card"><span class="tag" style="color:var(--train)">O2 · Free-code memorisation</span><h3>Can the writing side store N adapters?</h3>
+      <svg viewBox="0 0 320 150">
+        <rect x="10" y="20" width="70" height="110" rx="6" fill="#1a1500" stroke="#ffd23f"/><text x="45" y="45" text-anchor="middle" fill="#ffd23f" font-size="10">code table</text>
+        <g fill="#ffd23f"><rect x="22" y="56" width="46" height="8"/><rect x="22" y="70" width="46" height="8"/><rect x="22" y="84" width="46" height="8"/><rect x="22" y="98" width="46" height="8"/><rect x="22" y="112" width="46" height="8"/></g>
+        <path d="M80 75L120 75" stroke="#8b8b95"/><rect x="120" y="45" width="80" height="60" rx="6" fill="#1a1500" stroke="#ffd23f"/><text x="160" y="72" text-anchor="middle" fill="#ffd23f" font-size="10">decoder +</text><text x="160" y="86" text-anchor="middle" fill="#ffd23f" font-size="10">core head</text>
+        <path d="M200 75L240 75" stroke="#8b8b95"/><rect x="240" y="45" width="20" height="60" rx="4" fill="#2a2a30" stroke="#5a5a66"/><text x="250" y="80" text-anchor="middle" fill="#c9c6bf" font-size="10">B</text><rect x="264" y="45" width="22" height="60" rx="4" fill="#1a1500" stroke="#ffd23f"/><text x="275" y="80" text-anchor="middle" fill="#ffd23f" font-size="10">M</text><rect x="290" y="45" width="20" height="60" rx="4" fill="#2a2a30" stroke="#5a5a66"/><text x="300" y="80" text-anchor="middle" fill="#c9c6bf" font-size="10">A</text>
+        <text x="45" y="146" text-anchor="middle" fill="#8b8b95" font-size="9">one free vector per sample</text></svg>
+      <p>Remove the encoder. Give each of N training samples its own learned code vector, as DeepSDF's auto-decoder does, and train codes plus writer to fit those same N samples (N = 64 and 512). No prompt reading is involved. B and A stay frozen at the static LoRA; M is not a stored weight but the writer's output for each code, so it is fully learned.</p>
+      <div class="read"><b>Decides:</b> if free codes cannot beat static on their own training samples, the writing side or its optimisation is the limit, not the reader.</div>
+      <div class="read"><b>Further study, once the writer is no longer the limit:</b> the same setup can size the condition vector. Sweep the code size (for example 8, 16, 32, 64, 128) at fixed N and writer, and pick the smallest size that fits as well as the largest; the effective rank of the learned code table shows how many of those dimensions are actually used. That would tell us whether c = 64 should be smaller or bigger.</div></div>
+    <div class="card"><span class="tag" style="color:var(--prompt)">O3 · Generator memorisation</span><h3>Can the reader tell N prompts apart?</h3>
+      <svg viewBox="0 0 320 150"><rect x="10" y="45" width="70" height="60" rx="6" fill="#2a2a30" stroke="#5a5a66"/><text x="45" y="72" text-anchor="middle" fill="#c9c6bf" font-size="10">prompt</text><text x="45" y="86" text-anchor="middle" fill="#8b8b95" font-size="9">states</text>
+        <path d="M80 75L110 75" stroke="#2de2ff"/><rect x="110" y="45" width="60" height="60" rx="6" fill="#1a1500" stroke="#2de2ff"/><text x="140" y="80" text-anchor="middle" fill="#2de2ff" font-size="10">encoder</text>
+        <path d="M170 75L190 75" stroke="#8b8b95"/><rect x="190" y="45" width="55" height="60" rx="6" fill="#1a1500" stroke="#ffd23f"/><text x="217" y="80" text-anchor="middle" fill="#ffd23f" font-size="10">writer</text>
+        <path d="M245 75L260 75" stroke="#8b8b95"/><rect x="260" y="45" width="14" height="60" rx="3" fill="#2a2a30" stroke="#5a5a66"/><text x="267" y="80" text-anchor="middle" fill="#c9c6bf" font-size="9">B</text><rect x="277" y="45" width="16" height="60" rx="3" fill="#1a1500" stroke="#ffd23f"/><text x="285" y="80" text-anchor="middle" fill="#ffd23f" font-size="9">M</text><rect x="296" y="45" width="14" height="60" rx="3" fill="#2a2a30" stroke="#5a5a66"/><text x="303" y="80" text-anchor="middle" fill="#c9c6bf" font-size="9">A</text></svg>
+      <p>The same N samples and the same writer, but codes come from the real encoder reading each prompt. Train until the training loss stops improving.</p>
+      <div class="read"><b>Decides:</b> the gap between O2 and O3 is what the reader loses. If O3 collapses to domain routing even at N = 64 while O2 does not, the reading path is the bottleneck and arm 1 targets it.</div>
+      <div class="read" style="text-align:left"><b>Measured</b> (τ on the memorised rows; one shared static LoRA 3.279 at N = 64, 2.945 at N = 512):
+        <table style="margin:.4rem 0;font-size:.82rem"><thead><tr><th>Writer</th><th>N</th><th class="n">Generator</th><th class="n">Free codes</th><th class="n">Shuffled</th></tr></thead><tbody>
+          <tr><td>R1 · 32×32 core</td><td>64</td><td class="n">3.016</td><td class="n">3.007</td><td class="n">—</td></tr>
+          <tr><td>R1 · 32×32 core</td><td>512</td><td class="n">2.854</td><td class="n">2.852</td><td class="n">2.847</td></tr>
+          <tr><td>R2 · + rank-16 pair</td><td>64</td><td class="n">3.814</td><td class="n">3.731</td><td class="n">not run</td></tr>
+          <tr><td>R2 · + rank-16 pair</td><td>512</td><td class="n">3.459</td><td class="n">3.110</td><td class="n">not run</td></tr></tbody></table>
+        <b>Decided:</b> the reader is not the bottleneck. With the rank-16 pair, the generator stores per-sample adapters at least as well as free codes and better than one shared LoRA, so it can tell N prompts apart. In round 1 the 32×32 writer was the limit, so that test said nothing about the reader. Caveats: at N = 512 each free code got only ~19 updates while the encoder learns from every sample, and the shuffled control was not rerun with the rank-16 pair, so whether the reader uses prompt meaning or only prompt identity is untested. On held-out long data the prompt generator equals the null generator, which suggests identity.</div></div>
+    <div class="card"><span class="tag" style="color:var(--warn)">O4 · Shuffled-condition control</span><h3>Does it read meaning or just identity?</h3>
+      <svg viewBox="0 0 320 150"><g font-size="10">
+        <rect x="20" y="30" width="80" height="22" rx="4" fill="#2a2a30" stroke="#5a5a66"/><text x="60" y="45" text-anchor="middle" fill="#c9c6bf">prompt 1</text>
+        <rect x="20" y="64" width="80" height="22" rx="4" fill="#2a2a30" stroke="#5a5a66"/><text x="60" y="79" text-anchor="middle" fill="#c9c6bf">prompt 2</text>
+        <rect x="20" y="98" width="80" height="22" rx="4" fill="#2a2a30" stroke="#5a5a66"/><text x="60" y="113" text-anchor="middle" fill="#c9c6bf">prompt 3</text>
+        <path d="M100 41L220 109M100 75L220 41M100 109L220 75" stroke="#ff8a2b"/>
+        <rect x="220" y="30" width="80" height="22" rx="4" fill="#1d1408" stroke="#ff8a2b"/><text x="260" y="45" text-anchor="middle" fill="#ff8a2b">response 2</text>
+        <rect x="220" y="64" width="80" height="22" rx="4" fill="#1d1408" stroke="#ff8a2b"/><text x="260" y="79" text-anchor="middle" fill="#ff8a2b">response 3</text>
+        <rect x="220" y="98" width="80" height="22" rx="4" fill="#1d1408" stroke="#ff8a2b"/><text x="260" y="113" text-anchor="middle" fill="#ff8a2b">response 1</text></g></svg>
+      <p>Repeat O3 at N = 512 with each prompt's states paired with another sample's response, so the prompt carries no information about its response.</p>
+      <div class="read"><b>Decides:</b> if O4 memorises as well as O3, the encoder is mapping distinct inputs to distinct codes without using what they mean, which is a capacity statement. If O3 beats O4, the reader does use the prompt.</div></div>
+  </div>
+  <div class="plate">
+    <h3>Reading O2 against O3</h3>
+    <div class="scroll"><svg viewBox="0 0 900 260" role="img" aria-label="Two-by-two matrix of O2 and O3 outcomes">
+      <text x="300" y="24" text-anchor="middle" fill="#ffd23f" font-size="12">O2 free codes fit N samples</text><text x="680" y="24" text-anchor="middle" fill="#ffd23f" font-size="12">O2 free codes fail</text>
+      <text x="40" y="95" fill="#2de2ff" font-size="12" transform="rotate(-90 40 95)" text-anchor="middle">O3 fits</text><text x="40" y="200" fill="#2de2ff" font-size="12" transform="rotate(-90 40 200)" text-anchor="middle">O3 fails</text>
+      <rect x="110" y="40" width="380" height="100" rx="10" fill="#0e1a10" stroke="#7dff5a"/><text x="300" y="72" text-anchor="middle" fill="#7dff5a" font-size="13">No capacity problem</text><text x="300" y="94" text-anchor="middle" fill="#c9c6bf" font-size="11">collapse on real data is about the training signal:</text><text x="300" y="112" text-anchor="middle" fill="#c9c6bf" font-size="11">arm 1 objectives (M1, M4, M5)</text>
+      <rect x="500" y="40" width="380" height="100" rx="10" fill="#20101a" stroke="#ff4fa0"/><text x="690" y="72" text-anchor="middle" fill="#ff4fa0" font-size="13">Unexpected</text><text x="690" y="94" text-anchor="middle" fill="#c9c6bf" font-size="11">reader adds information the codes lack;</text><text x="690" y="112" text-anchor="middle" fill="#c9c6bf" font-size="11">check code learning rate and size</text>
+      <rect x="110" y="150" width="380" height="100" rx="10" fill="#0a1a1d" stroke="#2de2ff"/><text x="300" y="182" text-anchor="middle" fill="#2de2ff" font-size="13">Reader is the bottleneck</text><text x="300" y="204" text-anchor="middle" fill="#c9c6bf" font-size="11">the writer can store N adapters, the encoder cannot</text><text x="300" y="222" text-anchor="middle" fill="#c9c6bf" font-size="11">address them: M2, M3, richer prompt input</text>
+      <rect x="500" y="150" width="380" height="100" rx="10" fill="#1d1408" stroke="#ff8a2b"/><text x="690" y="182" text-anchor="middle" fill="#ff8a2b" font-size="13">Writer or optimisation limit</text><text x="690" y="204" text-anchor="middle" fill="#c9c6bf" font-size="11">even free codes collapse: subspace too small,</text><text x="690" y="222" text-anchor="middle" fill="#c9c6bf" font-size="11">or learning rate and initialisation of the core head</text>
+    </svg></div>
+    <p class="cap">"Fits" means the training-set loss gets clearly below what a static LoRA trained on the same N samples reaches. Capacity is then read off as the largest N at which that still holds; at about 3.6 bits per parameter (Morris et al., 2025) even a 10M-parameter writer holds far more than 512 adapters' worth of information, so failure at small N would point to optimisation.</p>
+  </div>
+</section>
+
+<!-- ============ BANKS ============ -->
+<section id="banks">
+  <h2>Can the existing LoRA bank help?</h2>
+  <p class="prose soft"><span class="mono">azeeer/eagle3-qwen3-8b-lora-bank-r32-packed-v1</span> holds 20 LoRAs: five 1,000-example Nemotron subsets per domain, one seed each, with about ten snapshots per epoch. It was built to pretrain the generator by reconstruction, a route GEN-004 retired after the fresh generator caught up.</p>
+  <div class="plate">
+    <div class="scroll"><svg viewBox="0 0 900 220" role="img" aria-label="Grid of the 20 bank LoRAs by domain and subset">
+      <g font-size="12">
+        <text x="70" y="64" text-anchor="end" fill="#c9c6bf">math</text><text x="70" y="104" text-anchor="end" fill="#c9c6bf">code</text><text x="70" y="144" text-anchor="end" fill="#c9c6bf">stem</text><text x="70" y="184" text-anchor="end" fill="#c9c6bf">chat</text>
+      </g>
+      <g id="bankcells"></g>
+      <text x="330" y="24" text-anchor="middle" fill="#8b8b95" font-size="11">subsets 00000 – 00004 · 1,000 prompts each · V and O only · rank 32</text>
+      <rect x="610" y="44" width="270" height="150" rx="10" fill="#0b0b0d" stroke="#26262b"/>
+      <text x="625" y="70" fill="#ffd23f" font-size="12">What one cell is</text>
+      <text x="625" y="92" fill="#c9c6bf" font-size="11">a LoRA trained on a whole subset</text>
+      <text x="625" y="110" fill="#c9c6bf" font-size="11">→ a domain-level adapter</text>
+      <text x="625" y="140" fill="#ff4fa0" font-size="12">What it is not</text>
+      <text x="625" y="162" fill="#c9c6bf" font-size="11">an adapter for one prompt</text>
+      <text x="625" y="180" fill="#c9c6bf" font-size="11">→ cannot measure O1's headroom</text>
+    </svg></div>
+  </div>
+  <div class="plate">
+    <div class="scroll"><table>
+      <thead><tr><th>Use</th><th>Fit</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td>Per-prompt headroom (O1)</td><td><span class="pill" style="color:var(--oracle)">no</span></td><td>Each LoRA averages 1,000 prompts, so it sits on the domain rung, not the per-prompt rung.</td></tr>
+        <tr><td>Domain-LoRA rung in O1</td><td><span class="pill" style="color:var(--warn)">partly</span></td><td>Right granularity, but Nemotron data, V/O only, older KL loss. Our runs use the new data and q/k/v/o, so a fresh domain LoRA on new data is the cleaner rung.</td></tr>
+        <tr><td>Sampling-noise floor</td><td><span class="pill" style="color:var(--seq)">yes</span></td><td>Five same-domain subset LoRAs differ only by which prompts they saw. Their spread tells us how much adapter variation is noise. No GPU needed: it is a ΔW Gram computation.</td></tr>
+        <tr><td>Reconstruction pretraining</td><td><span class="pill" style="color:var(--oracle)">no</span></td><td>GEN-004 retired it, and Text-to-LoRA finds reconstruction generalises worse than training through the task loss.</td></tr>
+      </tbody></table></div>
+    <p class="cap">Recommendation: build a new, small per-prompt oracle bank on the new data as part of O1 (128 prompts × two families). Use the old bank once, offline, for the noise floor. The new oracle bank then doubles as the distillation target for M5.</p>
+  </div>
+</section>
+
+<!-- ============ ARM 1 ============ -->
+<section id="arm1">
+  <h2>Arm 1 · Mechanisms against collapse</h2>
+  <p class="prose soft">Everything starts from your design: take the trained static LoRA, freeze it, and let the prompt control only a 32×32 matrix between its factors. The shared path is then fixed, so the only way to lower the loss further is through the input. For the refresh generator the input is the prompt plus the response so far; nothing else in the design changes.</p>
+  <div class="plate">
+    <div class="scroll"><svg viewBox="0 0 900 300" role="img" aria-label="M1 frozen-static core design with gradient paths">
+      <defs><marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#ffd23f"/></marker></defs>
+      <rect x="20" y="110" width="120" height="80" rx="10" fill="#2a2a30" stroke="#5a5a66"/><text x="80" y="146" text-anchor="middle" fill="#c9c6bf" font-size="12">prompt</text><text x="80" y="164" text-anchor="middle" fill="#8b8b95" font-size="10">target states</text>
+      <path d="M140 150L180 150" stroke="#2de2ff" stroke-width="2"/>
+      <rect x="180" y="100" width="150" height="100" rx="10" fill="#1a1500" stroke="#ffd23f" stroke-width="1.6"/><text x="255" y="138" text-anchor="middle" fill="#ffd23f" font-size="12">generator</text><text x="255" y="158" text-anchor="middle" fill="#8b8b95" font-size="10">encoder → condition</text><text x="255" y="174" text-anchor="middle" fill="#8b8b95" font-size="10">→ core head (≈10M)</text>
+      <path d="M330 150L470 150" stroke="#ffd23f" stroke-width="2"/><text x="400" y="140" text-anchor="middle" fill="#ffd23f" font-size="11">M(x), 32×32</text>
+      <rect x="380" y="40" width="110" height="60" rx="8" fill="#2a2a30" stroke="#5a5a66"/><text x="435" y="68" text-anchor="middle" fill="#c9c6bf" font-size="12">B (frozen)</text><text x="435" y="86" text-anchor="middle" fill="#8b8b95" font-size="10">from static R01</text>
+      <rect x="560" y="40" width="110" height="60" rx="8" fill="#2a2a30" stroke="#5a5a66"/><text x="615" y="68" text-anchor="middle" fill="#c9c6bf" font-size="12">A (frozen)</text><text x="615" y="86" text-anchor="middle" fill="#8b8b95" font-size="10">from static R01</text>
+      <rect x="470" y="120" width="90" height="60" rx="8" fill="#1a1500" stroke="#ffd23f"/><text x="515" y="146" text-anchor="middle" fill="#ffd23f" font-size="12">I + M(x)</text><text x="515" y="164" text-anchor="middle" fill="#8b8b95" font-size="10">starts at I</text>
+      <text x="515" y="225" text-anchor="middle" fill="#f4f1ea" font-size="15">ΔW(x) = B · (I + M(x)) · A</text>
+      <rect x="700" y="90" width="180" height="120" rx="10" fill="#0b0b0d" stroke="#26262b"/><text x="790" y="118" text-anchor="middle" fill="#c9c6bf" font-size="11">at update 0:</text><text x="790" y="138" text-anchor="middle" fill="#c9c6bf" font-size="11">exactly the static LoRA</text><text x="790" y="166" text-anchor="middle" fill="#c9c6bf" font-size="11">only way to improve:</text><text x="790" y="186" text-anchor="middle" fill="#ffd23f" font-size="11">make M depend on x</text>
+      <path d="M470 250C380 270 300 260 260 205" stroke="#ffd23f" stroke-width="1.6" fill="none" stroke-dasharray="4 3" marker-end="url(#ah2)"/><text x="360" y="285" text-anchor="middle" fill="#ffd23f" font-size="10">all gradient goes to the generator; none to a shared path</text>
+    </svg></div>
+    <p class="cap">Difference from A4 (R05): there the static factors stayed trainable and took 88% of the loss drop. Difference from A1: there B started at zero, so the core got no gradient early on. Here B and A come pretrained and nonzero, so the zero-initialised core head gets a gradient from update 1, as ControlNet's zero convolutions do.</p>
+  </div>
+  <div class="call" style="--fc:var(--oracle)"><b>Result (round 2): did not work</b>
+    <p>M1 ran 1,500 updates from R01 and was probed at t = 0 on the 128 short O1 rows. <b style="font-size:1rem">τ:</b> −0.019 vs the domain LoRA; the other prompt generators were +0.008 to +0.012. <b style="font-size:1rem">Condition:</b> domain readable with 88% accuracy (chance 33%), effective rank 11.8 of 64. <b style="font-size:1rem">Own adapter vs its domain's mean adapter:</b> −0.000 τ. <b style="font-size:1rem">Decided:</b> freezing the shortcut is not enough. The 32×32 core is too small (it could not memorise 64 samples as well as one shared LoRA: 3.02 vs 3.28), and even with more writer room (rank-16 pair) the generators matched the null generator on held-out data. The core-only design is dropped; the missing piece is a learnable per-prompt signal, not the shared path.</p></div>
+  <div class="call" style="--fc:var(--warn)"><b>One limit of this design</b>
+    <p>M(x) only mixes the 32 directions the static LoRA already chose: the adapter can vary inside A's row space and B's column space, nowhere else. O1's core oracle measures exactly how much that subspace can gain per prompt. If the full-LoRA oracle is far better than the core oracle, M1 needs extra dynamic rank outside the static subspace (a second, zero-initialised dynamic pair).</p></div>
+
+  <h3 style="margin-top:1rem">Add-ons, each tested on top of M1</h3>
+  <div class="grid3">
+    <div class="card"><span class="tag" style="color:var(--train)">M1 · Frozen-static core</span><h3>Remove the shortcut</h3>
+      <svg viewBox="0 0 280 90"><rect x="10" y="30" width="60" height="30" rx="4" fill="#2a2a30" stroke="#5a5a66"/><text x="40" y="50" text-anchor="middle" fill="#c9c6bf" font-size="10">B</text><rect x="110" y="30" width="60" height="30" rx="4" fill="#1a1500" stroke="#ffd23f"/><text x="140" y="50" text-anchor="middle" fill="#ffd23f" font-size="10">I+M(x)</text><rect x="210" y="30" width="60" height="30" rx="4" fill="#2a2a30" stroke="#5a5a66"/><text x="240" y="50" text-anchor="middle" fill="#c9c6bf" font-size="10">A</text><text x="140" y="80" text-anchor="middle" fill="#8b8b95" font-size="9">source: ControlNet, gradient starvation</text></svg>
+      <p>The base everything else is compared with. Optionally unfreeze A and B at a tenth of the learning rate after the core has learned (stage 2).</p></div>
+    <div class="card"><span class="tag" style="color:var(--prompt)">M2 · Aggressive reader</span><h3>Let the reader catch up</h3>
+      <svg viewBox="0 0 280 90">
+        <rect x="10" y="20" width="18" height="18" fill="#2de2ff"/><rect x="32" y="20" width="18" height="18" fill="#2de2ff"/><rect x="54" y="20" width="18" height="18" fill="#2de2ff"/><rect x="76" y="20" width="18" height="18" fill="#2de2ff"/><rect x="98" y="20" width="18" height="18" fill="#ffd23f"/>
+        <rect x="130" y="20" width="18" height="18" fill="#2de2ff"/><rect x="152" y="20" width="18" height="18" fill="#2de2ff"/><rect x="174" y="20" width="18" height="18" fill="#2de2ff"/><rect x="196" y="20" width="18" height="18" fill="#2de2ff"/><rect x="218" y="20" width="18" height="18" fill="#ffd23f"/>
+        <text x="10" y="60" fill="#2de2ff" font-size="9">reader steps</text><text x="98" y="60" fill="#ffd23f" font-size="9">writer step</text><text x="140" y="80" text-anchor="middle" fill="#8b8b95" font-size="9">source: He et al. 2019, lagging inference networks</text></svg>
+      <p>Several encoder-only updates per core-head update while the condition is still uninformative, then normal training. Different from a larger learning rate, which R07 and R08 showed does not help.</p></div>
+    <div class="card"><span class="tag" style="color:var(--seq)">M3 · Spread the condition</span><h3>Keep the condition from collapsing</h3>
+      <svg viewBox="0 0 280 90"><circle cx="70" cy="45" r="4" fill="#7dff5a"/><circle cx="74" cy="47" r="4" fill="#7dff5a"/><circle cx="68" cy="43" r="4" fill="#7dff5a"/><text x="70" y="80" text-anchor="middle" fill="#8b8b95" font-size="9">before</text>
+        <circle cx="190" cy="20" r="4" fill="#7dff5a"/><circle cx="230" cy="50" r="4" fill="#7dff5a"/><circle cx="170" cy="60" r="4" fill="#7dff5a"/><circle cx="210" cy="35" r="4" fill="#7dff5a"/><circle cx="250" cy="25" r="4" fill="#7dff5a"/><text x="210" y="80" text-anchor="middle" fill="#8b8b95" font-size="9">VICReg variance + covariance</text></svg>
+      <p>A small variance floor and decorrelation penalty on the 64-dimensional condition across each batch. Cheap, but it can buy spread without acceptance, so it only stays if τ̂ improves.</p></div>
+    <div class="card"><span class="tag" style="color:var(--warn)">M4 · Advantage objective</span><h3>Reward beating the domain</h3>
+      <svg viewBox="0 0 280 90"><rect x="20" y="20" width="100" height="22" fill="#9aa7b8"/><text x="125" y="35" fill="#9aa7b8" font-size="9">loss with domain-mean M</text><rect x="20" y="52" width="70" height="22" fill="#ff8a2b"/><text x="95" y="67" fill="#ff8a2b" font-size="9">loss with own M(x): margin rewarded</text></svg>
+      <p>Add a hinge that rewards each prompt's own adapter for beating its domain's mean adapter (and another prompt's adapter). It is the principled version of the DFlash contrastive run, the only result so far that beat the domain mean.</p></div>
+    <div class="card"><span class="tag" style="color:var(--oracle)">M5 · Oracle distillation</span><h3>Show it the per-prompt target</h3>
+      <svg viewBox="0 0 280 90"><rect x="20" y="25" width="90" height="36" rx="5" fill="#20101a" stroke="#ff4fa0"/><text x="65" y="47" text-anchor="middle" fill="#ff4fa0" font-size="10">O1 oracle cores</text><path d="M110 43L170 43" stroke="#ff4fa0" stroke-dasharray="3 3"/><rect x="170" y="25" width="90" height="36" rx="5" fill="#1a1500" stroke="#ffd23f"/><text x="215" y="47" text-anchor="middle" fill="#ffd23f" font-size="10">M(x)</text><text x="140" y="80" text-anchor="middle" fill="#8b8b95" font-size="9">auxiliary loss, small weight, early phase</text></svg>
+      <p>Use the per-prompt oracle cores from O1 as an auxiliary target for M(x) during warm-up, then train only on the drafter loss. Text-to-LoRA found that reconstruction alone generalises worse, so it is a warm-up, not the objective.</p></div>
+    <div class="card"><span class="tag" style="color:var(--shared)">Kept from before</span><h3>Condition dropout</h3>
+      <svg viewBox="0 0 280 90"><text x="20" y="35" fill="#c9c6bf" font-size="10">c(x)</text><text x="20" y="70" fill="#9aa7b8" font-size="10">c∅</text><path d="M50 32L150 50M50 66L150 52" stroke="#8b8b95"/><circle cx="155" cy="51" r="5" fill="#ffd23f"/><text x="210" y="55" fill="#8b8b95" font-size="9">p = 0.15</text></svg>
+      <p>R09 showed it costs almost nothing. With it on, every run carries its own null-condition control, which is exactly the "is the prompt being used" test.</p></div>
+  </div>
+</section>
+
+<!-- ============ FLOW ============ -->
+<section id="flow">
+  <h2>How the results decide the next step</h2>
+  <div class="plate">
+    <div class="scroll"><svg viewBox="0 0 900 360" role="img" aria-label="Decision flow from O1 through O2/O3 to arm 1 or a pivot">
+      <defs><marker id="ah3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#8b8b95"/></marker></defs>
+      <rect x="350" y="16" width="200" height="56" rx="10" fill="#20101a" stroke="#ff4fa0"/><text x="450" y="40" text-anchor="middle" fill="#ff4fa0" font-size="13">O1 · headroom by position</text><text x="450" y="58" text-anchor="middle" fill="#8b8b95" font-size="10">oracles minus domain LoRA</text>
+      <path d="M400 72L200 140" stroke="#8b8b95" marker-end="url(#ah3)"/><path d="M500 72L700 140" stroke="#8b8b95" marker-end="url(#ah3)"/>
+      <text x="250" y="100" fill="#8b8b95" font-size="11">small everywhere (&lt; ~0.01 τ̂)</text><text x="610" y="100" fill="#8b8b95" font-size="11">clear gap at t = 0 or growing with t</text>
+      <rect x="60" y="140" width="280" height="96" rx="10" fill="#0e1a10" stroke="#7dff5a"/><text x="200" y="166" text-anchor="middle" fill="#7dff5a" font-size="13">Stop generating adapters</text>
+      <text x="200" y="188" text-anchor="middle" fill="#c9c6bf" font-size="11">neither prompt nor prefix adds much:</text><text x="200" y="206" text-anchor="middle" fill="#c9c6bf" font-size="11">keep the static LoRA, or a cheap</text><text x="200" y="224" text-anchor="middle" fill="#c9c6bf" font-size="11">domain router over a few LoRAs</text>
+      <rect x="560" y="140" width="280" height="56" rx="10" fill="#1a1500" stroke="#ffd23f"/><text x="700" y="164" text-anchor="middle" fill="#ffd23f" font-size="13">O2 + O3 (+ O4)</text><text x="700" y="182" text-anchor="middle" fill="#8b8b95" font-size="10">writer vs reader capacity</text>
+      <path d="M640 196L560 262" stroke="#8b8b95" marker-end="url(#ah3)"/><path d="M760 196L820 262" stroke="#8b8b95" marker-end="url(#ah3)"/>
+      <rect x="420" y="262" width="280" height="84" rx="10" fill="#0a1a1d" stroke="#2de2ff"/><text x="560" y="288" text-anchor="middle" fill="#2de2ff" font-size="13">Signal or reader problem</text><text x="560" y="308" text-anchor="middle" fill="#c9c6bf" font-size="11">M1 first, then M2 · M3 · M4 · M5</text><text x="560" y="326" text-anchor="middle" fill="#c9c6bf" font-size="11">each judged on τ̂ and swap gaps</text>
+      <rect x="720" y="262" width="170" height="84" rx="10" fill="#1d1408" stroke="#ff8a2b"/><text x="805" y="288" text-anchor="middle" fill="#ff8a2b" font-size="13">Writer limit</text><text x="805" y="308" text-anchor="middle" fill="#c9c6bf" font-size="11">widen the dynamic</text><text x="805" y="326" text-anchor="middle" fill="#c9c6bf" font-size="11">subspace first</text>
+    </svg></div>
+    <p class="cap">O1 also picks the reader: prompt only if the gain is concentrated at t = 0, prompt plus prefix if it grows with t. Its core and full oracles decide M1's shape: if the core oracle captures most of the full oracle's gain, the frozen 32×32 core is enough.</p>
+  </div>
+</section>
+
+<!-- ============ MEASURE ============ -->
+<section id="measure">
+  <h2>What every run reports</h2>
+  <div class="plate"><div class="scroll"><table>
+    <thead><tr><th>Measure</th><th>Question it answers</th><th>Already built</th></tr></thead>
+    <tbody>
+      <tr><td>τ̂ and validation loss vs static, vs domain LoRA, vs oracle</td><td>Did acceptance actually improve, and how much of the headroom was captured?</td><td>yes (readout); oracle and domain rungs new</td></tr>
+      <tr><td>τ̂ by position window (0–512 … 3K–3.5K) (new)</td><td>Does the adapter keep helping late in the response, and how close is it to the TTS-style curve?</td><td>new, offline</td></tr>
+      <tr><td>Own vs domain-mean adapter (new)</td><td>Is the prompt-specific part worth anything beyond domain routing? The DFlash contrastive pass criterion.</td><td>new probe policy, cheap</td></tr>
+      <tr><td>Same-domain, other-domain and null swap gaps; own vs other prefix</td><td>Does it use the prompt, the response so far, the domain, or nothing?</td><td>yes</td></tr>
+      <tr><td>ρ and directions used</td><td>How far and in how many ways do adapters vary?</td><td>yes</td></tr>
+      <tr><td>Condition effective rank, domain probe</td><td>Did the condition stop collapsing to a domain label?</td><td>yes</td></tr>
+      <tr><td>Loss-change allocation, update ratio</td><td>Is the reader learning now?</td><td>yes</td></tr>
+    </tbody></table></div></div>
+</section>
+
+<!-- ============ RUNS ============ -->
+<section id="runs">
+  <h2>Run sheet and budget</h2>
+  <p class="prose soft">The balance is about 55 compute units, about 5.5 hours of one G4 VM. Tier 1 fits now; tier 2 needs a top-up. Times are estimates from the runs so far.</p>
+  <div class="plate"><div class="scroll"><table>
+    <thead><tr><th>Run</th><th>What</th><th>Scale</th><th class="n">VM time</th><th class="n">Units</th><th>Tier</th></tr></thead>
+    <tbody>
+      <tr><td>O1a</td><td>Per-domain LoRAs on new data (the domain rung)</td><td>4 domains from R01, ~300 updates each</td><td class="n">~30 min</td><td class="n">~5</td><td>1</td></tr>
+      <tr><td>O1b</td><td>Oracles along the response: prefix (core, full), hindsight, TTS-style</td><td>128 responses × 5 cuts</td><td class="n">~1 h</td><td class="n">~10</td><td>1</td></tr>
+      <tr><td>O2</td><td>Free-code memorisation</td><td>N = 64, 512</td><td class="n">~40 min</td><td class="n">~7</td><td>1</td></tr>
+      <tr><td>O3</td><td>Generator memorisation (frozen-static core)</td><td>N = 64, 512</td><td class="n">~40 min</td><td class="n">~7</td><td>1</td></tr>
+      <tr><td>M1</td><td>Frozen-static core; reader = prompt, or prompt + prefix, as O1 decides</td><td>from R01, 1,500 updates</td><td class="n">~45 min</td><td class="n">~8</td><td>1</td></tr>
+      <tr><td>O4</td><td>Shuffled-condition control</td><td>N = 512</td><td class="n">~20 min</td><td class="n">~4</td><td>2</td></tr>
+      <tr><td>M2–M5</td><td>Add-ons on M1, chosen by O1–O3</td><td>4 × 1,500 updates</td><td class="n">~3 h</td><td class="n">~30</td><td>2</td></tr>
+      <tr><td>L1</td><td>Long-response set and sweep to 12K (done 1 Dec 2026; see the long-horizon results)</td><td>240 prompts, 48 swept</td><td class="n">1.5 h</td><td class="n">~17</td><td>2</td></tr>
+      <tr><td>—</td><td>Bank noise floor (old bank, ΔW Gram)</td><td>20 LoRAs</td><td class="n">CPU</td><td class="n">0</td><td>1</td></tr>
+    </tbody></table></div>
+    <p class="cap">Tier 1 is about 37 units. Before any GPU time, code to build (no billing): the oracle fitter with position cuts (prefix, hindsight and TTS-style sequential modes), prefix-cut sampling for training and validation (read [0, t), score [t, t+W)), a free-code generator kind, a frozen-static option and a memorisation runner, the own-vs-domain-mean probe, and the M2–M5 options.</p></div>
+</section>
+
+<!-- ============ LITERATURE ============ -->
+<section id="lit">
+  <h2>Literature behind each choice</h2>
+  <div class="plate"><div class="scroll"><table>
+    <thead><tr><th>Source</th><th>Problem there</th><th>What we take</th></tr></thead>
+    <tbody>
+      <tr><td><a href="https://arxiv.org/abs/1901.05534" target="_blank" rel="noopener">He et al. 2019, Lagging Inference Networks</a></td><td>VAE posterior collapse from an encoder that lags the decoder</td><td>M2 aggressive reader schedule</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/1903.10145" target="_blank" rel="noopener">Fu et al. 2019, Cyclical KL annealing</a>; <a href="https://arxiv.org/abs/1901.03416" target="_blank" rel="noopener">δ-VAE</a></td><td>KL vanishing; forcing the code to carry information</td><td>free-bits-style minimum variation (optional on M3)</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2302.05543" target="_blank" rel="noopener">ControlNet</a></td><td>adding a condition to a strong frozen model without destroying it</td><td>M1: frozen base, zero-initialised conditional branch</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2011.09468" target="_blank" rel="noopener">Pezeshki et al., Gradient Starvation</a></td><td>easy features starve the learning of other features</td><td>the diagnosis; removing the easy path (M1)</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2105.04906" target="_blank" rel="noopener">VICReg</a></td><td>representation and dimensional collapse</td><td>M3 condition variance and covariance terms</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2408.15664" target="_blank" rel="noopener">Loss-free load balancing</a>; <a href="https://arxiv.org/abs/2401.06066" target="_blank" rel="noopener">DeepSeekMoE</a></td><td>MoE router collapse; balance vs specialisation</td><td>caution: diversity terms can erase useful specialisation</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/1901.05103" target="_blank" rel="noopener">DeepSDF auto-decoder</a></td><td>learning per-sample codes without an encoder</td><td>O2 free-code memorisation</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2505.24832" target="_blank" rel="noopener">Morris et al. 2025, How much do LMs memorise</a></td><td>about 3.6 bits per parameter of capacity</td><td>reading O2/O3 capacity numbers</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2506.06105" target="_blank" rel="noopener">Text-to-LoRA</a></td><td>reconstruction-trained hypernetworks generalise worse than task-trained ones</td><td>M5 only as a warm-up; banks not for pretraining</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2605.09329" target="_blank" rel="noopener">Test-Time Speculation</a></td><td>drafter quality decays over long outputs</td><td>the goal we adopt: an adapter that helps across the whole response; the refresh generator is its amortised version</td></tr>
+      <tr><td>DFlash backbone study (shared report)</td><td>same collapse on a block-diffusion drafter</td><td>contrastive λ 0.1 result motivates M4</td></tr>
+    </tbody></table></div></div>
+</section>
+
+<footer>The plan sections are unchanged from the original; results above are from the 30 Nov, 1 Dec and 1–2 Dec 2026 (round 2) G4 runs and are measurements, not conclusions. Measured numbers come from our EAGLE3 runs R01–R09 (report: EAGLE3 Generator Dynamics) and the DFlash backbone study; schematic drawings are labelled as such.</footer>
+</div>
+
+<script>
+{
+  const g=document.getElementById("bankcells");const NS="http://www.w3.org/2000/svg";
+  const doms=["#ffd23f","#2de2ff","#b98cff","#7dff5a"];
+  doms.forEach((c,r)=>{for(let k=0;k<5;k++){const x=90+k*100,y=44+r*40;
+    const rect=document.createElementNS(NS,"rect");rect.setAttribute("x",x);rect.setAttribute("y",y);rect.setAttribute("width",86);rect.setAttribute("height",30);rect.setAttribute("rx",5);rect.setAttribute("fill","#111114");rect.setAttribute("stroke",c);g.appendChild(rect);
+    for(let s=0;s<10;s++){const d=document.createElementNS(NS,"circle");d.setAttribute("cx",x+8+s*7.8);d.setAttribute("cy",y+15);d.setAttribute("r",2.2);d.setAttribute("fill",c);d.setAttribute("opacity",.35+s*.065);g.appendChild(d)}}});
+}
+{
+  const NS="http://www.w3.org/2000/svg";
+  const t=document.getElementById("ttsticks");
+  for(let i=0;i<=69;i++){const l=document.createElementNS(NS,"line");const x=190+i*10;l.setAttribute("x1",x);l.setAttribute("x2",x);l.setAttribute("y1",182);l.setAttribute("y2",188);l.setAttribute("stroke","#7dff5a");l.setAttribute("opacity",.6);t.appendChild(l)}
+  const r=document.getElementById("refblocks");
+  for(let k=0;k<8;k++){const x=190+k*86.25;const b=document.createElementNS(NS,"rect");b.setAttribute("x",x);b.setAttribute("y",232);b.setAttribute("width",84);b.setAttribute("height",20);b.setAttribute("rx",4);b.setAttribute("fill","#2de2ff");b.setAttribute("fill-opacity",(0.15+k*0.1).toFixed(2));b.setAttribute("stroke","#2de2ff");r.appendChild(b);
+    const m=document.createElementNS(NS,"path");m.setAttribute("d",`M${x} 224L${x} 260`);m.setAttribute("stroke","#2de2ff");m.setAttribute("stroke-width",2.5);r.appendChild(m)}
+  const lab=document.createElementNS(NS,"text");lab.setAttribute("x",190+86.25*1+4);lab.setAttribute("y",272);lab.setAttribute("fill","#8b8b95");lab.setAttribute("font-size",10);lab.textContent="each mark: re-read prompt + response so far, write a new adapter (K = 512 here)";r.appendChild(lab);
+}
+{
+  // [t, mean, lo, hi] of paired dtau vs domain LoRA, score window
+  const D={
+    A:{prefix_full:[[512,-.02,-.03,-.008],[1024,.009,0,.019],[2048,.056,.008,.105],[3072,.057,.035,.086]],
+       tts_full:[[0,-.028,-.033,-.024],[512,-.017,-.023,-.012],[1024,-.008,-.013,-.003],[2048,.017,-.02,.059],[3072,.034,-.002,.072]],
+       gen_prompt:[[0,.009,.003,.015],[512,.004,-.001,.01],[1024,-.003,-.01,.003],[2048,.008,-.01,.024],[3072,.02,-.02,.066]],
+       gen_prefix:[[0,.012,.006,.017],[512,.003,-.003,.009],[1024,0,-.005,.006],[2048,-.002,-.018,.014],[3072,.033,0,.09]],
+       gen_null:[[0,-.011,-.016,-.006],[512,-.009,-.014,-.004],[1024,-.012,-.018,-.007],[2048,-.014,-.039,.008],[3072,.014,-.031,.082]],
+       prefix_core:[[512,-.017,-.022,-.011],[1024,-.009,-.014,-.004],[2048,.005,-.016,.029],[3072,.007,-.033,.037]]},
+    B:{prefix_full:[[512,-.025,-.049,-.002],[1024,.003,-.022,.028],[2048,.045,.02,.073],[3072,.034,.006,.063]],
+       tts_full:[[0,-.035,-.045,-.026],[512,-.026,-.039,-.013],[1024,-.014,-.027,-.001],[2048,.005,-.012,.023],[3072,-.008,-.026,.01]],
+       gen_prompt:[[0,.016,.005,.029],[512,.01,-.001,.021],[1024,.003,-.007,.014],[2048,.013,-.003,.028],[3072,-.001,-.009,.008]],
+       gen_prefix:[[0,.024,.013,.037],[512,.018,.008,.027],[1024,-.003,-.013,.007],[2048,.007,-.006,.022],[3072,0,-.01,.01]],
+       gen_null:[[0,-.015,-.025,-.005],[512,-.011,-.023,0],[1024,-.01,-.019,-.002],[2048,-.016,-.026,-.006],[3072,-.014,-.024,-.004]],
+       prefix_core:[[512,-.026,-.038,-.015],[1024,-.009,-.02,.001],[2048,-.001,-.013,.009],[3072,-.009,-.02,.003]]}};
+  const S=[
+    {k:"prefix_full",n:"prefix oracle (full)",c:"#ff4fa0",w:2.5},
+    {k:"prefix_core",n:"prefix oracle (core)",c:"#ff4fa0",w:1.5,dash:"5 4"},
+    {k:"tts_full",n:"TTS-style (full)",c:"#7dff5a",w:1.5,dash:"5 4"},
+    {k:"gen_prompt",n:"generator · prompt",c:"#2de2ff",w:2.5},
+    {k:"gen_prefix",n:"generator · prompt + prefix",c:"#ffd23f",w:2},
+    {k:"gen_null",n:"generator · null",c:"#8b8b95",w:1.5}];
+  const NS="http://www.w3.org/2000/svg",svg=document.getElementById("csvg"),fig=document.getElementById("cfig"),tip=document.getElementById("ctip");
+  document.getElementById("ckey").innerHTML=S.map(s=>`<span><i style="background:${s.c}"></i>${s.n}</span>`).join("")+`<span><i style="background:#ffd23f;height:2px;vertical-align:3px"></i>domain LoRA = 0</span>`;
+  let set="B";
+  const T=[0,512,1024,2048,3072],TL=["0","512","1K","2K","3K"];
+  const f=v=>(v>=0?"+":"")+v.toFixed(3);
+  function table(){
+    document.getElementById("ctable").innerHTML="<thead><tr><th>Adapter</th>"+TL.map(t=>`<th>t = ${t}</th>`).join("")+"</tr></thead><tbody>"+
+      S.map(s=>`<tr><td>${s.n}</td>`+T.map(t=>{const p=D[set][s.k].find(q=>q[0]===t);return `<td class="n">${p?f(p[1]):"—"}</td>`}).join("")+"</tr>").join("")+"</tbody>";
+  }
+  function draw(){
+    const W=fig.clientWidth,H=fig.clientHeight,m={l:70,r:16,t:16,b:40};
+    const lo=-.06,hi=.11,x=i=>m.l+(W-m.l-m.r)*(i+.5)/T.length,y=v=>m.t+(H-m.t-m.b)*(hi-v)/(hi-lo);
+    const off=(j)=>(j-(S.length-1)/2)*Math.min(7,(W-m.l-m.r)/T.length/10);
+    let h="";
+    for(let v=-.05;v<=.1001;v+=.05){h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(v)}" y2="${y(v)}" stroke="#26262b"/><text x="${m.l-8}" y="${y(v)+4}" text-anchor="end" fill="#8b8b95" font-size="12">${f(v).replace(/0+$/,"").replace(/\.$/,"")}</text>`}
+    h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(0)}" y2="${y(0)}" stroke="#ffd23f" stroke-width="1.5" opacity=".7"/>`;
+    T.forEach((t,i)=>{h+=`<text x="${x(i)}" y="${H-m.b+22}" text-anchor="middle" fill="#8b8b95" font-size="12">${W<520&&i%2?"":"t = "+TL[i]}</text>`});
+    h+=`<text x="12" y="${y(.025)}" fill="#8b8b95" font-size="12" transform="rotate(-90 12 ${y(.025)})" text-anchor="middle">Δτ vs domain</text>`;
+    S.forEach((s,j)=>{const pts=D[set][s.k].map(p=>({i:T.indexOf(p[0]),p}));
+      h+=`<path d="${pts.map((q,n)=>(n?"L":"M")+(x(q.i)+off(j))+" "+y(q.p[1])).join("")}" fill="none" stroke="${s.c}" stroke-width="${s.w}" ${s.dash?`stroke-dasharray="${s.dash}"`:""}/>`;
+      pts.forEach(q=>{const cx=x(q.i)+off(j);h+=`<line x1="${cx}" x2="${cx}" y1="${y(q.p[2])}" y2="${y(q.p[3])}" stroke="${s.c}" opacity=".45"/><circle cx="${cx}" cy="${y(q.p[1])}" r="4" fill="${s.c}" stroke="#0b0b0d" stroke-width="2"/><circle class="hit" cx="${cx}" cy="${y(q.p[1])}" r="11" fill="transparent" data-s="${j}" data-t="${q.i}"/>`})});
+    svg.innerHTML=h;
+  }
+  svg.addEventListener("pointermove",e=>{const el=e.target.closest(".hit");if(!el){tip.hidden=true;return}
+    const s=S[+el.dataset.s],t=T[+el.dataset.t],p=D[set][s.k].find(q=>q[0]===t),r=fig.getBoundingClientRect();
+    tip.textContent=`${s.n} · t = ${TL[+el.dataset.t]}: ${f(p[1])} [${f(p[2])}, ${f(p[3])}]`;tip.hidden=false;
+    const tx=Math.min(e.clientX-r.left+12,r.width-tip.offsetWidth-4);tip.style.left=Math.max(4,tx)+"px";tip.style.top=(e.clientY-r.top-34)+"px"});
+  svg.addEventListener("pointerleave",()=>{tip.hidden=true});
+  document.querySelectorAll(".seg button[data-set]").forEach(b=>b.addEventListener("click",()=>{set=b.dataset.set;
+    document.querySelectorAll(".seg button[data-set]").forEach(o=>o.setAttribute("aria-pressed",o===b?"true":"false"));draw();table()}));
+  const ro=new ResizeObserver(draw);ro.observe(fig);table();draw();
+
+  const C=[["N = 64",[["static LoRA (shared)",2.859,3.279,"#9aa7b8"],["generator, best lr",2.859,3.016,"#2de2ff"],["free codes, best lr",2.860,3.007,"#ffd23f"]]],
+           ["N = 512",[["static LoRA (shared)",2.838,2.945,"#9aa7b8"],["generator",2.838,2.854,"#2de2ff"],["free codes",2.838,2.852,"#ffd23f"],["shuffled prompts",2.838,2.847,"#ff8a2b"]]]];
+  const mx=.45;
+  {
+    const LD={"all":{"base":[[0,-0.072,-0.089,-0.059],[1024,-0.073,-0.095,-0.055],[2048,-0.067,-0.077,-0.056],[4096,-0.12,-0.142,-0.1],[8192,-0.161,-0.185,-0.139],[12288,-0.184,-0.219,-0.156]],"domain":[[0,-0.006,-0.012,0.0],[1024,-0.002,-0.008,0.004],[2048,-0.002,-0.008,0.004],[4096,0.002,-0.004,0.009],[8192,0.011,0.003,0.02],[12288,0.007,-0.003,0.016]],"static_long":[[0,0.078,0.065,0.091],[1024,0.087,0.073,0.1],[2048,0.102,0.088,0.117],[4096,0.125,0.107,0.141],[8192,0.224,0.201,0.247],[12288,0.366,0.313,0.417]],"tts_full":[[0,0.019,0.011,0.027],[1024,0.077,0.054,0.101],[2048,0.08,0.059,0.101],[4096,0.124,0.097,0.149],[8192,0.233,0.199,0.266],[12288,0.402,0.338,0.465]],"prefix_full":[[1024,0.112,0.09,0.136],[2048,0.104,0.085,0.123],[4096,0.147,0.128,0.167],[8192,0.234,0.209,0.259],[12288,0.376,0.328,0.422]]},"code":{"base":[[0,-0.068,-0.084,-0.05],[1024,-0.053,-0.071,-0.035],[2048,-0.067,-0.085,-0.046],[4096,-0.105,-0.123,-0.086],[8192,-0.13,-0.156,-0.106],[12288,-0.154,-0.175,-0.135]],"domain":[[0,-0.004,-0.01,0.003],[1024,0.002,-0.008,0.012],[2048,-0.006,-0.017,0.006],[4096,-0.0,-0.013,0.011],[8192,0.0,-0.012,0.013],[12288,-0.003,-0.016,0.013]],"static_long":[[0,0.104,0.081,0.125],[1024,0.082,0.061,0.101],[2048,0.125,0.101,0.151],[4096,0.145,0.115,0.173],[8192,0.262,0.234,0.297],[12288,0.511,0.468,0.546]],"tts_full":[[0,0.025,0.009,0.043],[1024,0.092,0.053,0.13],[2048,0.104,0.075,0.133],[4096,0.118,0.068,0.174],[8192,0.252,0.216,0.29],[12288,0.507,0.458,0.563]],"prefix_full":[[1024,0.117,0.076,0.154],[2048,0.127,0.095,0.157],[4096,0.144,0.11,0.183],[8192,0.242,0.203,0.276],[12288,0.482,0.451,0.517]]},"math":{"base":[[0,-0.08,-0.119,-0.056],[1024,-0.087,-0.141,-0.051],[2048,-0.067,-0.08,-0.053],[4096,-0.131,-0.176,-0.09],[8192,-0.18,-0.225,-0.132],[12288,-0.205,-0.254,-0.16]],"domain":[[0,-0.009,-0.021,0.003],[1024,-0.008,-0.018,0.001],[2048,0.002,-0.008,0.011],[4096,0.005,-0.007,0.015],[8192,0.027,0.012,0.043],[12288,0.021,0.007,0.035]],"static_long":[[0,0.064,0.046,0.081],[1024,0.092,0.071,0.111],[2048,0.097,0.077,0.118],[4096,0.132,0.102,0.163],[8192,0.241,0.209,0.278],[12288,0.319,0.272,0.383]],"tts_full":[[0,0.007,-0.001,0.015],[1024,0.039,0.01,0.068],[2048,0.052,0.02,0.089],[4096,0.121,0.08,0.164],[8192,0.192,0.137,0.247],[12288,0.308,0.233,0.402]],"prefix_full":[[1024,0.087,0.06,0.113],[2048,0.079,0.049,0.108],[4096,0.139,0.104,0.179],[8192,0.219,0.186,0.258],[12288,0.291,0.249,0.354]]},"stem":{"base":[[0,-0.068,-0.097,-0.043],[1024,-0.078,-0.109,-0.049],[2048,-0.066,-0.089,-0.045],[4096,-0.123,-0.168,-0.088],[8192,-0.172,-0.213,-0.135],[12288,-0.196,-0.278,-0.126]],"domain":[[0,-0.004,-0.014,0.006],[1024,0.001,-0.009,0.012],[2048,-0.002,-0.01,0.007],[4096,0.003,-0.005,0.012],[8192,0.006,-0.005,0.018],[12288,0.002,-0.016,0.021]],"static_long":[[0,0.066,0.045,0.088],[1024,0.086,0.059,0.114],[2048,0.084,0.058,0.108],[4096,0.097,0.071,0.121],[8192,0.169,0.132,0.208],[12288,0.255,0.197,0.314]],"tts_full":[[0,0.024,0.011,0.038],[1024,0.1,0.058,0.149],[2048,0.083,0.043,0.123],[4096,0.131,0.086,0.173],[8192,0.256,0.191,0.327],[12288,0.388,0.254,0.518]],"prefix_full":[[1024,0.134,0.09,0.185],[2048,0.106,0.074,0.141],[4096,0.159,0.13,0.188],[8192,0.241,0.195,0.299],[12288,0.35,0.274,0.433]]}};
+    const LS={"all":[[0,2.498],[1024,2.658],[2048,2.68],[4096,2.725],[8192,2.596],[12288,2.607]],"code":[[0,2.413],[1024,2.542],[2048,2.597],[4096,2.706],[8192,2.588],[12288,2.518]],"math":[[0,2.61],[1024,2.785],[2048,2.72],[4096,2.711],[8192,2.554],[12288,2.633]],"stem":[[0,2.471],[1024,2.649],[2048,2.724],[4096,2.757],[8192,2.646],[12288,2.681]]};
+    const LSER=[{k:"static_long",n:"static-long LoRA",c:"#9aa7b8",w:2.5},{k:"prefix_full",n:"prefix oracle (full)",c:"#ff4fa0",w:2.5},{k:"tts_full",n:"TTS-style (full)",c:"#7dff5a",w:2,dash:"5 4"},{k:"domain",n:"domain LoRA",c:"#ffd23f",w:1.5},{k:"base",n:"base drafter",c:"#5a5a66",w:1.5,dash:"3 3"}];
+    const LT=[0,1024,2048,4096,8192,12288],LTL=["0","1K","2K","4K","8K","12K"];
+    const lfig=document.getElementById("lfig"),lsvg=document.getElementById("lsvg"),ltip=document.getElementById("ltip");
+    let lg="all";
+    document.getElementById("lkey").innerHTML=LSER.map(s=>`<span><i style="background:${s.c}"></i>${s.n}</span>`).join("")+`<span><i style="background:#f4f1ea;height:2px;vertical-align:3px"></i>static R01 = 0</span>`;
+    function ltable(){
+      document.getElementById("ltable").innerHTML="<thead><tr><th>vs static R01</th>"+LTL.map(t=>`<th>t = ${t}</th>`).join("")+"</tr></thead><tbody><tr><td>static R01 τ</td>"+
+        LT.map(t=>{const p=LS[lg].find(q=>q[0]===t);return `<td class="n">${p?p[1].toFixed(3):"—"}</td>`}).join("")+"</tr>"+
+        LSER.map(s=>`<tr><td>${s.n}</td>`+LT.map(t=>{const p=LD[lg][s.k].find(q=>q[0]===t);return `<td class="n">${p?f(p[1]):"—"}</td>`}).join("")+"</tr>").join("")+"</tbody>";
+    }
+    function ldraw(){
+      const W=lfig.clientWidth,H=lfig.clientHeight,m={l:70,r:16,t:16,b:56};
+      const lo=-.25,hi=.55,x=i=>m.l+(W-m.l-m.r)*(i+.5)/LT.length,y=v=>m.t+(H-m.t-m.b)*(hi-v)/(hi-lo);
+      const off=j=>(j-(LSER.length-1)/2)*Math.min(7,(W-m.l-m.r)/LT.length/10);
+      let h="";
+      for(let v=-.2;v<=.5001;v+=.1){h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(v)}" y2="${y(v)}" stroke="#26262b"/><text x="${m.l-8}" y="${y(v)+4}" text-anchor="end" fill="#8b8b95" font-size="12">${f(v).replace(/0+$/,"").replace(/\.$/,"")}</text>`}
+      h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(0)}" y2="${y(0)}" stroke="#f4f1ea" stroke-width="1.2" opacity=".6"/>`;
+      LT.forEach((t,i)=>{const s=LS[lg].find(q=>q[0]===t);h+=`<text x="${x(i)}" y="${H-m.b+20}" text-anchor="middle" fill="#8b8b95" font-size="12">${W<520&&i%2?"":"t = "+LTL[i]}</text><text x="${x(i)}" y="${H-m.b+38}" text-anchor="middle" fill="#5a5a66" font-size="11">${W<520&&i%2?"":(s?"τ "+s[1].toFixed(2):"")}</text>`});
+      h+=`<text x="12" y="${y(.15)}" fill="#8b8b95" font-size="12" transform="rotate(-90 12 ${y(.15)})" text-anchor="middle">Δτ vs static R01</text>`;
+      LSER.forEach((s,j)=>{const pts=LD[lg][s.k].map(p=>({i:LT.indexOf(p[0]),p}));
+        h+=`<path d="${pts.map((q,n)=>(n?"L":"M")+(x(q.i)+off(j))+" "+y(q.p[1])).join("")}" fill="none" stroke="${s.c}" stroke-width="${s.w}" ${s.dash?`stroke-dasharray="${s.dash}"`:""}/>`;
+        pts.forEach(q=>{const cx=x(q.i)+off(j);h+=`<line x1="${cx}" x2="${cx}" y1="${y(q.p[2])}" y2="${y(q.p[3])}" stroke="${s.c}" opacity=".45"/><circle cx="${cx}" cy="${y(q.p[1])}" r="4" fill="${s.c}" stroke="#0b0b0d" stroke-width="2"/><circle class="hit" cx="${cx}" cy="${y(q.p[1])}" r="11" fill="transparent" data-s="${j}" data-t="${q.i}"/>`})});
+      lsvg.innerHTML=h;
+    }
+    lsvg.addEventListener("pointermove",e=>{const el=e.target.closest(".hit");if(!el){ltip.hidden=true;return}
+      const s=LSER[+el.dataset.s],t=LT[+el.dataset.t],p=LD[lg][s.k].find(q=>q[0]===t),r=lfig.getBoundingClientRect();
+      ltip.textContent=`${s.n} · t = ${LTL[+el.dataset.t]}: ${f(p[1])} [${f(p[2])}, ${f(p[3])}]`;ltip.hidden=false;
+      const tx=Math.min(e.clientX-r.left+12,r.width-ltip.offsetWidth-4);ltip.style.left=Math.max(4,tx)+"px";ltip.style.top=(e.clientY-r.top-34)+"px"});
+    lsvg.addEventListener("pointerleave",()=>{ltip.hidden=true});
+    document.querySelectorAll("#lseg button").forEach(b=>b.addEventListener("click",()=>{lg=b.dataset.g;
+      document.querySelectorAll("#lseg button").forEach(o=>o.setAttribute("aria-pressed",o===b?"true":"false"));ldraw();ltable()}));
+    const lro=new ResizeObserver(ldraw);lro.observe(lfig);ltable();ldraw();
+  }
+{
+const R2D={"all":{"gen_null":[[0,0.018,0.013,0.024],[1024,0.011,0.005,0.018],[2048,0.01,0.004,0.016],[4096,0.016,0.009,0.023],[8192,0.011,0.004,0.018],[12288,0.021,0.014,0.028]],"gen_prompt":[[0,0.025,0.019,0.031],[1024,0.016,0.009,0.023],[2048,0.011,0.005,0.018],[4096,0.012,0.005,0.019],[8192,0.012,0.004,0.019],[12288,0.021,0.014,0.027]],"r01":[[0,-0.092,-0.101,-0.083],[1024,-0.126,-0.136,-0.117],[2048,-0.127,-0.139,-0.116],[4096,-0.171,-0.183,-0.16],[8192,-0.25,-0.268,-0.234],[12288,-0.398,-0.431,-0.366]],"big_more":[[0,0.03,0.024,0.035],[1024,0.036,0.03,0.041],[2048,0.03,0.024,0.036],[4096,0.039,0.032,0.045],[8192,0.036,0.03,0.043],[12288,0.041,0.033,0.049]],"long":[[0,-0.019,-0.024,-0.014],[1024,-0.026,-0.031,-0.021],[2048,-0.025,-0.03,-0.02],[4096,-0.025,-0.031,-0.02],[8192,-0.027,-0.033,-0.022],[12288,-0.03,-0.037,-0.023]],"mix":[[0,-0.02,-0.024,-0.015],[1024,-0.023,-0.028,-0.018],[2048,-0.025,-0.03,-0.019],[4096,-0.031,-0.037,-0.026],[8192,-0.024,-0.029,-0.018],[12288,-0.034,-0.04,-0.027]],"tts":[[0,-0.0,-0.004,0.003],[1024,0.026,0.017,0.036],[2048,0.028,0.018,0.038],[4096,0.04,0.028,0.052],[8192,0.065,0.051,0.079],[12288,0.085,0.067,0.105]],"oracle":[[1024,0.038,0.025,0.05],[2048,0.06,0.046,0.075],[4096,0.073,0.061,0.085],[8192,0.082,0.069,0.095],[12288,0.093,0.078,0.109]]},"code":{"gen_null":[[0,0.028,0.018,0.039],[1024,0.002,-0.007,0.011],[2048,0.011,0.0,0.022],[4096,0.018,0.005,0.03],[8192,0.003,-0.009,0.014],[12288,0.031,0.012,0.05]],"gen_prompt":[[0,0.041,0.03,0.052],[1024,0.012,0.001,0.023],[2048,0.014,0.003,0.025],[4096,0.009,-0.005,0.022],[8192,0.011,-0.004,0.026],[12288,0.02,0.008,0.034]],"r01":[[0,-0.092,-0.108,-0.077],[1024,-0.128,-0.143,-0.112],[2048,-0.135,-0.157,-0.114],[4096,-0.18,-0.2,-0.161],[8192,-0.297,-0.324,-0.272],[12288,-0.503,-0.549,-0.459]],"big_more":[[0,0.038,0.031,0.047],[1024,0.03,0.021,0.04],[2048,0.028,0.017,0.039],[4096,0.04,0.029,0.051],[8192,0.032,0.021,0.042],[12288,0.037,0.024,0.053]],"long":[[0,-0.011,-0.021,-0.003],[1024,-0.022,-0.031,-0.013],[2048,-0.018,-0.027,-0.009],[4096,-0.022,-0.031,-0.012],[8192,-0.024,-0.034,-0.015],[12288,-0.013,-0.022,-0.005]],"mix":[[0,-0.023,-0.032,-0.013],[1024,-0.029,-0.037,-0.019],[2048,-0.033,-0.043,-0.023],[4096,-0.036,-0.045,-0.027],[8192,-0.027,-0.036,-0.019],[12288,-0.028,-0.036,-0.02]],"tts":[[0,-0.0,-0.007,0.007],[1024,0.031,0.015,0.048],[2048,0.043,0.029,0.059],[4096,0.051,0.031,0.071],[8192,0.071,0.05,0.094],[12288,0.098,0.075,0.119]],"oracle":[[1024,0.042,0.019,0.064],[2048,0.08,0.055,0.11],[4096,0.084,0.067,0.101],[8192,0.086,0.065,0.109],[12288,0.102,0.081,0.12]]},"math":{"gen_null":[[0,0.015,0.006,0.025],[1024,0.02,0.007,0.031],[2048,0.013,0.003,0.024],[4096,0.019,0.01,0.028],[8192,0.007,-0.003,0.017],[12288,0.014,0.004,0.023]],"gen_prompt":[[0,0.018,0.008,0.027],[1024,0.017,0.007,0.027],[2048,0.018,0.006,0.029],[4096,0.015,0.003,0.027],[8192,0.01,-0.001,0.021],[12288,0.02,0.006,0.032]],"r01":[[0,-0.094,-0.11,-0.079],[1024,-0.123,-0.141,-0.107],[2048,-0.127,-0.142,-0.113],[4096,-0.165,-0.185,-0.147],[8192,-0.231,-0.26,-0.203],[12288,-0.372,-0.438,-0.316]],"big_more":[[0,0.015,0.007,0.023],[1024,0.038,0.027,0.048],[2048,0.028,0.018,0.039],[4096,0.032,0.023,0.043],[8192,0.033,0.024,0.042],[12288,0.039,0.024,0.055]],"long":[[0,-0.023,-0.033,-0.013],[1024,-0.026,-0.036,-0.016],[2048,-0.032,-0.039,-0.024],[4096,-0.027,-0.036,-0.018],[8192,-0.033,-0.041,-0.024],[12288,-0.037,-0.049,-0.026]],"mix":[[0,-0.019,-0.028,-0.01],[1024,-0.019,-0.027,-0.01],[2048,-0.019,-0.026,-0.012],[4096,-0.026,-0.037,-0.015],[8192,-0.021,-0.03,-0.013],[12288,-0.036,-0.048,-0.023]],"tts":[[0,-0.002,-0.009,0.005],[1024,0.015,0.003,0.027],[2048,0.009,-0.009,0.028],[4096,0.021,0.003,0.039],[8192,0.05,0.026,0.076],[12288,0.07,0.039,0.103]],"oracle":[[1024,0.022,0.005,0.039],[2048,0.035,0.011,0.06],[4096,0.05,0.033,0.067],[8192,0.063,0.04,0.088],[12288,0.082,0.055,0.11]]},"stem":{"gen_null":[[0,0.012,0.003,0.02],[1024,0.013,0.002,0.023],[2048,0.007,-0.003,0.018],[4096,0.011,-0.001,0.022],[8192,0.022,0.008,0.037],[12288,0.023,0.013,0.033]],"gen_prompt":[[0,0.016,0.007,0.025],[1024,0.019,0.004,0.034],[2048,0.003,-0.009,0.016],[4096,0.013,0.0,0.024],[8192,0.014,0.003,0.025],[12288,0.022,0.013,0.031]],"r01":[[0,-0.09,-0.105,-0.075],[1024,-0.128,-0.143,-0.113],[2048,-0.118,-0.138,-0.098],[4096,-0.168,-0.187,-0.151],[8192,-0.223,-0.248,-0.198],[12288,-0.361,-0.391,-0.332]],"big_more":[[0,0.035,0.026,0.045],[1024,0.039,0.029,0.049],[2048,0.034,0.024,0.044],[4096,0.044,0.033,0.055],[8192,0.044,0.031,0.057],[12288,0.046,0.037,0.054]],"long":[[0,-0.024,-0.033,-0.015],[1024,-0.029,-0.038,-0.02],[2048,-0.027,-0.035,-0.018],[4096,-0.028,-0.037,-0.018],[8192,-0.025,-0.036,-0.015],[12288,-0.034,-0.047,-0.02]],"mix":[[0,-0.017,-0.024,-0.01],[1024,-0.022,-0.03,-0.014],[2048,-0.022,-0.031,-0.014],[4096,-0.032,-0.04,-0.024],[8192,-0.022,-0.033,-0.012],[12288,-0.035,-0.043,-0.025]],"tts":[[0,0.001,-0.005,0.006],[1024,0.033,0.017,0.052],[2048,0.03,0.017,0.046],[4096,0.048,0.026,0.071],[8192,0.074,0.05,0.098],[12288,0.092,0.062,0.133]],"oracle":[[1024,0.049,0.026,0.073],[2048,0.065,0.045,0.085],[4096,0.085,0.059,0.111],[8192,0.096,0.075,0.12],[12288,0.098,0.075,0.129]]}};
+const R2S={"all":[[0,2.575],[1024,2.728],[2048,2.83],[4096,2.862],[8192,2.911],[12288,2.918]],"code":[[0,2.502],[1024,2.666],[2048,2.773],[4096,2.835],[8192,2.916],[12288,2.91]],"math":[[0,2.722],[1024,2.811],[2048,2.907],[4096,2.929],[8192,2.932],[12288,2.952]],"stem":[[0,2.502],[1024,2.708],[2048,2.809],[4096,2.82],[8192,2.888],[12288,2.887]]};
+const R2N={"all":[[0,96],[1024,96],[2048,96],[4096,96],[8192,89],[12288,51]],"code":[[0,32],[1024,32],[2048,32],[4096,32],[8192,30],[12288,12]],"math":[[0,32],[1024,32],[2048,32],[4096,32],[8192,28],[12288,20]],"stem":[[0,32],[1024,32],[2048,32],[4096,32],[8192,31],[12288,19]]};
+  const NS="http://www.w3.org/2000/svg",f=v=>(v>=0?"+":"")+v.toFixed(3);
+  const SER=[{k:"oracle",n:"prefix oracle",c:"#ff4fa0",w:2.5},{k:"tts",n:"TTS (lr 1e-4 × 3)",c:"#7dff5a",w:2.5,dash:"5 4"},{k:"big_more",n:"static:big + 1,000 upd.",c:"#f4f1ea",w:2},{k:"gen_prompt",n:"generator · prompt",c:"#2de2ff",w:2},{k:"gen_null",n:"generator · null",c:"#8b8b95",w:1.5},{k:"long",n:"static:long",c:"#9aa7b8",w:1.5,dash:"3 3"},{k:"mix",n:"static:mix",c:"#ff8a2b",w:1.5}];
+  const TBL=[{k:"r01",n:"static R01"}].concat(SER);
+  const T=[0,1024,2048,4096,8192,12288],TL=["0","1K","2K","4K","8K","12K"];
+  const fig=document.getElementById("r2fig"),svg=document.getElementById("r2svg"),tip=document.getElementById("r2tip");
+  let g="all";
+  document.getElementById("r2key").innerHTML=SER.map(s=>`<span><i style="background:${s.c}"></i>${s.n}</span>`).join("")+`<span><i style="background:#ffd23f;height:2px;vertical-align:3px"></i>static:big = 0</span>`;
+  const pt=(k,t)=>(R2D[g][k]||[]).find(q=>q[0]===t);
+  function table(){
+    document.getElementById("r2table").innerHTML="<thead><tr><th>vs static:big</th>"+TL.map(t=>`<th>t = ${t}</th>`).join("")+"</tr></thead><tbody><tr><td>rows</td>"+
+      T.map(t=>{const p=R2N[g].find(q=>q[0]===t);return `<td class="n">${p?p[1]:"—"}</td>`}).join("")+"</tr><tr><td>static:big τ</td>"+
+      T.map(t=>{const p=R2S[g].find(q=>q[0]===t);return `<td class="n">${p?p[1].toFixed(3):"—"}</td>`}).join("")+"</tr>"+
+      TBL.map(s=>`<tr><td>${s.n}</td>`+T.map(t=>{const p=pt(s.k,t);return `<td class="n">${p?f(p[1])+` <span class="dim">[${f(p[2])}, ${f(p[3])}]</span>`:"—"}</td>`}).join("")+"</tr>").join("")+"</tbody>";
+  }
+  function draw(){
+    const W=fig.clientWidth,H=fig.clientHeight,m={l:70,r:16,t:16,b:56};
+    const lo=-.1,hi=.15,x=i=>m.l+(W-m.l-m.r)*(i+.5)/T.length,y=v=>m.t+(H-m.t-m.b)*(hi-v)/(hi-lo);
+    const off=j=>(j-(SER.length-1)/2)*Math.min(6,(W-m.l-m.r)/T.length/11);
+    let h="";
+    for(let v=-.1;v<=.1501;v+=.05){h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(v)}" y2="${y(v)}" stroke="#26262b"/><text x="${m.l-8}" y="${y(v)+4}" text-anchor="end" fill="#8b8b95" font-size="12">${Math.abs(v)<1e-9?"0":f(v).replace(/0+$/,"").replace(/\.$/,"")}</text>`}
+    h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(0)}" y2="${y(0)}" stroke="#ffd23f" stroke-width="1.5" opacity=".7"/>`;
+    T.forEach((t,i)=>{const s=R2S[g].find(q=>q[0]===t);h+=`<text x="${x(i)}" y="${H-m.b+20}" text-anchor="middle" fill="#8b8b95" font-size="12">${W<520&&i%2?"":"t = "+TL[i]}</text><text x="${x(i)}" y="${H-m.b+38}" text-anchor="middle" fill="#5a5a66" font-size="11">${W<520&&i%2?"":(s?"τ "+s[1].toFixed(2):"")}</text>`});
+    h+=`<text x="12" y="${y(.025)}" fill="#8b8b95" font-size="12" transform="rotate(-90 12 ${y(.025)})" text-anchor="middle">Δτ vs static:big</text>`;
+    SER.forEach((s,j)=>{const pts=(R2D[g][s.k]||[]).map(p=>({i:T.indexOf(p[0]),p}));
+      h+=`<path d="${pts.map((q,n)=>(n?"L":"M")+(x(q.i)+off(j))+" "+y(q.p[1])).join("")}" fill="none" stroke="${s.c}" stroke-width="${s.w}" ${s.dash?`stroke-dasharray="${s.dash}"`:""}/>`;
+      pts.forEach(q=>{const cx=x(q.i)+off(j);h+=`<line x1="${cx}" x2="${cx}" y1="${y(Math.max(lo,q.p[2]))}" y2="${y(Math.min(hi,q.p[3]))}" stroke="${s.c}" opacity=".45"/><circle cx="${cx}" cy="${y(q.p[1])}" r="4" fill="${s.c}" stroke="#0b0b0d" stroke-width="2"/><circle class="hit" cx="${cx}" cy="${y(q.p[1])}" r="11" fill="transparent" data-s="${j}" data-t="${q.i}"/>`})});
+    svg.innerHTML=h;
+  }
+  svg.addEventListener("pointermove",e=>{const el=e.target.closest(".hit");if(!el){tip.hidden=true;return}
+    const s=SER[+el.dataset.s],p=pt(s.k,T[+el.dataset.t]),r=fig.getBoundingClientRect();
+    tip.textContent=`${s.n} · t = ${TL[+el.dataset.t]}: ${f(p[1])} [${f(p[2])}, ${f(p[3])}]`;tip.hidden=false;
+    const tx=Math.min(e.clientX-r.left+12,r.width-tip.offsetWidth-4);tip.style.left=Math.max(4,tx)+"px";tip.style.top=(e.clientY-r.top-34)+"px"});
+  svg.addEventListener("pointerleave",()=>{tip.hidden=true});
+  document.querySelectorAll("#r2seg button").forEach(b=>b.addEventListener("click",()=>{g=b.dataset.g;
+    document.querySelectorAll("#r2seg button").forEach(o=>o.setAttribute("aria-pressed",o===b?"true":"false"));draw();table()}));
+  new ResizeObserver(draw).observe(fig);table();draw();
+}
+  document.getElementById("capbars").innerHTML=C.map(([g,rows])=>`<h4>${g}</h4>`+rows.map(([n,a,b,c])=>`<div class="bar"><span>${n}</span><span class="tr"><span class="fl" style="width:${(100*(b-a)/mx).toFixed(1)}%;background:${c}"></span></span><span class="v">+${(b-a).toFixed(3)}</span></div>`).join("")).join("");
+}
+</script>
+
+</body></html>

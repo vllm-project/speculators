@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Two Waves Deck</title>
+<meta name="claude:search" content="A click-through slide deck that tells the story of the EAGLE3 dynamic-LoRA generator experiments as a chain of eight questions, from domain-routing collapse to the encoder starvation diagnosis, with animated charts. Click, tap or press the arrow keys to advance; every slide's elements animate in on one click. Dark serif presentation.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,800&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* VOICE work: a talk deck for people who know the project
+   IDEA a chain: eight linked questions, each answer forging the next link; the chain rail on every slide shows where we are
+   PICTURE one animated figure per slide (bars that grow, lines that draw, a scatter that lands)
+   COLOUR black ground (series identity), ink #f4f1ea, long-data #9aa7b8, own-past #ff4fa0, TTS #7dff5a, generator #2de2ff, borrowed #ffd23f, short-data #b98cff
+   TYPE Fraunces display + Source Serif 4 text, JetBrains Mono for numbers
+   LAYOUT fixed 1280×720 stage scaled to the window; title top-left, figure right or below, bridge line at the bottom */
+:root{color-scheme:dark;--bg:#000;--plate:#0c0c0f;--line:#25252b;--dim:#8d8d97;--ink:#f4f1ea;--soft:#cfccc5;
+  --long:#9aa7b8;--own:#ff4fa0;--tts:#7dff5a;--gen:#2de2ff;--bor:#ffd23f;--short:#b98cff;--no:#ff5a6e;
+  --f-d:"Fraunces",Georgia,serif;--f-b:"Source Serif 4",Georgia,serif;--f-m:"JetBrains Mono",ui-monospace,Menlo,monospace}
+html,body{height:100%;margin:0;background:var(--bg);overflow:hidden}
+*{box-sizing:border-box;min-width:0}
+body{color:var(--ink);font-family:var(--f-b);cursor:pointer;-webkit-user-select:none;user-select:none}
+.stage{position:absolute;left:50%;top:50%;width:1280px;height:720px;transform-origin:0 0}
+.slide{position:absolute;inset:0;padding:56px 72px 64px;opacity:0;visibility:hidden;transition:opacity .35s,visibility 0s .35s}
+.slide.cur{opacity:1;visibility:visible;transition:opacity .35s}
+.a{opacity:0;transform:translateY(16px);transition:opacity .6s ease,transform .6s ease;transition-delay:calc(var(--i,0)*.16s)}
+.on .a{opacity:1;transform:none}
+h1{font-family:var(--f-d);font-weight:800;font-size:76px;line-height:1.02;letter-spacing:-.02em;margin:0}
+h2{font-family:var(--f-d);font-weight:600;font-size:44px;line-height:1.08;letter-spacing:-.01em;margin:0;max-width:1000px}
+.kick{font-family:var(--f-m);font-size:15px;color:var(--dim);margin-bottom:14px}
+.kick .w{font-weight:400;color:var(--soft);margin-left:16px}
+.ans{font-size:25px;color:var(--soft);margin-top:16px;max-width:1040px;line-height:1.4}
+.ans b{color:var(--ink)}
+.bridge{position:absolute;left:72px;right:72px;bottom:56px;font-family:var(--f-d);font-size:24px;color:var(--ink);border-top:1px solid var(--line);padding-top:16px}
+.bridge span{color:var(--dim);font-family:var(--f-m);font-size:15px;margin-right:12px}
+.rail{position:absolute;top:22px;right:72px;display:flex;gap:6px;align-items:center}
+.rail i{display:block;width:30px;height:6px;border-radius:3px;background:#26262c}
+.rail i.done{background:#5a5a66}.rail i.now{background:var(--ink)}
+.num{position:absolute;bottom:20px;right:72px;font-family:var(--f-m);font-size:13px;color:var(--dim)}
+.hint{position:absolute;bottom:20px;left:72px;font-family:var(--f-m);font-size:13px;color:var(--dim)}
+.row{display:grid;gap:36px;margin-top:34px}
+.big{font-family:var(--f-m);font-weight:600;font-size:56px;line-height:1}
+.lab{font-size:19px;color:var(--soft);margin-top:8px;line-height:1.35}
+.card{background:var(--plate);border:1px solid var(--line);border-radius:14px;padding:22px 24px}
+.hb{display:flex;flex-direction:column;gap:14px}
+.hb .r{display:grid;grid-template-columns:330px 1fr 100px;gap:18px;align-items:center;font-size:20px}
+.hb .r .l{color:var(--soft)}
+.hb .t{position:relative;height:26px}
+.hb .z{position:absolute;top:-6px;bottom:-6px;width:2px;background:#5a5a66}
+.hb .f{position:absolute;top:0;bottom:0;border-radius:4px;width:0;transition:width .9s cubic-bezier(.2,.7,.2,1),left .9s cubic-bezier(.2,.7,.2,1);transition-delay:calc(var(--i,0)*.16s)}
+.hb .v{font-family:var(--f-m);font-size:19px;text-align:right}
+svg text{font-family:var(--f-m)}
+.draw{stroke-dasharray:1;stroke-dashoffset:1;transition:stroke-dashoffset 1.4s ease;transition-delay:calc(var(--i,0)*.16s)}
+.on .draw{stroke-dashoffset:0}
+.pop{opacity:0;transform-box:fill-box;transform-origin:center;transform:scale(.2);transition:opacity .5s,transform .5s cubic-bezier(.3,1.6,.5,1);transition-delay:calc(var(--i,0)*.16s)}
+.on .pop{opacity:1;transform:none}
+.chain{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:40px}
+.chain .c{border:1px solid var(--line);border-radius:12px;padding:14px 16px;background:var(--plate)}
+.chain .c b{font-family:var(--f-m);font-size:14px;color:var(--dim);display:block}
+.chain .c span{font-family:var(--f-d);font-size:21px;line-height:1.2;display:block;margin-top:4px}
+.strip{display:flex;height:64px;border-radius:8px;overflow:hidden;margin-top:26px}
+.strip div{width:0;transition:width 1s ease;transition-delay:calc(var(--i,0)*.16s)}
+.legend{display:flex;gap:28px;font-family:var(--f-m);font-size:17px;color:var(--soft);margin-top:16px}
+.legend i{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:8px;vertical-align:-1px}
+.small{font-size:17px;color:var(--dim);margin-top:14px;line-height:1.4}
+.bk{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:30px}
+.bk .card h3{font-family:var(--f-d);font-size:23px;margin:0 0 8px}
+.bk .card p{font-size:18px;color:var(--soft);margin:0;line-height:1.4}
+.bk .card .n{font-family:var(--f-m);font-size:15px;color:var(--ink);margin-top:10px}
+@media(prefers-reduced-motion:reduce){.a,.hb .f,.draw,.pop,.strip div,.slide{transition:none!important}}
+</style>
+
+</head>
+<body>
+<div class="stage" id="stage">
+
+<!-- 0 · title -->
+<section class="slide" data-step="0">
+  <div class="kick a">EAGLE3 on Qwen3-8B · dynamic LoRA generators</div>
+  <h1 class="a">What Two Waves<br>Taught Us</h1>
+  <p class="ans a">Eight questions, each answer leading to the next.</p>
+  <div class="chain">
+    <div class="c a"><b>1</b><span>Our generators route by domain</span></div>
+    <div class="c a"><b>2</b><span>Gain exists, late, from the answer itself</span></div>
+    <div class="c a"><b>3</b><span>Long answers drift; long data fixes it</span></div>
+    <div class="c a"><b>4</b><span>About +0.06 τ per answer is left</span></div>
+    <div class="c a"><b>5</b><span>Capacity is not the problem</span></div>
+    <div class="c a"><b>6</b><span>The gain is private to each answer</span></div>
+    <div class="c a"><b>7</b><span>A better reader does not know what is needed</span></div>
+    <div class="c a"><b>8</b><span>The encoder never gets the signal</span></div>
+  </div>
+</section>
+
+<!-- 1 · problem -->
+<section class="slide" data-step="1">
+  <div class="kick a">1 · The problem<b class="w">measured up to 23 Nov</b></div>
+  <h2 class="a">Our generators write one adapter per domain</h2>
+  <p class="ans a">A generator reads the prompt and writes a LoRA for the drafter. In practice it learns <b>which domain</b> the prompt is in, and little else, on EAGLE3 and on DFlash.</p>
+  <div class="row" style="grid-template-columns:repeat(3,1fr)">
+    <div class="card a"><div class="big" style="color:var(--gen)">+0.041</div><div class="lab">τ over one static LoRA: the best generator's whole gain</div></div>
+    <div class="card a"><div class="big" style="color:var(--no)">≈ 30×</div><div class="lab">swapping in another domain's prompt costs ~30× more than another prompt of the same domain</div></div>
+    <div class="card a"><div class="big" style="color:var(--short)">≈ 1 %</div><div class="lab">of the loss drop goes through the encoder that reads the prompt</div></div>
+  </div>
+  <div class="bridge a"><span>so we asked</span>Is there anything beyond domain routing to learn at all?</div>
+</section>
+
+<!-- 2 · headroom -->
+<section class="slide" data-step="2">
+  <div class="kick a">2 · Headroom on short answers<b class="w">measured 30 Nov</b></div>
+  <h2 class="a">There is gain beyond domain, but late in the answer, and only from the answer itself</h2>
+  <p class="ans a">We fitted a LoRA on each answer's own earlier tokens (the <b>own-past LoRA</b>) and scored it on what came next. τ gain over the domain LoRAs on the 40 longest short answers:</p>
+  <div class="hb a" id="b2" style="margin-top:30px"></div>
+  <div class="bridge a"><span>so we asked</span>What happens on long answers, where TTS reports its big gains?</div>
+</section>
+
+<!-- 3 · drift -->
+<section class="slide" data-step="3">
+  <div class="kick a">3 · Long thinking answers<b class="w">chart: 1 Dec · +0.17 and +0.68: 8 Dec</b></div>
+  <h2 class="a">Long answers drift, and one LoRA trained on long data fixes most of it</h2>
+  <div style="display:grid;grid-template-columns:1fr 300px;gap:36px;margin-top:24px">
+    <svg viewBox="0 0 760 380" class="a" id="s3" style="width:100%;height:auto"></svg>
+    <div>
+      <div class="card a"><div class="big" style="color:var(--long)">+0.17</div><div class="lab">τ over the short-data LoRA on 577 long answers</div></div>
+      <div class="card a" style="margin-top:18px"><div class="big" style="color:var(--long)">+0.68</div><div class="lab">at 16K tokens: the gap keeps growing with position</div></div>
+    </div>
+  </div>
+  <div class="bridge a"><span>so we asked</span>Once we have this LoRA, what is left for a per-answer adapter?</div>
+</section>
+
+<!-- 4 · what's left -->
+<section class="slide" data-step="4">
+  <div class="kick a">4 · What is left<b class="w">8K and 12K bars: 2 Dec · +0.059: 8 Dec</b></div>
+  <h2 class="a">About +0.06 to +0.09 τ per answer is left, and TTS captures most of it</h2>
+  <p class="ans a">Gain over the long-data LoRA, deep in long answers:</p>
+  <div class="hb a" id="b4" style="margin-top:28px"></div>
+  <p class="small a">TTS takes gradient steps on the drafter while it generates; it reaches 60–90 % of the own-past LoRA. On the 600-answer benchmark the own-past LoRA averages +0.059 [+0.050, +0.068].</p>
+  <div class="bridge a"><span>so we asked</span>Can a generator capture it without gradient steps?</div>
+</section>
+
+<!-- 5 · not capacity -->
+<section class="slide" data-step="5">
+  <div class="kick a">5 · Not capacity<b class="w">core only: 30 Nov · with the rank-16 pair and the generator test: 2 Dec</b></div>
+  <h2 class="a">Not yet, and capacity is not the reason</h2>
+  <div style="display:grid;grid-template-columns:1.25fr 1fr;gap:40px;margin-top:26px">
+    <div>
+      <p class="ans a" style="margin-top:0;font-size:22px">Memorising 64 answers: τ gain on the answers themselves.</p>
+      <div class="hb a" id="b5" style="margin-top:22px"></div>
+      <p class="small a">With only a 32×32 core the writer could not even store 64 adapters. A rank-16 dynamic pair fixed that.</p>
+    </div>
+    <div class="card a" style="align-self:start;margin-top:8px">
+      <div class="lab" style="margin-top:0">Yet on held-out long answers, generator reading the prompt minus a blind generator reading nothing:</div>
+      <div class="big" style="color:var(--no);margin-top:16px;font-size:46px">−0.004 to +0.006</div>
+      <div class="lab">and the same extra training with no input does 0.018–0.027 better</div>
+    </div>
+  </div>
+  <div class="bridge a"><span>so we asked</span>Is the per-answer gain reachable more cheaply: by routing, or by borrowing?</div>
+</section>
+
+<!-- 6 · private -->
+<section class="slide" data-step="6">
+  <div class="kick a">6 · Private to each answer<b class="w">measured 8 Dec</b></div>
+  <h2 class="a">Routing and borrowing give nothing: the gain belongs to each answer</h2>
+  <p class="ans a">τ gain over the long-data LoRA on the same 301 windows of 90 answers:</p>
+  <div class="hb a" id="b6" style="margin-top:24px"></div>
+  <div class="bridge a"><span>so we asked</span>Maybe the generator reads the wrong thing. Does a better reader help?</div>
+</section>
+
+<!-- 7 · reader -->
+<section class="slide" data-step="7">
+  <div class="kick a">7 · The reader<b class="w">measured 8 Dec</b></div>
+  <h2 class="a">A better reader tells answers apart, but not what they need</h2>
+  <div style="display:grid;grid-template-columns:1fr 330px;gap:36px;margin-top:22px">
+    <svg viewBox="0 0 700 400" class="a" id="s7" style="width:100%;height:auto"></svg>
+    <div>
+      <div class="card a"><div class="big" style="color:var(--gen);font-size:44px">0.83–1.0</div><div class="lab">UltraBERT windows find their own answer (last token 0.05–0.09)</div></div>
+      <div class="card a" style="margin-top:18px"><div class="big" style="color:var(--short);font-size:44px">0.60 vs 0.42</div><div class="lab">yet the last token matches the own-past LoRAs better (CKA)</div></div>
+    </div>
+  </div>
+  <div class="bridge a"><span>so we asked</span>Then where does the learning go?</div>
+</section>
+
+<!-- 8 · diagnosis -->
+<section class="slide" data-step="8">
+  <div class="kick a">8 · Diagnosis<b class="w">learning share: 8 Dec · collapse fixes: 2 Dec</b></div>
+  <h2 class="a">The encoder never gets the signal</h2>
+  <p class="ans a">Share of the training-loss drop by component in the generator run:</p>
+  <div class="strip" id="st8"></div>
+  <div class="legend a"><span><i style="background:var(--long)"></i>output head 88–92 %</span><span><i style="background:#4a4a55"></i>other writer parts</span><span><i style="background:var(--gen)"></i>encoder 0.4–2 %</span><span><i style="background:var(--own)"></i>condition ≤ 0.2 %</span></div>
+  <div class="row" style="grid-template-columns:1fr 1fr;margin-top:30px">
+    <div class="card a"><div class="lab" style="margin-top:0">Four collapse fixes (frozen static path, extra reader steps, spread-out condition, beat-the-domain-mean loss)</div><div class="big" style="font-size:40px;margin-top:12px;color:var(--no)">≤ 0.003 τ</div><div class="lab">own adapter vs its domain's average: still domain routing</div></div>
+    <div class="card a"><div class="lab" style="margin-top:0">The head learns the adapter every answer shares; the gradient that reaches the encoder carries almost nothing answer-specific.</div><div class="lab" style="color:var(--ink);margin-top:14px">The bottleneck is how the generator learns, not what it can hold.</div></div>
+  </div>
+</section>
+
+<!-- 9 · next -->
+<section class="slide" data-step="9">
+  <div class="kick a">Next<b class="w">proposals, not results</b></div>
+  <h2 class="a">Make the shortcut impossible, and send answer-specific signal to the encoder</h2>
+  <div class="row" style="grid-template-columns:1fr 1fr;margin-top:30px">
+    <div class="card a">
+      <div style="font-family:var(--f-d);font-size:28px">Centering</div>
+      <svg viewBox="0 0 480 150" style="width:100%;height:auto;margin-top:12px" id="s9a"></svg>
+      <div class="lab">Subtract the batch mean from the reader's output and rescale. A generic adapter can no longer pass through the dynamic path; it stays in the static LoRA. A ZeroKV agent fixed the same collapse this way.</div>
+    </div>
+    <div class="card a">
+      <div style="font-family:var(--f-d);font-size:28px">RL against the own-past LoRAs</div>
+      <svg viewBox="0 0 480 150" style="width:100%;height:auto;margin-top:12px" id="s9b"></svg>
+      <div class="lab">Sample several adapters per answer, reward real acceptance on the next window, compare samples of the same answer. Shared gains cancel; only answer-specific signal reaches the encoder. The own-past LoRA is the warm start and the bar to beat.</div>
+    </div>
+  </div>
+</section>
+
+<!-- 10 · backup -->
+<section class="slide" data-step="10">
+  <div class="kick a">Backup<b class="w">same-window LoRA and noise floor: 30 Nov · mix LoRA: 2 Dec</b></div>
+  <h2 class="a">Also measured</h2>
+  <div class="bk">
+    <div class="card a"><h3>Same-window LoRA memorises</h3><p>Fitted on the scored tokens themselves: huge gain there, a loss on the next 512. Not a ceiling.</p><div class="n">own window +0.56 to +1.03 · next −0.08 to −0.16</div></div>
+    <div class="card a"><h3>Noise floor from the old LoRA bank</h3><p>Same-domain LoRAs from different subsets agree far more than across domains.</p><div class="n">domain 61–68 % of variance · cosine 0.64–0.69 vs 0.15–0.19</div></div>
+    <div class="card a"><h3>Long data costs short answers a little</h3><p>A long + short mix LoRA avoids it, at some cost on long answers.</p><div class="n">long-data −0.027 · mix −0.004 on short answers</div></div>
+    <div class="card a"><h3>Evidence limits</h3><p>One seed per arm. τ is teacher-forced, not measured in serving. EAGLE3 drafts 3 tokens per round.</p><div class="n">long data: the DFlash team's thinking release</div></div>
+  </div>
+</section>
+
+</div>
+<div class="hint" id="hint">click or → to advance · click the left edge or ← to go back</div>
+
+<script>
+{
+  const stage=document.getElementById("stage"),slides=[...stage.querySelectorAll(".slide")],N=slides.length;
+  const C={long:"#9aa7b8",own:"#ff4fa0",tts:"#7dff5a",gen:"#2de2ff",bor:"#ffd23f",short:"#b98cff",no:"#ff5a6e",dim:"#8d8d97"};
+  const fmt=v=>(v>0?"+":v<0?"−":"")+Math.abs(v).toFixed(3);
+
+  function hbars(id,rows,lo,hi,valfmt){
+    const el=document.getElementById(id),X=v=>(v-lo)/(hi-lo)*100;
+    el.innerHTML=rows.map(r=>`<div class="r"><span class="l">${r[0]}</span><span class="t"><span class="z" style="left:${X(0)}%"></span><span class="f" data-l="${Math.min(X(0),X(r[1]))}" data-w="${Math.max(Math.abs(X(r[1])-X(0)),.5)}" style="left:${X(0)}%;background:${r[2]}"></span></span><span class="v" style="color:${r[2]}">${(valfmt||fmt)(r[1])}</span></div>`).join("");
+  }
+  hbars("b2",[["Prompt-reading generator, at the start",.016,C.gen],["Own-past LoRA, 512 tokens in",-.025,C.own],["Own-past LoRA, 1K tokens in",.003,C.own],["Own-past LoRA, 2K tokens in",.045,C.own],["Own-past LoRA, 3K tokens in",.034,C.own]],-.035,.06);
+  hbars("b4",[["Own-past LoRA at 8K",.082,C.own],["TTS at 8K",.065,C.tts],["Own-past LoRA at 12K",.093,C.own],["TTS at 12K",.085,C.tts]],0,.1);
+  hbars("b5",[["One shared LoRA",.420,C.long],["Generator, 32×32 core",.157,C.gen],["Generator, + rank-16 pair",.955,C.gen]],0,1.05,v=>"+"+v.toFixed(2));
+  hbars("b6",[["Own-past LoRA",.059,C.own],["Domain × phase LoRAs (16)",-.002,C.long],["Domain LoRAs (4)",-.016,C.long],["Borrowed · most similar (UltraBERT)",-.026,C.bor],["Borrowed · random answer",-.028,C.dim],["Borrowed · most similar (last token)",-.033,C.bor]],-.045,.07);
+
+  { // slide 3: gain over short-data LoRA by position
+    const s=document.getElementById("s3"),T=["0","1K","2K","4K","8K","12K"],m={l:60,r:130,t:20,b:40},W=760,H=380,lo=-.22,hi=.42;
+    const x=i=>m.l+(W-m.l-m.r)*i/5,y=v=>m.t+(H-m.t-m.b)*(hi-v)/(hi-lo);
+    const S=[["Long-data LoRA",C.long,[.078,.087,.102,.125,.224,.366]],["Domain LoRAs",C.bor,[.006,.002,.002,-.002,-.011,-.007]],["No adapter",C.short,[-.072,-.073,-.067,-.120,-.161,-.184]]];
+    let h="";[-.2,0,.2,.4].forEach(v=>{h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(v)}" y2="${y(v)}" stroke="${v===0?"#5a5a66":"#1d1d22"}"/><text x="${m.l-10}" y="${y(v)+5}" text-anchor="end" fill="#8d8d97" font-size="15">${v>0?"+":""}${v.toFixed(1)}</text>`});
+    T.forEach((t,i)=>{h+=`<text x="${x(i)}" y="${H-12}" text-anchor="middle" fill="#8d8d97" font-size="15">${t}</text>`});
+    h+=`<text x="${m.l}" y="${m.t-4}" fill="#8d8d97" font-size="14">τ gain over the short-data LoRA, by position in the answer (48 answers)</text>`;
+    S.forEach((sr,j)=>{const d=sr[2].map((v,i)=>(i?"L":"M")+x(i)+" "+y(v)).join("");h+=`<path class="draw" style="--i:${3+j}" pathLength="1" d="${d}" fill="none" stroke="${sr[1]}" stroke-width="4"/>`;
+      sr[2].forEach((v,i)=>{h+=`<circle class="pop" style="--i:${4+j+i*.3}" cx="${x(i)}" cy="${y(v)}" r="5.5" fill="${sr[1]}"/>`});
+      h+=`<text class="pop" style="--i:${6+j}" x="${x(5)+12}" y="${y(sr[2][5])+5}" fill="${sr[1]}" font-size="15">${sr[0]}</text>`});
+    s.innerHTML=h;
+  }
+  { // slide 7: scatter
+    const s=document.getElementById("s7"),m={l:66,r:30,t:24,b:56},W=700,H=400,x=v=>m.l+(W-m.l-m.r)*v,y=v=>m.t+(H-m.t-m.b)*(.7-v)/(.4);
+    let h="";[0,.5,1].forEach(v=>{h+=`<line x1="${x(v)}" x2="${x(v)}" y1="${m.t}" y2="${H-m.b}" stroke="#1d1d22"/><text x="${x(v)}" y="${H-m.b+22}" text-anchor="middle" fill="#8d8d97" font-size="15">${v}</text>`});
+    [.3,.5,.7].forEach(v=>{h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${y(v)}" y2="${y(v)}" stroke="#1d1d22"/><text x="${m.l-10}" y="${y(v)+5}" text-anchor="end" fill="#8d8d97" font-size="15">${v.toFixed(1)}</text>`});
+    h+=`<text x="${(m.l+W-m.r)/2}" y="${H-6}" text-anchor="middle" fill="#8d8d97" font-size="15">identifies its own answer →</text>`;
+    h+=`<text x="18" y="${(m.t+H-m.b)/2}" text-anchor="middle" fill="#8d8d97" font-size="15" transform="rotate(-90 18 ${(m.t+H-m.b)/2})">matches own-past LoRAs →</text>`;
+    const P=[[.094,.602,C.short,"last token",1],[.829,.409,C.gen,"UltraBERT 512",0],[.984,.416,C.gen,"1,024",0],[.999,.425,C.gen,"2,048",0]];
+    P.forEach((p,i)=>{h+=`<circle class="pop" style="--i:${3+i}" cx="${x(p[0])}" cy="${y(p[1])}" r="11" fill="${p[2]}" stroke="#000" stroke-width="2"/>`});
+    h+=`<text class="pop" style="--i:4" x="${x(.094)+20}" y="${y(.602)+6}" fill="${C.short}" font-size="17">last token</text>`;
+    h+=`<text class="pop" style="--i:7" x="${x(.92)}" y="${y(.46)}" text-anchor="middle" fill="${C.gen}" font-size="17">UltraBERT windows</text>`;
+    s.innerHTML=h;
+  }
+  { // slide 8 strip
+    const L=[[90,C.long],[8.6,"#4a4a55"],[1.2,C.gen],[.2,C.own]];
+    document.getElementById("st8").innerHTML=L.map((l,i)=>`<div data-w="${l[0]}" style="--i:${3+i};background:${l[1]};min-width:${l[0]<1?4:0}px"></div>`).join("");
+  }
+  { // slide 9 diagrams
+    const a=document.getElementById("s9a");let h="";const ys=[30,60,90,120],xs=[60,90,75,105];
+    ys.forEach((yy,i)=>{h+=`<circle class="pop" style="--i:${3+i*.4}" cx="${xs[i]+30}" cy="${yy}" r="9" fill="${C.gen}"/>`});
+    h+=`<text class="pop" style="--i:5" x="200" y="80" fill="#8d8d97" font-size="16" text-anchor="middle">− batch mean</text><path class="draw" style="--i:5" pathLength="1" d="M160 90 L240 90" stroke="#8d8d97" stroke-width="2"/>`;
+    [-45,-15,15,45].forEach((dx,i)=>{h+=`<circle class="pop" style="--i:${6+i*.4}" cx="${360+dx}" cy="${75+[-30,25,-10,15][i]}" r="9" fill="${C.gen}"/>`});
+    h+=`<line class="pop" style="--i:6" x1="360" x2="360" y1="20" y2="135" stroke="#5a5a66" stroke-dasharray="4 4"/><text class="pop" style="--i:8" x="360" y="148" fill="#8d8d97" font-size="14" text-anchor="middle">only differences remain</text>`;
+    a.innerHTML=h;
+    const b=document.getElementById("s9b");h="";
+    [0,1,2,3].forEach(i=>{const r=[.6,.2,.9,.4][i];h+=`<rect class="pop" style="--i:${3+i*.4}" x="${40+i*60}" y="${120-r*90}" width="40" height="${r*90}" rx="4" fill="${r>.5?C.tts:C.no}"/>`});
+    h+=`<line class="pop" style="--i:5" x1="30" x2="290" y1="${120-.525*90}" y2="${120-.525*90}" stroke="#f4f1ea" stroke-dasharray="5 4"/><text class="pop" style="--i:5" x="300" y="${126-.525*90}" fill="#f4f1ea" font-size="14">mean of this answer's samples</text>`;
+    h+=`<text class="pop" style="--i:7" x="300" y="${126-.9*90+24}" fill="${C.tts}" font-size="14">above: reinforce</text><text class="pop" style="--i:7" x="300" y="128" fill="${C.no}" font-size="14">below: discourage</text>`;
+    b.innerHTML=h;
+  }
+
+  // per-slide numbering of animated children
+  slides.forEach(sl=>{[...sl.querySelectorAll(".a")].forEach((e,i)=>e.style.setProperty("--i",i))});
+
+  let cur=-1;
+  function enter(sl){sl.querySelectorAll(".hb .f").forEach((f,i)=>{f.style.setProperty("--i",3+i*.5);f.style.left=f.dataset.l+"%";f.style.width=f.dataset.w+"%"});
+    sl.querySelectorAll(".strip div").forEach(d=>{d.style.width=d.dataset.w+"%"})}
+  function leave(sl){sl.classList.remove("on");sl.querySelectorAll(".hb .f").forEach(f=>{f.style.width="0";f.style.left=f.parentNode.querySelector(".z").style.left});sl.querySelectorAll(".strip div").forEach(d=>{d.style.width="0"})}
+  const rails=[];
+  slides.forEach((sl,k)=>{const st=+sl.dataset.step;if(st>=1&&st<=8){const r=document.createElement("div");r.className="rail";r.innerHTML=Array.from({length:8},(_,j)=>`<i class="${j+1<st?"done":j+1===st?"now":""}"></i>`).join("");sl.appendChild(r)}
+    const n=document.createElement("div");n.className="num";n.textContent=(k+1)+" / "+N;sl.appendChild(n)});
+  function go(k){k=Math.max(0,Math.min(N-1,k));if(k===cur)return;if(cur>=0){slides[cur].classList.remove("cur");leave(slides[cur])}
+    cur=k;const sl=slides[k];sl.classList.add("cur");void sl.offsetWidth;requestAnimationFrame(()=>{sl.classList.add("on");enter(sl)});
+    try{history.replaceState(null,"","#s"+(k+1))}catch(e){}}
+  function fit(){const s=Math.min(innerWidth/1280,innerHeight/720);stage.style.transform=`translate(${-640*s}px,${-360*s}px) scale(${s})`}
+  addEventListener("resize",fit);fit();
+  addEventListener("keydown",e=>{if(["ArrowRight","PageDown"," ","Enter"].includes(e.key)){e.preventDefault();go(cur+1)}else if(["ArrowLeft","PageUp","Backspace"].includes(e.key)){e.preventDefault();go(cur-1)}else if(e.key==="Home")go(0);else if(e.key==="End")go(N-1)});
+  addEventListener("click",e=>{if(e.clientX<innerWidth*.18)go(cur-1);else go(cur+1)});
+  const m0=/^#s(\d+)$/.exec(location.hash);go(m0?(+m0[1]-1):0);
+  addEventListener("hashchange",()=>{const m=/^#s(\d+)$/.exec(location.hash);if(m)go(+m[1]-1)});
+}
+</script>
+
+</body>
+</html>
