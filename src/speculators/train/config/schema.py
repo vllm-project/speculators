@@ -383,6 +383,13 @@ class OptimizerArgs(_Group):
         default="match_rms_adamw",
         description="Muon LR adjustment. 'match_rms_adamw' matches AdamW's update RMS.",
     )
+    muon_fsdp_whole_matrix: bool = Field(
+        default=False,
+        description="With FSDP sharding, gather each Muon matrix on one GPU, run "
+        "Newton-Schulz on it there and scatter the result back, instead of running "
+        "Newton-Schulz on the shards: the update Muon computes on whole matrices, as "
+        "with DDP. No effect unless fsdp_shard is set.",
+    )
 
 
 class SchedulerArgs(_Group):
