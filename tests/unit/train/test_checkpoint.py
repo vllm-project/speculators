@@ -87,7 +87,7 @@ def test_run_training_updates_checkpoint_best_among_saved_checkpoints_save_best_
     def fake_val_epoch(epoch: int):
         return {"loss_epoch": val_losses[epoch]}
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int, **_kwargs):
         saved_epochs.append(epoch)
         (tmp_path / str(epoch)).mkdir(exist_ok=True)
 
@@ -148,7 +148,7 @@ def test_save_best_flag_changes_checkpoint_behavior(
     trainer.train_epoch = lambda _epoch: None
     trainer.val_epoch = lambda epoch: {"loss_epoch": val_losses[epoch]}
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int, **_kwargs):
         saved_epochs.append(epoch)
         (case_dir / str(epoch)).mkdir(exist_ok=True)
 
@@ -188,7 +188,7 @@ def test_checkpoint_freq_flag_controls_saves(
     trainer.train_epoch = lambda _epoch: None
     trainer.val_epoch = lambda epoch: {"loss_epoch": val_losses[epoch]}
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int, **_kwargs):
         saved_epochs.append(epoch)
         (tmp_path / str(epoch)).mkdir(exist_ok=True)
 
@@ -271,7 +271,7 @@ def test_graceful_shutdown_saves_interrupted_checkpoint(
     def fake_val_epoch(epoch: int):
         return {"loss_epoch": 0.5}
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int | str):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int | str, **_kwargs):
         saved_labels.append(epoch)
         (tmp_path / str(epoch)).mkdir(exist_ok=True)
 
@@ -297,7 +297,7 @@ def test_save_best_persists_training_state_for_resume(
     trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=1, save_best=True)
     trainer.global_step = 12
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int, **_kwargs):
         (tmp_path / str(epoch)).mkdir(exist_ok=True)
 
     monkeypatch.setattr(
@@ -320,3 +320,99 @@ def test_save_best_persists_training_state_for_resume(
     assert resume.global_step == 12
     assert resume.current_epoch == 1
     assert resume._resume_local_step == 0
+
+
+# --- atomic save / crash safety (#1541) ---
+
+
+def test_interrupted_resave_keeps_previous_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    epoch_dir = tmp_path / "0"
+    epoch_dir.mkdir()
+    (epoch_dir / "model.safetensors").write_bytes(b"old-weights")
+    trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=1, save_best=False)
+
+    def interrupted_save(_model, _opt, epoch, dest=None):
+        (Path(dest) / "model.safetensors").write_bytes(b"new-weights")
+        raise RuntimeError("injected interruption")
+
+    monkeypatch.setattr(trainer.checkpointer, "save_checkpoint", interrupted_save)
+    with pytest.raises(RuntimeError, match="injected interruption"):
+        trainer.maybe_save_checkpoint(0, local_step=20)
+
+    # The live epoch directory was never touched and no staging dir remains.
+    assert (epoch_dir / "model.safetensors").read_bytes() == b"old-weights"
+    assert not (tmp_path / ".staging-0").exists()
+    assert SingleGPUCheckpointer(str(tmp_path)).previous_epoch == 0
+
+
+def test_recover_restores_checkpoint_when_promote_is_interrupted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    epoch_dir = tmp_path / "0"
+    epoch_dir.mkdir()
+    (epoch_dir / "model.safetensors").write_bytes(b"old-weights")
+    trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=1, save_best=False)
+
+    def staged_save(_model, _opt, epoch, dest=None):
+        (Path(dest) / "model.safetensors").write_bytes(b"new-weights")
+
+    monkeypatch.setattr(trainer.checkpointer, "save_checkpoint", staged_save)
+
+    real_replace = os.replace
+    calls = 0
+
+    def flaky_replace(source, destination):
+        nonlocal calls
+        calls += 1
+        real_replace(source, destination)
+        if calls == 1:
+            # Crash after <epoch> was moved to .previous-<epoch>, before the
+            # staging directory was promoted.
+            raise RuntimeError("injected power loss")
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    with pytest.raises(RuntimeError, match="injected power loss"):
+        trainer.maybe_save_checkpoint(0, local_step=20)
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    assert not epoch_dir.exists()
+    assert (tmp_path / ".previous-0").is_dir()
+
+    # A fresh checkpointer restores the last complete checkpoint.
+    checkpointer = SingleGPUCheckpointer(str(tmp_path))
+    assert checkpointer.previous_epoch == 0
+    assert (epoch_dir / "model.safetensors").read_bytes() == b"old-weights"
+    assert not (tmp_path / ".previous-0").exists()
+
+
+def test_recover_removes_incomplete_staging_directory(tmp_path: Path):
+    staging = tmp_path / ".staging-5"
+    staging.mkdir()
+    (staging / "model.safetensors").write_bytes(b"partial")
+
+    checkpointer = SingleGPUCheckpointer(str(tmp_path))
+
+    assert checkpointer.previous_epoch == -1
+    assert not staging.exists()
+
+
+def test_successful_resave_replaces_epoch_and_removes_previous(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    epoch_dir = tmp_path / "0"
+    epoch_dir.mkdir()
+    (epoch_dir / "model.safetensors").write_bytes(b"old-weights")
+    trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=1, save_best=False)
+
+    def staged_save(_model, _opt, epoch, dest=None):
+        (Path(dest) / "model.safetensors").write_bytes(b"new-weights")
+
+    monkeypatch.setattr(trainer.checkpointer, "save_checkpoint", staged_save)
+    trainer.maybe_save_checkpoint(0, local_step=5)
+
+    assert (epoch_dir / "model.safetensors").read_bytes() == b"new-weights"
+    assert (epoch_dir / "training_state.json").exists()
+    assert not (tmp_path / ".staging-0").exists()
+    assert not (tmp_path / ".previous-0").exists()
