@@ -102,7 +102,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             ),
             "dpace_alpha": kwargs.get("dpace_alpha", 0.5),
             "selector_loss_alpha": kwargs.get("selector_loss_alpha", 1.0),
-            "selector_miss_policy": kwargs.get("selector_miss_policy", "replace"),
+            "selector_miss_policy": kwargs.get("selector_miss_policy", "strict"),
         }
         return dict(shared), dict(shared)
 
@@ -121,7 +121,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         selector_loss_alpha: float = 1.0,
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
-        selector_miss_policy: str = "replace",
+        selector_miss_policy: str = "strict",
         **kwargs,
     ):
         return super().forward(
@@ -152,7 +152,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         layout,
         input_ids,
         _document_ids,
-        selector_miss_policy="replace",
+        selector_miss_policy="strict",
         **_kwargs,
     ):
         unary_logits = logits
@@ -197,7 +197,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         per_position_loss_weight: str,
         dpace_alpha: float,
         selector_loss_alpha=1.0,
-        selector_miss_policy="replace",
+        selector_miss_policy="strict",
         **_kwargs,
     ):
         return compute_metrics(

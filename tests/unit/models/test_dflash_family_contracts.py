@@ -1,8 +1,9 @@
 """Numerical contracts recorded before the DFlash backbone extraction.
 
-To regenerate, run this file with --record using speculators from reference
-revision 988ed16b1f91315942049da3093d88dba70c45d9 on PYTHONPATH. Never regenerate
-the fixture from the implementation under test to accommodate a refactor.
+To regenerate, run this file twice with the corresponding speculators revision
+on PYTHONPATH. Use --record with REFERENCE_REVISION, then --record-dflash2
+with DFLASH2_REFERENCE_REVISION for the strict selector baseline. Never record
+from the implementation under test to accommodate a refactor.
 """
 
 import hashlib
@@ -26,6 +27,7 @@ from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.train.optimizers import split_named_params_for_muon
 
 REFERENCE_REVISION = "988ed16b1f91315942049da3093d88dba70c45d9"
+DFLASH2_REFERENCE_REVISION = "8a9419830726544bba2415a32fc4461d6f720efb"
 REFERENCE_PATH = Path(__file__).parent / "data" / "dflash_family_reference.json"
 TOTAL_SEQ_LEN = 24
 GRADIENT_ACCUMULATION_STEPS = 2
@@ -129,7 +131,9 @@ def summarize(tensor):
     return {"probe": values[:8].tolist(), "norm": values.norm().item()}
 
 
-def contract_report(recipe, sample_from_anchor, model=None, *, record_legacy=False):
+def contract_report(
+    recipe, sample_from_anchor, model=None, *, record_legacy=False, **recipe_kwargs
+):
     if model is None:
         model = make_contract_model(recipe, sample_from_anchor)
     captured = {}
@@ -171,6 +175,7 @@ def contract_report(recipe, sample_from_anchor, model=None, *, record_legacy=Fal
     with patch.object(module, "compute_metrics", capture_metrics):
         _, loss, metrics = model(
             **batch,
+            **recipe_kwargs,
             max_anchors=3,
             loss_config=resolve_loss_config("kl_div", "eager"),
         )
@@ -224,21 +229,19 @@ def test_legacy_recipe_numerical_contract(recipe, sample_from_anchor):
     assert reference["revision"] == REFERENCE_REVISION
     actual = contract_report(recipe, sample_from_anchor)
     expected = reference["recipes"][f"{recipe}:{sample_from_anchor}"]
-    # Convert the historical per-token mean and gradients to the trainer scale
-    # using the supervised counts from the reference revision.
-    scale = (REFERENCE_TOKEN_COUNTS[sample_from_anchor] + 1e-5) / (
-        TOTAL_SEQ_LEN * GRADIENT_ACCUMULATION_STEPS
-    )
-    expected["loss"] *= scale
-    for gradient in expected["gradients"].values():
-        gradient["norm"] *= scale
-        gradient["probe"] = [value * scale for value in gradient["probe"]]
     if recipe == "dflash2":
-        # The old accuracy counted unary predictions. The selector tests cover
-        # the new accuracy, including a target injected outside the original top-k.
-        for report in (actual, expected):
-            report["metrics"].pop("full_acc_sum")
-    elif recipe == "xpress":
+        assert reference["dflash2_revision"] == DFLASH2_REFERENCE_REVISION
+    else:
+        # Convert the historical per-token mean and gradients to the trainer scale
+        # using the supervised counts from the reference revision.
+        scale = (REFERENCE_TOKEN_COUNTS[sample_from_anchor] + 1e-5) / (
+            TOTAL_SEQ_LEN * GRADIENT_ACCUMULATION_STEPS
+        )
+        expected["loss"] *= scale
+        for gradient in expected["gradients"].values():
+            gradient["norm"] *= scale
+            gradient["probe"] = [value * scale for value in gradient["probe"]]
+    if recipe == "xpress":
         # The pre-refactor fixture predates verifier-based XPress greedy metrics.
         for key in ("full_acc_sum", "full_acc_total", "eal_sum", "eal_total"):
             actual["metrics"].pop(key)
@@ -249,24 +252,31 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--record", action="store_true", required=True)
-    parser.parse_args()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--record", action="store_true")
+    mode.add_argument("--record-dflash2", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(1)
     REFERENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REFERENCE_PATH.write_text(
-        json.dumps(
-            {
-                "revision": REFERENCE_REVISION,
-                "torch": torch.__version__,
-                "recipes": {
-                    f"{recipe}:{sample}": contract_report(
-                        recipe, sample, record_legacy=True
-                    )
-                    for recipe in RECIPES
-                    for sample in (False, True)
-                },
+    if args.record_dflash2:
+        reference = json.loads(REFERENCE_PATH.read_text())
+        reference["dflash2_revision"] = DFLASH2_REFERENCE_REVISION
+        reference["dflash2_torch"] = torch.__version__
+        for sample in (False, True):
+            reference["recipes"][f"dflash2:{sample}"] = contract_report(
+                "dflash2", sample, selector_miss_policy="strict"
+            )
+    else:
+        reference = {
+            "revision": REFERENCE_REVISION,
+            "torch": torch.__version__,
+            "recipes": {
+                f"{recipe}:{sample}": contract_report(
+                    recipe, sample, record_legacy=True
+                )
+                for recipe in RECIPES
+                if recipe != "dflash2"
+                for sample in (False, True)
             },
-            indent=2,
-        )
-        + "\n"
-    )
+        }
+    REFERENCE_PATH.write_text(json.dumps(reference, indent=2) + "\n")

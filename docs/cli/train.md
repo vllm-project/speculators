@@ -187,7 +187,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--causal-attention` / `--no-causal-attention`** (bool, default: unset) Override causality for every draft layer when building a fresh DFlash-family model. The choice is saved as `transformer_layer_config.is_causal`, which vLLM reads before its legacy causality settings. Without an explicit setting in the decoder config or this flag, full-attention layers remain bidirectional and sliding-window layers follow `--sliding-window-non-causal`. Loading with `--from-pretrained` retains the checkpoint's attention configuration.
 
-- **`--block-size`** (int, default: `16` for dflash, `8` otherwise) Block size for DFlash-family models.
+- **`--block-size`** (int, default: `8`) Block size for DFlash-family models.
 
 - **`--sample-from-anchor`** / **`--no-sample-from-anchor`** (bool, default: algorithm-specific) Whether to sample from the anchor position. `True`: sample from anchor and all mask positions (default for dspark, produces block_size tokens). `False`: anchor is bonus token (default for dflash/dflash2, produces block_size-1 tokens).
 
@@ -213,7 +213,7 @@ DFlash2 builds on DFlash, so all DFlash-specific arguments apply as well. It def
 
 - **`--selector-loss-alpha`** (float, default: `1.0`) Weight of the candidate-selector K-way cross-entropy term.
 
-- **`--selector-miss-policy`** (str, default: `"replace"`) DFlash2 selector target-miss policy. `replace` inserts the gold token into the training candidates when it's missing from the unary top-K; `strict` leaves top-K unchanged and excludes that position from the selector cross-entropy. The unary loss remains active either way. Options: `replace`, `strict`.
+- **`--selector-miss-policy`** (str, default: `"strict"`) DFlash2 selector target-miss policy. `replace` inserts the gold token into the training candidates when it's missing from the unary top-K; `strict` leaves top-K unchanged and excludes that position from the selector cross-entropy. The unary loss remains active either way. Options: `replace`, `strict`.
 
 ### DSpark-Specific Arguments
 

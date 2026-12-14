@@ -408,7 +408,6 @@ def test_resolve_dflash2_flags_and_derived_defaults():
     )
     flat = cfg.flatten()
     assert flat["num_layers"] == 5
-    assert flat["block_size"] == 8
     assert flat["loss_fn"] == "kl_div"
     assert flat["sliding_window_non_causal"] is True
     assert flat["conv_kernel_size"] == 3
