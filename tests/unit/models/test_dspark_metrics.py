@@ -182,7 +182,7 @@ class TestComputeMetrics:
         positions = torch.arange(8) % 4
         offset = 0 if sample_from_anchor else 1
         weights = torch.exp(-(positions - offset).clamp_min(0) / gamma)
-        expected_loss = (bce * loss_mask * weights).sum() / loss_mask.sum()
+        expected_loss = (bce * loss_mask * weights).sum()
         confidence_head_alpha = 0.3
         expected_grad = torch.autograd.grad(
             confidence_head_alpha * expected_loss, confidence_logits
@@ -202,7 +202,11 @@ class TestComputeMetrics:
                 per_position_loss_weight=mode,
                 sample_from_anchor=sample_from_anchor,
             )
-            torch.testing.assert_close(metrics["confidence_loss_sum"], expected_loss)
+            assert metrics["confidence_loss_total"].item() == loss_mask.count_nonzero()
+            torch.testing.assert_close(
+                metrics["confidence_loss_sum"],
+                expected_loss,
+            )
             actual_grad = torch.autograd.grad(loss, confidence_logits)[0]
             torch.testing.assert_close(actual_grad, expected_grad)
             draft_losses.append(metrics["ce_loss_sum"])

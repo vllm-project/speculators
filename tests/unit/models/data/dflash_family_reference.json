@@ -106,10 +106,10 @@
       },
       "loss": 0.38783615827560425,
       "metrics": {
-        "full_acc_sum": 0.0,
-        "full_acc_total": 8.0,
+        "full_acc_sum": 0,
+        "full_acc_total": 8,
         "eal_sum": 3.0,
-        "eal_total": 3.0
+        "eal_total": 3
       },
       "gradients": {
         "layers.0.self_attn.q_proj.weight": {
@@ -400,10 +400,10 @@
       },
       "loss": 0.26035961508750916,
       "metrics": {
-        "full_acc_sum": 0.0,
-        "full_acc_total": 11.0,
+        "full_acc_sum": 0,
+        "full_acc_total": 11,
         "eal_sum": 3.0,
-        "eal_total": 3.0
+        "eal_total": 3
       },
       "gradients": {
         "layers.0.self_attn.q_proj.weight": {
@@ -728,10 +728,10 @@
       },
       "loss": 2.4756696224212646,
       "metrics": {
-        "full_acc_sum": 0.0,
-        "full_acc_total": 8.0,
+        "full_acc_sum": 0,
+        "full_acc_total": 8,
         "eal_sum": 3.0,
-        "eal_total": 3.0
+        "eal_total": 3
       },
       "gradients": {
         "layers.0.self_attn.q_proj.weight": {
@@ -1147,10 +1147,10 @@
       },
       "loss": 1.9261653423309326,
       "metrics": {
-        "full_acc_sum": 0.0,
-        "full_acc_total": 11.0,
+        "full_acc_sum": 0,
+        "full_acc_total": 11,
         "eal_sum": 3.0,
-        "eal_total": 3.0
+        "eal_total": 3
       },
       "gradients": {
         "layers.0.self_attn.q_proj.weight": {
@@ -1544,10 +1544,10 @@
       },
       "loss": 0.938320517539978,
       "metrics": {
-        "full_acc_sum": 0.0,
-        "full_acc_total": 8.0,
+        "full_acc_sum": 0,
+        "full_acc_total": 8,
         "eal_sum": 3.0,
-        "eal_total": 3.0
+        "eal_total": 3
       },
       "gradients": {
         "layers.0.self_attn.q_proj.weight": {
@@ -1895,10 +1895,10 @@
       },
       "loss": 0.7254149913787842,
       "metrics": {
-        "full_acc_sum": 0.0,
-        "full_acc_total": 11.0,
+        "full_acc_sum": 0,
+        "full_acc_total": 11,
         "eal_sum": 3.0,
-        "eal_total": 3.0
+        "eal_total": 3
       },
       "gradients": {
         "layers.0.self_attn.q_proj.weight": {

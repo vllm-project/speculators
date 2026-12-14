@@ -196,6 +196,21 @@ def test_from_flat_roundtrip_with_backend_args():
     assert cfg2.flatten()["mooncake_master"] == "10.0.0.1:50051"
 
 
+@pytest.mark.parametrize("protocol", ["tcp", "rdma", "ascend"])
+def test_mooncake_protocol_reaches_producer_and_consumer(monkeypatch, protocol):
+    monkeypatch.setenv("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1")
+    parser = argparse.ArgumentParser()
+    MooncakeBackend.add_train_args(parser)
+    MooncakeBackend.add_launch_args(parser)
+    args = parser.parse_args(["--mooncake-protocol", protocol])
+
+    transfer = MooncakeBackend.from_train_args(args, "/unused")
+    producer = MooncakeBackend.build_kv_transfer_config(args)
+
+    assert transfer.store.config.protocol == protocol
+    assert producer["kv_connector_extra_config"]["mooncake"]["protocol"] == protocol
+
+
 @pytest.mark.parametrize("device", ["", "mlx5_0"])
 def test_mooncake_device_reaches_producer_and_consumer(monkeypatch, device):
     monkeypatch.setenv("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1")

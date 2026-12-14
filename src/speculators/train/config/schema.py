@@ -208,7 +208,7 @@ class DataArgs(_Group):
         json_schema_extra=_CLI_CHOICES,
     )
     total_seq_len: int = Field(
-        default=8192, description="Maximum training sequence length, in tokens."
+        default=8192, gt=0, description="Packed training sequence length in tokens."
     )
     train_data_ratio: float = Field(
         default=0.9,
@@ -312,6 +312,11 @@ class LossArgs(_Group):
         "numerical validation and may OOM with DFlash-family models. "
         "fused_linear (DFlash only) computes the loss from hidden states in row "
         "chunks without materializing the draft logits.",
+    )
+    fused_linear_grad_mode: Literal["auto", "deferred", "recompute"] = Field(
+        default="auto",
+        description="fused_linear gradient mode: deferred (no GEMM in backward) or "
+        "recompute; auto picks deferred for up to two differentiated loss terms.",
     )
     loss_fn: str | None = Field(
         default=None,
