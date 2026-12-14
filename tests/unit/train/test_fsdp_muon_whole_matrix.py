@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
@@ -38,8 +39,11 @@ def _step_both_worker(rank, world_size, init_file, nesterov):
         torch.set_num_threads(1)
         options = {"lr": 0.02, "nesterov": nesterov, "adjust_lr_fn": "match_rms_adamw"}
         whole, sharded = _model(), _model()
+        # Without a mesh, fully_shard puts the shards on the host's GPUs, which gloo
+        # can't exchange.
+        mesh = init_device_mesh("cpu", (world_size,))
         for layer in list(sharded)[:-1]:
-            fully_shard(layer)
+            fully_shard(layer, mesh=mesh)
         reference = torch.optim.Muon(whole.parameters(), **options)
         optimizer = Muon(sharded.parameters(), **options)
         for step in range(STEPS):

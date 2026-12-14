@@ -96,7 +96,7 @@ def _sharded_muon(
     grads: list[Tensor],
     buffers: list[Tensor],
     *,
-    lr: float | Tensor,
+    lr: float,
     weight_decay: float,
     momentum: float,
     nesterov: bool,
