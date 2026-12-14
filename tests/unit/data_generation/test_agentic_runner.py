@@ -289,6 +289,41 @@ def test_run_pi_trace_sets_error_on_nonzero_rc(tmp_path, monkeypatch):
     assert (tmp_path / "out" / VALID["instance_id"] / "pi.rc").read_text() == "3\n"
 
 
+@pytest.mark.parametrize(
+    ("artifact", "content", "error"),
+    [
+        ("pi.jsonl", None, "Missing or empty Pi trace"),
+        ("pi.jsonl", b"", "Missing or empty Pi trace"),
+        ("pi.rc", None, "Missing or invalid Pi exit status"),
+        ("pi.rc", b"not a status", "Missing or invalid Pi exit status"),
+    ],
+)
+def test_run_pi_trace_requires_fresh_artifacts(
+    tmp_path, monkeypatch, artifact, content, error
+):
+    _fake_docker(monkeypatch)
+    run_dir = tmp_path / "out" / VALID["instance_id"]
+    run_dir.mkdir(parents=True)
+    old_artifact = run_dir / artifact
+    old_artifact.write_bytes(
+        b"0\n" if artifact == "pi.rc" else b'{"type":"agent_end"}\n'
+    )
+
+    def missing_artifact(container_name, argv, *, timeout=None):
+        if argv == ["cat", f"/tmp/{artifact}"]:
+            return subprocess.CompletedProcess(argv, int(content is None), content, b"")
+        return _fake_exec(container_name, argv, timeout=timeout)
+
+    monkeypatch.setattr(agentic_runner, "_docker_exec", missing_artifact)
+    result = run_pi_trace(VALID, **_run_kwargs(tmp_path))
+
+    assert error in result["error"]
+    if content is None:
+        assert not old_artifact.exists()
+    else:
+        assert old_artifact.read_bytes() == content
+
+
 def test_run_pi_trace_keeps_timeout_error_on_nonzero_rc(tmp_path, monkeypatch):
     _fake_docker(monkeypatch)
 

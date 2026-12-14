@@ -275,6 +275,14 @@ def run_pi_trace(
         raise ValueError(unsafe)
     run_dir = _child_path(out_dir, instance_id)
     run_dir.mkdir(parents=True, exist_ok=True)
+    trace_path = run_dir / "pi.jsonl"
+    patch_path = run_dir / "patch.diff"
+    rc_path = run_dir / "pi.rc"
+    err_path = run_dir / "pi.err"
+    # A failed collection must not leave a previous attempt's artifacts in place.
+    for path in (trace_path, patch_path, rc_path, err_path, run_dir / "result.json"):
+        path.unlink(missing_ok=True)
+
     pi_home = run_dir / "pi-home"
     pi_home.mkdir(exist_ok=True)
     (run_dir / "prompt.txt").write_text(build_pi_prompt(task))
@@ -288,8 +296,6 @@ def run_pi_trace(
         json.dumps(_settings_config(tools), indent=2)
     )
 
-    trace_path = run_dir / "pi.jsonl"
-    patch_path = run_dir / "patch.diff"
     result: dict[str, Any] = {
         "instance_id": instance_id,
         "trace_path": str(trace_path),
@@ -361,16 +367,18 @@ def run_pi_trace(
             result["error"] = f"TimeoutExpired: Pi exceeded {timeout}s"
 
         _collect_file(name, "/tmp/pi.jsonl", trace_path, timeout=remaining())  # noqa: S108
-        _collect_file(name, "/tmp/pi.err", run_dir / "pi.err", timeout=remaining())  # noqa: S108
-        rc_path = run_dir / "pi.rc"
+        _collect_file(name, "/tmp/pi.err", err_path, timeout=remaining())  # noqa: S108
         _collect_file(name, "/tmp/pi.rc", rc_path, timeout=remaining())  # noqa: S108
-        if result["error"] is None and rc_path.exists():
+        if result["error"] is None:
             try:
-                pi_rc = int(rc_path.read_text(encoding="utf-8").strip())
-            except ValueError:
-                pi_rc = 0
-            if pi_rc != 0:
-                result["error"] = f"Pi exited with code {pi_rc}"
+                pi_rc = int(rc_path.read_bytes())
+            except (FileNotFoundError, ValueError):
+                result["error"] = "Missing or invalid Pi exit status (pi.rc)"
+            else:
+                if pi_rc != 0:
+                    result["error"] = f"Pi exited with code {pi_rc}"
+                elif not trace_path.is_file() or trace_path.stat().st_size == 0:
+                    result["error"] = "Missing or empty Pi trace (pi.jsonl)"
 
         diff = _docker_exec(
             name, ["git", "-C", _WORKDIR, "diff", "HEAD"], timeout=remaining()
