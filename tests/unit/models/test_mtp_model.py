@@ -2,6 +2,7 @@
 
 import math
 
+import pytest
 import torch
 from safetensors import safe_open
 
@@ -74,6 +75,8 @@ def test_forward_output_structure(mtp_model, seed):
     assert total_loss.dim() == 0
     assert torch.isfinite(total_loss)
     assert total_loss >= 0
+    torch.testing.assert_close(metrics["loss_sum"], total_loss)
+    assert metrics["loss_total"].item() == sum(t.numel() for t in draft_tokens)
 
     expected_keys = {f"loss_step_{k}" for k in range(num_steps)} | {
         "loss_sum",
@@ -99,21 +102,21 @@ def test_forward_output_structure(mtp_model, seed):
 
 class TestLossMasking:
     def test_zero_mask_ignores_all_targets(self, mtp_model, seed):
-        """All-zero loss_mask sets every target to -100. Loss returns 0.0
-        (not NaN) because the denominator is clamped to min=1."""
+        """An all-zero loss mask contributes zero loss and zero predictions."""
         hidden_size = mtp_model.config.hidden_size
         vocab_size = mtp_model.config.vocab_size
         input_ids = torch.randint(0, vocab_size, (BATCH, SEQ_LEN))
         hidden_states = torch.randn(BATCH, SEQ_LEN, hidden_size)
         loss_mask = torch.zeros(BATCH, SEQ_LEN)
         with torch.no_grad():
-            _, total_loss, _ = mtp_model(
+            _, total_loss, metrics = mtp_model(
                 input_ids=input_ids,
                 hidden_states=hidden_states,
                 document_ids=torch.zeros_like(input_ids),
                 loss_mask=loss_mask,
             )
         assert total_loss == 0.0
+        assert metrics["loss_total"].item() == 0
 
     def test_partial_mask_changes_loss(self, mtp_model, seed):
         """Masking some positions should change the loss vs no mask."""
@@ -163,21 +166,29 @@ class TestStepWeights:
 # ===== Short sequence truncation =====
 
 
-def test_short_sequence_fewer_steps(mtp_model, seed):
+@pytest.mark.parametrize("short_len", [2, 3])
+def test_short_sequence_fewer_steps(mtp_model, seed, short_len):
     num_steps = mtp_model.config.num_speculative_steps
     hidden_size = mtp_model.config.hidden_size
     vocab_size = mtp_model.config.vocab_size
-    short_len = 3
     input_ids = torch.randint(0, vocab_size, (BATCH, short_len))
     hidden_states = torch.randn(BATCH, short_len, hidden_size)
     with torch.no_grad():
-        draft_tokens, _, _ = mtp_model(
+        draft_tokens, _, metrics = mtp_model(
             input_ids=input_ids,
             hidden_states=hidden_states,
             document_ids=torch.zeros_like(input_ids),
         )
-    assert len(draft_tokens) < num_steps
-    assert len(draft_tokens) == 1
+    assert len(draft_tokens) == short_len - 2
+    assert metrics["loss_total"].item() == sum(t.numel() for t in draft_tokens)
+    for step in range(len(draft_tokens), num_steps):
+        assert metrics[f"loss_step_{step}"].is_floating_point()
+        assert metrics[f"loss_step_{step}"].item() == 0
+        for key in (f"accept_pos_{step + 1}", f"step_{step + 1}_acc"):
+            for suffix in ("sum", "total"):
+                value = metrics[f"{key}_{suffix}"]
+                assert value.dtype == torch.int64
+                assert value.item() == 0
 
 
 # ===== vLLM-aligned (TTT) forward =====

@@ -44,6 +44,13 @@ export UV_TORCH_BACKEND=cu130
 export HF_HOME=/model-cache
 uv pip install .[dev]
 
+# exchange the Buildkite workload identity for a short-lived Hugging Face token
+HF_OIDC_ID_TOKEN="$(buildkite-agent oidc request-token --audience https://huggingface.co)"
+export HF_OIDC_ID_TOKEN
+HF_TOKEN="$(hf auth token)"
+export HF_TOKEN
+unset HF_OIDC_ID_TOKEN HF_OIDC_RESOURCE
+
 if [ -n "${TRANSFORMERS_VERSION:-}" ] && [ "${TRANSFORMERS_VERSION}" != "latest" ]; then
   if [ "${TRANSFORMERS_VERSION}" = "main" ]; then
     uv pip install --reinstall "transformers @ git+https://github.com/huggingface/transformers.git@main"

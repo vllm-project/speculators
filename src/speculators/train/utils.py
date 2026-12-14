@@ -1,4 +1,4 @@
-import datetime
+import datetime as dt
 import importlib.metadata
 import logging
 import os
@@ -81,7 +81,7 @@ def resolve_mask_token_id(
 
 
 def normalize_counted_metrics(
-    metrics: dict[str, float], world_size: int = 1
+    metrics: dict[str, float], world_size: int = 1, *, num_batches: int = 1
 ) -> dict[str, float]:
     """Normalize metrics after ReduceOp.SUM across ranks.
 
@@ -91,7 +91,7 @@ def normalize_counted_metrics(
     The raw sum/total keys are removed.
 
     Any remaining metrics (not part of a sum/total pair) are divided
-    by world_size to compute the average across ranks.
+    by the number of batches and ranks to compute their average.
     """
     normalized_keys: set[str] = set()
     for tk in [k for k in metrics if k.endswith("_total")]:
@@ -104,10 +104,11 @@ def normalize_counted_metrics(
             normalized_keys.add(prefix)
         del metrics[tk]
 
-    if world_size > 1:
+    scalar_count = num_batches * world_size
+    if scalar_count > 1:
         for k in metrics:
             if k not in normalized_keys:
-                metrics[k] /= world_size
+                metrics[k] /= scalar_count
 
     return metrics
 
@@ -144,7 +145,7 @@ def save_train_command(save_path: str, argv: list[str] | None = None) -> None:
 
     header = "\n".join(
         [
-            f"# Timestamp: {datetime.datetime.now(datetime.UTC).isoformat()}",
+            f"# Timestamp: {dt.datetime.now(dt.UTC).isoformat()}",
             f"# Git SHA: {sha}",
             f"# World size: {os.environ.get('WORLD_SIZE', '1')}",
             *pkg_versions,

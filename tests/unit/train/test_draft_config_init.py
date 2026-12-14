@@ -62,10 +62,10 @@ def _parse(monkeypatch, extra: list[str]) -> argparse.Namespace:
 
 
 def _make_eagle3_config(verifier_name_or_path: str | None = "some-verifier"):
+    tl_config = LlamaConfig(**TINY_LLAMA_KWARGS)
+    tl_config._attn_implementation = "eager"
     return Eagle3SpeculatorConfig(
-        transformer_layer_config=LlamaConfig(
-            **{"_attn_implementation": "eager", **TINY_LLAMA_KWARGS}
-        ),
+        transformer_layer_config=tl_config,
         draft_vocab_size=64,
         norm_before_residual=False,
         embed_requires_grad=False,

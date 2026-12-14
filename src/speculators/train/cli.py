@@ -797,6 +797,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         gradient_checkpointing=args.gradient_checkpointing,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         max_steps=args.max_steps,
+        total_seq_len=args.total_seq_len,
     )
     trainer = Trainer(draft_model, trainer_config, train_loader, val_loader)
 

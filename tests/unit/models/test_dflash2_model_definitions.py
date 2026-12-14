@@ -241,15 +241,16 @@ def test_candidate_codebooks_use_adamw_under_muon_optimizer():
 
 def _tiny_config(**overrides) -> DFlash2SpeculatorConfig:
     transformer_config = Qwen3Config(
-        hidden_size=16,
+        hidden_size=32,
         intermediate_size=32,
         num_hidden_layers=1,
         num_attention_heads=2,
         num_key_value_heads=1,
-        head_dim=8,
+        # TorchInductor requires a head dimension of at least 16 for FlexAttention.
+        head_dim=16,
         vocab_size=64,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    transformer_config._attn_implementation = "eager"
     values: dict[str, Any] = {
         "transformer_layer_config": transformer_config,
         "draft_vocab_size": 64,
@@ -473,7 +474,8 @@ def test_selector_loss_alpha_zero_preserves_unary_objective():
     )
 
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(metrics["unary_loss_sum"], expected.detach())
+    torch.testing.assert_close(metrics["unary_loss_sum"], unary_metrics["loss_sum"])
+    torch.testing.assert_close(metrics["unary_loss_total"], unary_metrics["loss_total"])
     assert metrics["selector_loss_sum"] > 0
     # One selected draft token plus the verifier's bonus token.
     assert metrics["eal_sum"].item() == 2.0
@@ -595,13 +597,13 @@ def test_candidate_target_mass_matches_dense_reference(all_hits):
     )
     torch.testing.assert_close(
         metrics["unary_candidate_target_mass_at_2_total"],
-        loss_mask.sum(dtype=torch.float32),
+        loss_mask.count_nonzero(),
     )
     if all_hits:
         for name in ("unary_candidate_recall_at_2", "teacher_forced_selector_acc"):
             for suffix in ("sum", "total"):
                 torch.testing.assert_close(
-                    metrics[f"{name}_{suffix}"], torch.tensor(257.0)
+                    metrics[f"{name}_{suffix}"], torch.tensor(257)
                 )
 
 

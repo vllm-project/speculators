@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, cast
+from urllib.parse import urlsplit
 
 import aiohttp
 import typer
@@ -894,7 +895,7 @@ def regenerate_responses(
     endpoint: Annotated[
         str,
         typer.Option(
-            help="vLLM OpenAI-compatible Chat Completions endpoint",
+            help="vLLM API base URL (/v1) or Chat Completions endpoint",
         ),
     ] = "http://127.0.0.1:8000/v1/chat/completions",
     model: Annotated[
@@ -1040,6 +1041,11 @@ def regenerate_responses(
         if dist is not None and abs(sum(dist.values()) - 1.0) > weight_tol:
             total = sum(dist.values())
             raise typer.BadParameter(f"{flag} weights must sum to 1.0, got {total}")
+
+    url = urlsplit(endpoint)
+    path = url.path.rstrip("/")
+    if path.endswith("/v1"):
+        endpoint = url._replace(path=f"{path}/chat/completions").geturl()
 
     try:
         asyncio.run(

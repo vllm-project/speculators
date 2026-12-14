@@ -122,7 +122,7 @@ There was also a performance question. A large draft may help when few requests 
 - Target: [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B/tree/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0), with 48 GDN layers and 16 standard attention layers.
 - Drafter: [RadixArk's DSpark v2](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark/tree/b9a5dbdf03bc999c6c73c426b19c2d9041cea393). Its training block size is 16, but its serving default is 7, so we explicitly selected K=15. We used the published weights without further training.
 - Hardware: two B300 GPUs per method, TP2, BF16 for both models. Eight GPUs in total, including the separate diagnostic/profile pair.
-- Code: [555978f8cf](https://github.com/vllm-project/vllm/commit/555978f8cf2cd21b22adba5d09d5f6e9df357714) (PR #60229 snapshot from 2026-10-27), without local source changes.
+- Code: [cebe109723](https://github.com/vllm-project/vllm/commit/cebe1097232eaaba46aeae230dfe0887c88f634f) (PR #60229 as merged on 2026-10-29). The measurements used the PR's 2026-10-27 snapshot `555978f8cf`, without local source changes; that commit was force-pushed away and is no longer on GitHub.
 - Workload: [SPEED-Bench](https://huggingface.co/datasets/nvidia/SPEED-Bench) `throughput_1k`, measured with AIPerf 0.13.0. Temperature 0, thinking disabled, natural EOS, output capped at 1,024 tokens.
 
 We tested concurrency 1, 16, 64, and 128, with three repeats per setting. We kept each method's server running across its repeats to avoid repeated startup costs, and disabled prefix caching so later runs would not benefit from earlier prompts. Fixed K used GPUs 0–1, target-only used 2–3, and AV used 4–5 concurrently, using the same shuffle seed of 42. Diagnostics and c1 profiles used GPUs 6–7.
@@ -152,7 +152,7 @@ To check the original implementation question, we recorded FULL graph replay wit
 The commands and pinned model revisions are linked below. We extended the graph capture sizes because K=15 creates larger target and drafter batches. Without enough graph coverage, eager execution could obscure the comparison.
 
 - [Server commands, software versions, pinned model downloads, and benchmark instructions](../../assets/research/dspark-gdn-block16/vllm_command.txt)
-- [Exact vLLM source commit](https://github.com/vllm-project/vllm/commit/555978f8cf2cd21b22adba5d09d5f6e9df357714) (PR #60229 snapshot from 2026-10-27, without local source changes)
+- [vLLM source commit](https://github.com/vllm-project/vllm/commit/cebe1097232eaaba46aeae230dfe0887c88f634f) (PR #60229 as merged on 2026-10-29; the measurements used its 2026-10-27 snapshot `555978f8cf`, which is no longer on GitHub)
 - AIPerf configs: [target-only](../../assets/research/dspark-gdn-block16/baseline-sweep.yaml), [fixed K=15](../../assets/research/dspark-gdn-block16/fixed-sweep.yaml), [AV](../../assets/research/dspark-gdn-block16/adaptive-sweep.yaml)
 - GSM8K: [evaluation command](../../assets/research/dspark-gdn-block16/eval_command.txt) and [evaluation client](../../assets/research/dspark-gdn-block16/eval_gsm8k.py.txt) (save as `eval_gsm8k.py`)
 - [All 36 per-run measurements](../../assets/research/dspark-gdn-block16/measurements.csv)
