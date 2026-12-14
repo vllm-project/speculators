@@ -124,6 +124,7 @@ class TestGenerateAgenticTracesCommand:
             "--max-samples",
             "--tools",
             "--trace-dir",
+            "--verify-branches",
             "--resume-from",
             "--keep-traces",
         ):
@@ -272,6 +273,28 @@ class TestGenerateAgenticTracesRun:
     def test_negative_limits_are_rejected(self, tmp_path, monkeypatch, option, value):
         with pytest.raises(typer.BadParameter, match=f"--{option.replace('_', '-')}"):
             run_generate(tmp_path, monkeypatch, **{option: value})
+
+    @pytest.mark.parametrize("missing", [{}, {"task-image": ["task-1", "task-2"]}])
+    def test_branch_preflight(self, tmp_path, monkeypatch, caplog, missing):
+        checked: list[str] = []
+
+        def find_missing(tasks):
+            checked.extend(task["instance_id"] for task in tasks)
+            return missing
+
+        def on_generate(_):
+            assert checked == ["task-1"]
+            assert not missing, "rollouts started despite missing branches"
+
+        monkeypatch.setattr(gat, "find_missing_branches", find_missing)
+        kwargs = {"verify_branches": True, "on_generate": on_generate}
+        if missing:
+            with pytest.raises(typer.Exit) as exc:
+                run_generate(tmp_path, monkeypatch, **kwargs)
+            assert exc.value.exit_code == 1
+            assert "task-image: task-1, task-2" in caplog.text
+        else:
+            run_generate(tmp_path, monkeypatch, **kwargs)
 
     def test_resume_file_is_forwarded(self, tmp_path, monkeypatch):
         resume_from = tmp_path / "progress.json"

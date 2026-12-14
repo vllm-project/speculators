@@ -25,11 +25,18 @@ from speculators.provenance import atomic_write
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["build_pi_prompt", "generate_traces", "load_trace_tasks", "run_pi_trace"]
+__all__ = [
+    "build_pi_prompt",
+    "find_missing_branches",
+    "generate_traces",
+    "load_trace_tasks",
+    "run_pi_trace",
+]
 
 _REQUIRED_FIELDS = ("instance_id", "image_name", "problem_statement")
 _OPTIONAL_FIELDS = ("repo", "FAIL_TO_PASS", "PASS_TO_PASS")
 _WORKDIR = "/testbed"
+_TASK_PLATFORM = "linux/x86_64"
 _PI_HOME = "/root/.pi/agent"
 _PROMPT_PATH = "/run-input/prompt.txt"
 
@@ -221,6 +228,60 @@ def load_trace_tasks(specs: list[str]) -> list[dict]:
     return tasks
 
 
+def _require_docker_cli() -> str:
+    docker_cli = shutil.which("docker")
+    if docker_cli is None:
+        raise RuntimeError(
+            "The 'docker' CLI is not on PATH. Install Docker and make the "
+            "command available before generating traces."
+        )
+    return docker_cli
+
+
+def find_missing_branches(tasks: list[dict]) -> dict[str, list[str]]:
+    """List missing local instance branches, using one container per image."""
+    docker_cli = _require_docker_cli()
+    by_image: dict[str, list[str]] = {}
+    for task in tasks:
+        by_image.setdefault(task["image_name"], []).append(task["instance_id"])
+
+    missing: dict[str, list[str]] = {}
+    for image, instance_ids in by_image.items():
+        logger.info("Verifying %d instance branch(es) in %s", len(instance_ids), image)
+        # `docker run` pulls the image if needed. Only the Git command runs in it.
+        result = subprocess.run(  # noqa: S603
+            [
+                docker_cli,
+                "run",
+                "--rm",
+                "--network=none",
+                f"--platform={_TASK_PLATFORM}",
+                "--entrypoint=git",
+                "--",
+                image,
+                "-C",
+                _WORKDIR,
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/",
+            ],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        if result.returncode:
+            raise RuntimeError(
+                f"Could not list branches in {image}: {result.stderr.strip()}"
+            )
+        refs = set(result.stdout.splitlines())
+        absent = [name for name in instance_ids if f"refs/heads/{name}" not in refs]
+        if absent:
+            missing[image] = absent
+    return missing
+
+
 def _docker_exec(
     container_name: str, argv: list[str], *, timeout: float | None = None
 ) -> subprocess.CompletedProcess:
@@ -265,11 +326,7 @@ def run_pi_trace(
     """
     import docker  # noqa: PLC0415
 
-    if shutil.which("docker") is None:
-        raise RuntimeError(
-            "The 'docker' CLI is not on PATH. Install Docker and make the "
-            "command available before generating traces."
-        )
+    _require_docker_cli()
 
     instance_id = task["instance_id"]
     unsafe = _unsafe_instance_id(instance_id)
@@ -314,7 +371,7 @@ def run_pi_trace(
         "name": name,
         "detach": True,
         "command": "tail -f /dev/null",
-        "platform": "linux/x86_64",
+        "platform": _TASK_PLATFORM,
         "mem_limit": "10g",
         "volumes": {
             str(Path(pi_runtime).resolve()): {

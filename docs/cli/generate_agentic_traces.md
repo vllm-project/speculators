@@ -80,6 +80,8 @@ speculators generate-agentic-traces \
 
 - **`--timeout`** (int, default: `900`) Per-task timeout in seconds.
 
+- **`--verify-branches`** (flag) Before starting any rollouts, check for an exact local branch named after each selected task's `instance_id`. This pulls missing images and runs one Git ref listing per image. If any branches are missing, the command reports them by image and exits without generating traces.
+
 ### Rendering and output arguments
 
 - **`--render-endpoint`** (str, required) Base URL of the vLLM server used to render traces (e.g. `http://localhost:8000`).

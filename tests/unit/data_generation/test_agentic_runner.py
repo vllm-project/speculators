@@ -105,6 +105,36 @@ def test_load_trace_tasks_keeps_swe_smith_instance_id(tmp_path):
     assert load_trace_tasks([str(path)]) == [task]
 
 
+def test_find_missing_branches_checks_each_image_once(monkeypatch):
+    calls = []
+    refs = {
+        "image-a": "refs/heads/task-1\nrefs/heads/task-20\n",
+        "image-b": "refs/heads/task-3\n",
+    }
+
+    def run(argv, **kwargs):
+        image = argv[argv.index("--") + 1]
+        calls.append(image)
+        assert argv[-5:] == [
+            "-C",
+            "/testbed",
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/",
+        ]
+        return subprocess.CompletedProcess(argv, 0, refs[image], "")
+
+    monkeypatch.setattr(agentic_runner.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(agentic_runner.subprocess, "run", run)
+    tasks = [
+        {"image_name": "image-a", "instance_id": "task-1"},
+        {"image_name": "image-a", "instance_id": "task-2"},
+        {"image_name": "image-b", "instance_id": "task-3"},
+    ]
+    assert agentic_runner.find_missing_branches(tasks) == {"image-a": ["task-2"]}
+    assert calls == ["image-a", "image-b"]
+
+
 def test_build_pi_prompt_includes_problem_and_workdir():
     prompt = build_pi_prompt(VALID)
 

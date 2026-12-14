@@ -35,6 +35,7 @@ import httpx
 import typer
 
 from speculators.data_generation.agentic_runner import (
+    find_missing_branches,
     generate_traces,
     load_trace_tasks,
 )
@@ -307,6 +308,19 @@ def _preflight_render(endpoint: str, seq_length: int) -> None:
         raise typer.Exit(1) from exc
 
 
+def _preflight_branches(tasks: list[dict]) -> None:
+    try:
+        missing = find_missing_branches(tasks)
+    except (OSError, RuntimeError) as exc:
+        log.error(f"Branch preflight failed: {exc}")
+        raise typer.Exit(1) from exc
+    if missing:
+        log.error("Branch preflight failed: missing instance branches by image")
+        for image, instance_ids in missing.items():
+            log.error(f"{image}: {', '.join(instance_ids)}")
+        raise typer.Exit(1)
+
+
 def _convert_traces(
     succeeded: list[dict],
     *,
@@ -371,6 +385,7 @@ def _run_generate(
     keep_traces: bool,
     row_mode: str = "per_turn",
     resume_from: Path | None = None,
+    verify_branches: bool = False,
 ) -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -422,6 +437,8 @@ def _run_generate(
 
     _preflight_render(render_endpoint, seq_length)
     processor = load_processor(model)
+    if verify_branches:
+        _preflight_branches(tasks)
 
     results = generate_traces(
         tasks,
@@ -557,6 +574,10 @@ def generate_agentic_traces(
             help="Directory for raw traces (defaults to <output>.traces)",
         ),
     ] = None,
+    verify_branches: Annotated[
+        bool,
+        typer.Option(help="Check selected instance branches before starting rollouts"),
+    ] = False,
     resume_from: Annotated[
         Path | None,
         typer.Option(
@@ -619,4 +640,5 @@ def generate_agentic_traces(
         trace_dir=trace_dir,
         keep_traces=keep_traces,
         resume_from=resume_from,
+        verify_branches=verify_branches,
     )
