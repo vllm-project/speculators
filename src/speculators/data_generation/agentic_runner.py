@@ -413,12 +413,14 @@ def run_pi_trace(
     try:
         container.start()
         stage = "checkout"
-        checkout = _docker_exec(
-            name, ["git", "-C", _WORKDIR, "checkout", instance_id], timeout=timeout
+        switched = _docker_exec(
+            name,
+            ["git", "-C", _WORKDIR, "switch", "--no-guess", "--", instance_id],
+            timeout=timeout,
         )
-        if checkout.returncode != 0:
-            stderr = checkout.stderr.decode(errors="replace")
-            raise RuntimeError(f"git checkout {instance_id} failed: {stderr}")
+        if switched.returncode != 0:
+            stderr = switched.stderr.decode(errors="replace")
+            raise RuntimeError(f"git switch {instance_id} failed: {stderr}")
 
         stage = "pi"
         pi_cmd = (

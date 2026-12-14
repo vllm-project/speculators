@@ -329,16 +329,25 @@ def test_run_pi_trace_captures_staged_and_unstaged_changes(tmp_path, monkeypatch
 
 def test_run_pi_trace_classifies_checkout_failure(tmp_path, monkeypatch):
     _fake_docker(monkeypatch)
-    monkeypatch.setattr(
-        agentic_runner,
-        "_docker_exec",
-        lambda name, argv, **kwargs: subprocess.CompletedProcess(
-            argv, 1, b"", b"missing branch"
-        ),
-    )
+
+    def missing_branch(name, argv, **kwargs):
+        assert argv == [
+            "git",
+            "-C",
+            "/testbed",
+            "switch",
+            "--no-guess",
+            "--",
+            VALID["instance_id"],
+        ]
+        return subprocess.CompletedProcess(argv, 1, b"", b"missing branch")
+
+    monkeypatch.setattr(agentic_runner, "_docker_exec", missing_branch)
     result = run_pi_trace(VALID, **_run_kwargs(tmp_path))
     assert result["error_kind"] == "checkout"
-    assert "missing branch" in result["error"]
+    assert (
+        f"git switch {VALID['instance_id']} failed: missing branch" in result["error"]
+    )
 
 
 def test_run_pi_trace_sets_error_on_nonzero_rc(tmp_path, monkeypatch):
