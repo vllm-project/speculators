@@ -5,7 +5,7 @@ from transformers import PretrainedConfig
 
 from speculators.losses import LossConfig, resolve_loss_config
 from speculators.model import SpeculatorModel
-from speculators.models.components import BlockLayout
+from speculators.models.components import BackboneOutput, BlockLayout
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.xpress.config import XPressSpeculatorConfig
 from speculators.models.xpress.metrics import compute_metrics
@@ -135,7 +135,7 @@ class XPressDraftModel(DFlashDraftModel):
 
     def apply_training_correction(
         self,
-        hidden,
+        output: BackboneOutput,
         logits,
         _targets,
         layout,
@@ -168,7 +168,7 @@ class XPressDraftModel(DFlashDraftModel):
             # for slot k = token p+k-1 (shifted).
             prev_tf = torch.cat([am1_tokens, block_tokens[:, :-1]], dim=1)
 
-        hidden_blocks = hidden.view(num_blocks, block, -1)
+        hidden_blocks = output.hidden.view(num_blocks, block, -1)
         base_block_logits = logits.view(num_blocks, block, -1)
         hcache = self.refiner_head.hidden_cache(
             hidden_blocks.to(self.refiner_head.down_h.weight.dtype)

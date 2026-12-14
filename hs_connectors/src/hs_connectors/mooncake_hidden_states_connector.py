@@ -88,12 +88,14 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         from vllm.v1.kv_cache_interface import HiddenStateCacheSpec  # noqa: PLC0415
 
         groups = kv_cache_config.kv_cache_groups
+        # vLLM 0.35 switched from one spec per group to one per layer.
         group_ids = [
             gid
             for gid, group in enumerate(groups)
-            if any(
+            if isinstance(getattr(group, "kv_cache_spec", None), HiddenStateCacheSpec)
+            or any(
                 isinstance(spec, HiddenStateCacheSpec)
-                for spec in group.kv_cache_specs.values()
+                for spec in getattr(group, "kv_cache_specs", {}).values()
             )
         ]
         if len(group_ids) == 1:
@@ -153,7 +155,9 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         if kv_cache_config is None:
             return vllm_config.cache_config.block_size
         cache_group = kv_cache_config.kv_cache_groups[cache_kv_group_id]
-        return cache_group.block_size
+        if hasattr(cache_group, "block_size"):
+            return cache_group.block_size
+        return cache_group.kv_cache_spec.block_size
 
     def __init__(
         self,

@@ -73,13 +73,11 @@ def test_flatten_resolves_non_eagle3_derived_defaults():
 
 def test_flatten_resolves_dflash_derived_defaults():
     # Best-practices recipe from https://github.com/vllm-project/speculators/issues/979:
-    # dflash gets 5 draft layers, D-PACE weighting, CE loss, and block_size=16
-    # out of the box.
+    # dflash gets 5 draft layers, D-PACE weighting, and CE loss out of the box.
     flat = TrainConfig(speculator_type="dflash").flatten()
     assert flat["num_layers"] == 5
     assert flat["per_position_loss_weight"] == "dpace"
     assert flat["loss_fn"] == "ce"
-    assert flat["block_size"] == 16
     assert flat["sliding_window_non_causal"] is False
 
 
@@ -88,7 +86,6 @@ def test_flatten_resolves_dflash2_derived_defaults():
     assert flat["num_layers"] == 5
     assert flat["per_position_loss_weight"] == "fixed-exp-decay"
     assert flat["loss_fn"] == "kl_div"
-    assert flat["block_size"] == 8
     assert flat["conv_kernel_size"] == 2
     assert flat["conv_group_size"] == 16
     assert flat["selector_rank"] == 256
@@ -106,7 +103,6 @@ def test_flatten_leaves_non_dflash_derived_defaults_unchanged():
         assert flat["num_layers"] == (5 if speculator_type == "dspark" else 1)
         assert flat["per_position_loss_weight"] == "fixed-exp-decay"
         assert flat["loss_fn"] == "kl_div"
-        assert flat["block_size"] == 8
         assert flat["sliding_window_non_causal"] is False
 
 

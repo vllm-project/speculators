@@ -12,12 +12,12 @@ pytest.importorskip("vllm.v1.kv_cache_interface")
 from hs_connectors.mooncake_hidden_states_connector import (
     MooncakeHiddenStatesConnector,
 )
+from vllm.v1 import kv_cache_interface
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
-    KVCacheGroup,
 )
 
 
@@ -49,8 +49,17 @@ def _kv_cache_config(
         head_size=8,
         dtype=torch.bfloat16,
     )
-    groups = [
-        KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)})
-        for name, spec in (("attn", attention), ("hidden_states", hidden_states))
-    ]
+    specs = {"attn": attention, "hidden_states": hidden_states}
+    if hasattr(kv_cache_interface, "KVCacheGroup"):
+        groups = [
+            kv_cache_interface.KVCacheGroup.from_layers(
+                {name: FullAttentionManager.layer_config(spec)}
+            )
+            for name, spec in specs.items()
+        ]
+    else:
+        groups = [
+            kv_cache_interface.KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)
+            for name, spec in specs.items()
+        ]
     return KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=groups)
