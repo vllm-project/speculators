@@ -416,3 +416,19 @@ def test_successful_resave_replaces_epoch_and_removes_previous(
     assert (epoch_dir / "training_state.json").exists()
     assert not (tmp_path / ".staging-0").exists()
     assert not (tmp_path / ".previous-0").exists()
+
+
+def test_recovery_barriers_on_every_rank_when_path_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """A node-local save_path exists only on rank 0; every rank must barrier."""
+    import speculators.train.checkpointer as checkpointer
+
+    barriers: list[int] = []
+    monkeypatch.setattr(checkpointer, "is_distributed", lambda: True)
+    monkeypatch.setattr(checkpointer.dist, "barrier", lambda: barriers.append(1))
+    for rank in (0, 1):
+        barriers.clear()
+        monkeypatch.setattr(checkpointer, "get_rank", lambda rank=rank: rank)
+        checkpointer.SingleGPUCheckpointer(str(tmp_path / f"missing-{rank}"))
+        assert barriers == [1], f"rank {rank} skipped the recovery barrier"

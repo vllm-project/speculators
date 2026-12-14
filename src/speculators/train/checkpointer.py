@@ -125,25 +125,27 @@ class BaseCheckpointer:
         the last good checkpoint, so restore it. Leftover staging directories
         are incomplete and are removed.
         """
-        if not self.path.exists():
-            return
+        # Every rank must reach the barrier: save_path can be node-local, so
+        # only rank 0 may see the recovery directories. Check the rank before
+        # the path, or the other ranks return while rank 0 waits.
         if is_distributed() and get_rank() != 0:
             dist.barrier()
             return
         recovered: list[str] = []
-        for child in list(self.path.iterdir()):
-            if not child.is_dir() or child.is_symlink():
-                continue
-            if child.name.startswith(self.STAGING_PREFIX):
-                shutil.rmtree(child, ignore_errors=True)
-            elif child.name.startswith(self.PREVIOUS_PREFIX):
-                epoch = child.name[len(self.PREVIOUS_PREFIX) :]
-                final = self.path / epoch
-                if final.exists():
+        if self.path.exists():
+            for child in list(self.path.iterdir()):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                if child.name.startswith(self.STAGING_PREFIX):
                     shutil.rmtree(child, ignore_errors=True)
-                else:
-                    child.replace(final)
-                    recovered.append(epoch)
+                elif child.name.startswith(self.PREVIOUS_PREFIX):
+                    epoch = child.name[len(self.PREVIOUS_PREFIX) :]
+                    final = self.path / epoch
+                    if final.exists():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.replace(final)
+                        recovered.append(epoch)
         if recovered:
             self._fsync_directory(self.path)
             logger.warning(
