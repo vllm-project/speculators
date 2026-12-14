@@ -47,16 +47,17 @@ def _dspark_forward(loss_mask):
     return None, loss, metrics
 
 
-def _eagle3_forward(loss_mask):
-    # Like eagle3/core.py: a masked-mean loss and loss_total=1 for every batch.
-    loss = torch.tensor(1.5 if loss_mask.any() else 0.0)
-    return None, loss, {"loss_sum": loss.clone(), "loss_total": torch.ones(())}
-
-
-def _unpaired_forward(loss_mask):
-    # Like MTP's loss_step_{step}: a per-batch value with no _sum/_total pair.
-    value = torch.tensor(2.0 if loss_mask.any() else 0.0)
-    return None, value, {"loss_step_0": value}
+def _mtp_forward(loss_mask):
+    # Like mtp/core.py: a token-weighted loss_sum/loss_total pair plus an
+    # unpaired per-step mean, loss_step_{step}, which is 0 for an empty batch.
+    count = loss_mask.sum()
+    step_sum = 2.0 * count.float()
+    metrics = {
+        "loss_sum": step_sum,
+        "loss_total": count,
+        "loss_step_0": step_sum / count.clamp(min=1),
+    }
+    return None, step_sum, metrics
 
 
 _model = _Model(_dspark_forward)
@@ -96,8 +97,8 @@ def _val_epoch(batches, model=_model, is_distributed=False):
     return inspect.unwrap(Trainer.val_epoch)(trainer, 0)
 
 
-@pytest.mark.parametrize("forward", [_dspark_forward, _eagle3_forward])
-def test_empty_batches_do_not_lower_validation_loss(forward):
+@pytest.mark.parametrize("forward", [_dspark_forward, _mtp_forward])
+def test_empty_batches_do_not_change_validation_metrics(forward):
     model = _Model(forward)
     real_only = _val_epoch([_real_batch() for _ in range(4)], model=model)
     with_empty = _val_epoch(
@@ -106,21 +107,13 @@ def test_empty_batches_do_not_lower_validation_loss(forward):
     )
 
     assert real_only["loss_epoch"] > 0
-    assert with_empty["loss_epoch"] == pytest.approx(real_only["loss_epoch"])
+    assert with_empty == pytest.approx(real_only)
 
 
-@pytest.mark.parametrize("forward", [_dspark_forward, _eagle3_forward])
+@pytest.mark.parametrize("forward", [_dspark_forward, _mtp_forward])
 def test_validation_with_no_data_returns_none(forward):
     batches = [_empty_batch() for _ in range(4)]
     assert _val_epoch(batches, model=_Model(forward)) is None
-
-
-def test_unpaired_metric_is_averaged_over_non_empty_batches():
-    metrics = _val_epoch(
-        [_real_batch(), _empty_batch()], model=_Model(_unpaired_forward)
-    )
-
-    assert metrics["loss_step_0_epoch"] == pytest.approx(2.0)
 
 
 def _reduce_with_other_rank(monkeypatch, other_rank):
@@ -166,10 +159,11 @@ def test_other_rank_data_is_counted_when_this_rank_is_empty(monkeypatch):
 def test_unpaired_metric_divides_by_global_non_empty_count(monkeypatch):
     # This rank: two real batches (2.0 each) and one empty. Other rank: one real
     # batch with value 8.0. Reduced: (2 + 2 + 8) / 3 non-empty batches = 4.0.
-    other = {"loss_step_0": torch.tensor(8.0), **_counted(1)}
+    other = {**_mtp_forward(_real_batch()["loss_mask"])[2], **_counted(1)}
+    other["loss_step_0"] = torch.tensor(8.0)
     _reduce_with_other_rank(monkeypatch, lambda _metrics: other)
 
     batches = [_real_batch(), _real_batch(), _empty_batch()]
-    metrics = _val_epoch(batches, model=_Model(_unpaired_forward), is_distributed=True)
+    metrics = _val_epoch(batches, model=_Model(_mtp_forward), is_distributed=True)
 
     assert metrics["loss_step_0_epoch"] == pytest.approx(4.0)

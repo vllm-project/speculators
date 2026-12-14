@@ -901,10 +901,10 @@ class Trainer:
                 )
 
             # A batch whose samples all failed hidden-state generation is padding
-            # only. Models that count loss_total per batch (EAGLE-3, MTP) and the
-            # unpaired metrics would still average it in as a zero. Its forward
-            # still runs to keep ranks in step, and zeroing keeps the reduced keys
-            # identical on every rank.
+            # only. Token-weighted _sum/_total pairs ignore it, but unpaired
+            # metrics (such as MTP's loss_step_*) would average it in as a zero.
+            # Its forward still runs to keep ranks in step, and zeroing keeps the
+            # reduced keys identical on every rank.
             if locally_empty:
                 metrics = {k: torch.zeros_like(v) for k, v in metrics.items()}
             else:
