@@ -1,6 +1,6 @@
 # Algorithm Decision Guide
 
-Speculators currently supports six speculative decoding algorithms: **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, and **MTP**. All are lossless -- they produce output from the same distribution as the target model.
+Speculators currently supports seven speculative decoding algorithms: **Eagle-3**, **Eagle-4**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, and **MTP**. All are lossless -- they produce output from the same distribution as the target model.
 
 > ⚠️ **Warning: P-EAGLE is deprecated**
 >
@@ -9,6 +9,8 @@ Speculators currently supports six speculative decoding algorithms: **Eagle-3**,
 ## How They Differ
 
 **Eagle-3** predicts draft tokens autoregressively, one at a time.
+
+**Eagle-4** extends Eagle-3 with per-layer auxiliary normalization, post-norm feedback, and sliding-window draft attention. Only the dense Stage 1 drafter is implemented so far; the low-rank candidate head and native export are not.
 
 **P-EAGLE** extends Eagle-3 with parallel multi-token prediction across multiple depths, using COD sampling for memory-efficient training.
 
@@ -20,27 +22,28 @@ Speculators currently supports six speculative decoding algorithms: **Eagle-3**,
 
 **MTP** finetunes the model's native multi-token prediction head on domain-specific data. Unlike the other algorithms, MTP does not train from scratch -- it starts from pre-existing MTP layers and is only available for models with native MTP support.
 
-Eagle-3, P-EAGLE, DFlash, and DSpark can be paired with any supported verifier model (including quantized variants) -- the draft architecture is independent of the verifier architecture. DFlash2 currently requires the verifier's full, unquantized language-model head because its selector operates in the complete verifier vocabulary. MTP requires a model with native MTP layers (e.g. Qwen3-Next, Qwen3.5).
+Eagle-3, Eagle-4, P-EAGLE, DFlash, and DSpark can be paired with any supported verifier model (including quantized variants) -- the draft architecture is independent of the verifier architecture. Eagle-4 and DFlash2 both require the verifier's full vocabulary: Eagle-4 because it never prunes the draft vocabulary, DFlash2 because its selector operates in the complete verifier vocabulary. MTP requires a model with native MTP layers (e.g. Qwen3-Next, Qwen3.5).
 
 ## Current Support
 
-|                     | Eagle-3       | P-EAGLE             | DFlash              | DFlash2              | DSpark              | MTP                         |
-| ------------------- | ------------- | ------------------- | ------------------- | -------------------- | ------------------- | --------------------------- |
-| **Draft layers**    | Llama-style   | Llama-style         | Qwen3-style         | Qwen3-style          | Qwen3-style         | Native MTP layers           |
-| **Verifier models** | Any supported | Any supported       | Any supported       | Full vocabulary only | Any supported       | Models with native MTP only |
-| **Training mode**   | From scratch  | From scratch        | From scratch        | Experimental         | From scratch        | Finetune existing MTP head  |
-| **Speculators**     | Mature        | Newer, growing fast | Newer, growing fast | Experimental         | Newer, growing fast | Newer, growing fast         |
-| **vLLM**            | Mature        | Newer, growing fast | Newer, growing fast | Experimental         | Newer, growing fast | Newer, growing fast         |
+|                     | Eagle-3       | Eagle-4              | P-EAGLE             | DFlash              | DFlash2              | DSpark              | MTP                         |
+| ------------------- | ------------- | -------------------- | ------------------- | ------------------- | -------------------- | ------------------- | --------------------------- |
+| **Draft layers**    | Llama-style   | Llama-style          | Llama-style         | Qwen3-style         | Qwen3-style          | Qwen3-style         | Native MTP layers           |
+| **Verifier models** | Any supported | Full vocabulary only | Any supported       | Any supported       | Full vocabulary only | Any supported       | Models with native MTP only |
+| **Training mode**   | From scratch  | From scratch         | From scratch        | From scratch        | Experimental         | From scratch        | Finetune existing MTP head  |
+| **Speculators**     | Mature        | Stage 1 only         | Newer, growing fast | Newer, growing fast | Experimental         | Newer, growing fast | Newer, growing fast         |
+| **vLLM**            | Mature        | Not yet              | Newer, growing fast | Newer, growing fast | Experimental         | Newer, growing fast | Newer, growing fast         |
 
-Eagle-3 has been available longer and has broader support in both Speculators and vLLM. P-EAGLE, DFlash, DSpark, and MTP were added more recently and support is improving rapidly. DFlash2 is an experimental prototype pending broader training and serving evaluation.
+Eagle-3 has been available longer and has broader support in both Speculators and vLLM. Eagle-4 currently trains the dense Stage 1 drafter only; the low-rank candidate head that EAGLE-4 inference frameworks expect, and the native `LlamaForCausalLMEagle4` export format, are not implemented yet, so Stage 1 checkpoints cannot be served as Eagle-4. P-EAGLE, DFlash, DSpark, and MTP were added more recently and support is improving rapidly. DFlash2 is an experimental prototype pending broader training and serving evaluation.
 
 ## Which Should I Use?
 
-If you're unsure, start with Eagle-3 -- it has the most mature tooling and documentation. P-EAGLE offers parallel multi-token prediction with an Eagle-3-based architecture, but it is **DEPRECATED**; see its [guide](peagle.md) for the removal timeline. DFlash offers single-forward-pass block prediction. DFlash2 adds local convolution and candidate reranking, while DSpark adds intra-block dependencies and confidence scheduling. If your model already has native MTP layers (e.g. Qwen3-Next, Qwen3.5), MTP finetuning lets you improve the existing MTP head on domain-specific data without training a separate draft model.
+If you're unsure, start with Eagle-3 -- it has the most mature tooling and documentation. Eagle-4 is the newer Eagle-family variant but only its dense Stage 1 drafter is implemented. P-EAGLE offers parallel multi-token prediction with an Eagle-3-based architecture, but it is **DEPRECATED**; see its [guide](peagle.md) for the removal timeline. DFlash offers single-forward-pass block prediction. DFlash2 adds local convolution and candidate reranking, while DSpark adds intra-block dependencies and confidence scheduling. If your model already has native MTP layers (e.g. Qwen3-Next, Qwen3.5), MTP finetuning lets you improve the existing MTP head on domain-specific data without training a separate draft model.
 
 For more details on each algorithm, see:
 
 - [Eagle-3](eagle3.md)
+- [Eagle-4](eagle4.md)
 - [P-EAGLE](peagle.md)
 - [DFlash](dflash.md)
 - [DFlash2](dflash2.md)

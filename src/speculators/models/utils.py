@@ -128,20 +128,24 @@ DEFAULT_TARGET_LAYER_IDS_WARNING = (
 )
 
 
+def verifier_capture_depth(verifier_name_or_path: str, trust_remote_code: bool) -> int:
+    """Return the final capture index, including logical layers for looped models."""
+    verifier_config = get_verifier_config(
+        verifier_name_or_path,
+        trust_remote_code=trust_remote_code,
+    )
+    return (
+        getattr(verifier_config, "total_num_hidden_layers", None)
+        or verifier_config.num_hidden_layers
+    )
+
+
 def resolve_target_layer_ids(
     target_layer_ids: list[int] | None,
     verifier_name_or_path: str,
     trust_remote_code: bool = False,
 ) -> list[int]:
-    verifier_config = get_verifier_config(
-        verifier_name_or_path,
-        trust_remote_code=trust_remote_code,
-    )
-    # Looped Transformers configs expose logical depth separately.
-    num_layers = (
-        getattr(verifier_config, "total_num_hidden_layers", None)
-        or verifier_config.num_hidden_layers
-    )
+    num_layers = verifier_capture_depth(verifier_name_or_path, trust_remote_code)
 
     if target_layer_ids is None:
         explicit = False
