@@ -9,18 +9,14 @@ the regular speculator preprocessing pipeline's render-boundary loss masks.
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from datasets import Dataset as HFDataset
-
 from speculators.data_generation.agentic_trace_events import read_completed_pi_messages
 from speculators.data_generation.preprocessing import (
+    BoundaryRow,
     ProcessorLike,
-    _normalize_conversation,
-    _render_boundary_rows,
-    build_speculator_training_dataset,
+    _render_conversation_rows,
 )
 
 __all__ = ["pi_messages_to_conversation", "rows_from_pi_trace"]
@@ -141,105 +137,37 @@ def pi_messages_to_conversation(
     return conversation, tools
 
 
-def _to_list(values: Any) -> list[int]:
-    """Normalize a dataset cell (list, tensor, or array) to a Python list."""
-    if hasattr(values, "tolist"):
-        return values.tolist()
-    return list(values)
-
-
-def _tool_arguments_as_mappings(conversation: list[dict]) -> bool:
-    """Convert JSON argument strings to mappings for tokenizer chat templates."""
-    for turn in conversation:
-        for call in turn.get("tool_calls") or []:
-            function = call.get("function") or {}
-            arguments = function.get("arguments")
-            if isinstance(arguments, str):
-                try:
-                    function["arguments"] = json.loads(arguments)
-                except json.JSONDecodeError:
-                    return False
-    return True
-
-
-def _single_trace_row(  # noqa: PLR0911
-    conversation: list[dict],
-    tools: list[dict] | None,
+def _single_trace_row(
+    boundaries: list[BoundaryRow],
     *,
     processor: ProcessorLike,
-    render_endpoint: str,
     seq_length: int,
     primary_id: str,
 ) -> dict | None:
-    """Render one full trace and truncate it to the training window."""
-    normalized = _normalize_conversation(conversation)
-    if not normalized:
-        return None
-    render_limit = max(seq_length, 32768)
-    try:
-        boundaries = _render_boundary_rows(
-            normalized,
-            render_endpoint,
-            render_limit,
-            tools=tools,
-        )
-    except (TypeError, ValueError):
-        return None
+    """Merge the turn masks only when every turn has the same token history."""
     if not boundaries:
         return None
-
-    tokenizer = getattr(processor, "tokenizer", processor)
-    render = getattr(tokenizer, "apply_chat_template", None)
-    if render is None:
-        return None
-    prepared = deepcopy(conversation)
-    if not _tool_arguments_as_mappings(prepared):
-        return None
-    try:
-        encoded = render(
-            prepared,
-            tools=tools,
-            tokenize=True,
-            add_generation_prompt=False,
-            return_assistant_tokens_mask=True,
-        )
-    except (TypeError, ValueError):
-        return None
-    input_ids = _to_list(encoded.get("input_ids", []))
-    assistant_masks = _to_list(encoded.get("assistant_masks", []))
-    if not input_ids or len(input_ids) != len(assistant_masks):
-        return None
-
-    loss_mask = [1 if value else 0 for value in assistant_masks]
-    if not any(loss_mask):
-        loss_mask = [0] * len(input_ids)
-        for row in boundaries:
-            prefix = _to_list(row["input_ids"])
-            if input_ids[: len(prefix)] != prefix:
-                return None
-            for index, value in enumerate(row["loss_mask"]):
-                if value:
-                    loss_mask[index] = 1
+    input_ids = boundaries[-1]["input_ids"][:seq_length]
+    loss_mask = [0] * len(input_ids)
+    for row in boundaries:
+        prefix = row["input_ids"][:seq_length]
+        if input_ids[: len(prefix)] != prefix:
+            return None
+        for index, value in enumerate(row["loss_mask"][:seq_length]):
+            if value:
+                loss_mask[index] = 1
     if not any(loss_mask):
         return None
-
-    input_ids = input_ids[:seq_length]
-    loss_mask = loss_mask[:seq_length]
-    if not any(loss_mask):
-        return None
-    decode = getattr(processor, "decode", None)
-    text = decode(input_ids) if callable(decode) else tokenizer.decode(input_ids)
     return {
         "id": f"{primary_id}_trace",
         "primary_id": primary_id,
         "input_ids": input_ids,
         "loss_mask": loss_mask,
-        "text": text,
+        "text": processor.decode(input_ids),
         "metadata": {
             "instance_id": primary_id,
             "source": "pi",
             "row_mode": "per_trace",
-            "truncated": len(_to_list(encoded.get("input_ids", []))) > seq_length,
         },
     }
 
@@ -259,42 +187,32 @@ def rows_from_pi_trace(
     messages = read_completed_pi_messages(Path(trace_path))
     conversation, tools = pi_messages_to_conversation(messages)
 
+    # Render directly: a one-trace Dataset.map adds a worker process and can
+    # fork from the background incremental render thread.
+    boundaries = (
+        _render_conversation_rows(conversation, tools, 0, render_endpoint, seq_length)
+        or []
+    )
     if row_mode == "per_trace":
-        row = _single_trace_row(
-            conversation,
-            tools,
+        merged_row = _single_trace_row(
+            boundaries,
             processor=processor,
-            render_endpoint=render_endpoint,
             seq_length=seq_length,
             primary_id=primary_id,
         )
-        if row is not None:
-            return [row]
+        if merged_row is not None:
+            return [merged_row]
 
-    sample: dict[str, Any] = {"conversations": conversation}
-    if tools is not None:
-        # Keep tools as an opaque JSON string: Arrow unions heterogeneous
-        # parameter structs when each tool is its own column value, injecting
-        # null-valued keys that alter the rendered prompt.
-        sample["tools"] = json.dumps(tools)
-    dataset = HFDataset.from_list([sample])
-
-    built = build_speculator_training_dataset(
-        dataset,
-        processor,
-        max_length=seq_length,
-        num_proc=1,
-        render_endpoint=render_endpoint,
-        minimum_valid_tokens=1,
-    )
-
+    # Reuse the same renders when the template changes earlier turns.
     rows: list[dict] = []
-    for index, row in enumerate(built):
-        input_ids = _to_list(row["input_ids"])
-        loss_mask = _to_list(row["loss_mask"])
+    for row in boundaries:
+        input_ids = row["input_ids"][:seq_length]
+        loss_mask = [bool(value) for value in row["loss_mask"][:seq_length]]
+        if not any(loss_mask):
+            continue
         rows.append(
             {
-                "id": f"{primary_id}_gen{index}",
+                "id": f"{primary_id}_gen{len(rows)}",
                 "primary_id": primary_id,
                 "input_ids": input_ids,
                 "loss_mask": loss_mask,

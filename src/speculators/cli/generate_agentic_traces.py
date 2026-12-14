@@ -302,7 +302,13 @@ def _report_rollouts(path: Path, tasks: list[dict], results: list[dict]) -> list
     return succeeded
 
 
-def _validate_limits(limit: int | None, max_samples: int | None) -> None:
+def _validate_generation_options(
+    limit: int | None, max_samples: int | None, seq_length: int, row_mode: str
+) -> None:
+    if row_mode not in ("per_turn", "per_trace"):
+        raise typer.BadParameter("--row-mode must be per_turn or per_trace")
+    if seq_length <= 0:
+        raise typer.BadParameter(f"--seq-length must be positive, got {seq_length}")
     if limit is not None and limit < 0:
         raise typer.BadParameter(f"--limit must be non-negative, got {limit}")
     if max_samples is not None and max_samples < 0:
@@ -462,7 +468,7 @@ def _run_generate(
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 
-    _validate_limits(limit, max_samples)
+    _validate_generation_options(limit, max_samples, seq_length, row_mode)
 
     output_path = Path(output)
     if resume_from is not None and not keep_traces:
@@ -630,7 +636,7 @@ def generate_agentic_traces(
         str,
         typer.Option(
             "--row-mode",
-            help="Row layout: per_turn (one row per assistant turn) or per_trace",
+            help="Row layout: per_turn, or per_trace when turns share a token prefix",
         ),
     ] = "per_turn",
     limit: Annotated[

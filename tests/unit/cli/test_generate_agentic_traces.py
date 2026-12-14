@@ -184,8 +184,9 @@ def test_incremental_render_flushes_before_slow_trace_finishes(tmp_path):
 
 
 class TestGenerateAgenticTracesRun:
+    @pytest.mark.parametrize("row_mode", ["per_turn", "per_trace"])
     def test_render_preflight_uses_render_route_before_rollouts(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, row_mode
     ):
         probes = []
 
@@ -200,7 +201,9 @@ class TestGenerateAgenticTracesRun:
         def on_generate(_):
             assert len(probes) == 1
 
-        run_generate(tmp_path, monkeypatch, post=post, on_generate=on_generate)
+        run_generate(
+            tmp_path, monkeypatch, post=post, on_generate=on_generate, row_mode=row_mode
+        )
 
     @pytest.mark.parametrize(
         ("response", "message"),
@@ -301,6 +304,18 @@ class TestGenerateAgenticTracesRun:
     def test_negative_limits_are_rejected(self, tmp_path, monkeypatch, option, value):
         with pytest.raises(typer.BadParameter, match=f"--{option.replace('_', '-')}"):
             run_generate(tmp_path, monkeypatch, **{option: value})
+
+    @pytest.mark.parametrize(
+        ("option", "value"), [("row_mode", "unknown"), ("seq_length", 0)]
+    )
+    def test_invalid_row_settings_fail_before_preflight(
+        self, tmp_path, monkeypatch, option, value
+    ):
+        def post(*args, **kwargs):
+            pytest.fail("render probe ran with invalid row settings")
+
+        with pytest.raises(typer.BadParameter, match=f"--{option.replace('_', '-')}"):
+            run_generate(tmp_path, monkeypatch, post=post, **{option: value})
 
     @pytest.mark.parametrize("missing", [{}, {"task-image": ["task-1", "task-2"]}])
     def test_branch_preflight(self, tmp_path, monkeypatch, caplog, missing):

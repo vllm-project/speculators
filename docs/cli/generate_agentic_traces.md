@@ -87,7 +87,9 @@ speculators generate-agentic-traces \
 
 - **`--render-endpoint`** (str, required) Base URL of the vLLM server used to render traces (e.g. `http://localhost:8000`).
 
-- **`--seq-length`** (int, default: `32768`) Maximum sequence length of an output row.
+- **`--seq-length`** (int, default: `32768`) Positive maximum sequence length of an output row, used for the render probe and both row modes.
+
+- **`--row-mode`** (`per_turn` or `per_trace`, default: `per_turn`) `per_turn` writes one row per assistant turn. `per_trace` merges the turn loss masks into one row when each rendered turn is a token prefix of the last rendered turn, avoiding repeated history. If a template rewrites earlier turns, the command keeps separate rows and marks them `per_turn_fallback`. Only supervised tokens within `--seq-length` are retained.
 
 - **`--incremental-render`** (flag) Render completed traces in one background worker while other rollouts continue. Rows are appended to `<output>.partial.jsonl` in completion order and are readable during the run. The preview is uncapped; `--max-samples` and input ordering still apply to the final `--output`. The preview is removed after a successful write and reset when the next incremental run starts.
 

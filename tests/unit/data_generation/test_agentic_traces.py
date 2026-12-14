@@ -1,15 +1,19 @@
 """Tests for Pi trace conversion into speculator-format rows."""
 
 import json
+from typing import TYPE_CHECKING, cast
 
+import httpx
 import pytest
-from datasets import Dataset as HFDataset
 
-from speculators.data_generation import agentic_traces
+from speculators.data_generation import agentic_traces, render_client
 from speculators.data_generation.agentic_traces import (
     pi_messages_to_conversation,
     rows_from_pi_trace,
 )
+
+if TYPE_CHECKING:
+    from speculators.data_generation.preprocessing import ProcessorLike
 
 
 def _pi_messages():
@@ -150,71 +154,88 @@ class _FakeProcessor:
         return f"<{len(input_ids)} tokens>"
 
 
-class _FakeTokenizer:
-    def apply_chat_template(self, conversation, **kwargs):
-        return {
-            "input_ids": [1, 2, 3, 4],
-            "assistant_masks": [0, 0, 1, 1],
-        }
-
-
-class _TraceProcessor(_FakeProcessor):
-    tokenizer = _FakeTokenizer()
-
-
 def _capture_conversations(tmp_path, monkeypatch, events):
-    """Run a synthetic trace through the builder and return its conversation."""
+    """Capture the conversation sent to the shared renderer."""
     trace_path = tmp_path / "pi.jsonl"
     trace_path.write_text("\n".join(json.dumps(e) for e in events) + "\n")
 
-    captured = {}
+    captured: list[dict] = []
 
-    def fake_build(dataset, processor, max_length, num_proc, **kwargs):
-        captured["dataset"] = dataset
-        return HFDataset.from_list([])
+    def render(conversation, *args):
+        captured.extend(conversation)
+        return []
 
-    monkeypatch.setattr(agentic_traces, "build_speculator_training_dataset", fake_build)
+    monkeypatch.setattr(agentic_traces, "_render_conversation_rows", render)
     rows_from_pi_trace(
         trace_path,
-        processor=_FakeProcessor(),
+        processor=cast("ProcessorLike", _FakeProcessor()),
         render_endpoint="http://localhost:8000",
         seq_length=64,
         primary_id="inst.abc",
     )
-    return captured["dataset"][0]["conversations"]
+    return captured
 
 
-def test_rows_from_pi_trace_per_trace_returns_one_row(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("row_mode", "second_history_token", "seq_length", "merged"),
+    [
+        ("per_turn", 13, 8, False),
+        ("per_trace", 13, 8, True),
+        ("per_trace", 13, 6, True),
+        ("per_trace", 99, 8, False),
+    ],
+)
+def test_trace_row_modes_use_rendered_prefixes(
+    tmp_path, monkeypatch, row_mode, second_history_token, seq_length, merged
+):
     trace_path = tmp_path / "pi.jsonl"
-    event = {"type": "agent_end", "messages": _pi_messages(), "willRetry": False}
-    trace_path.write_text(json.dumps(event) + "\n")
-    boundaries = [
-        {"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1], "conv": []},
-        {"input_ids": [1, 2, 3, 4], "loss_mask": [0, 0, 1, 1], "conv": []},
+    messages = [
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer"}]},
+        {"role": "user", "content": "follow-up"},
+        {"role": "assistant", "content": [{"type": "text", "text": "response"}]},
     ]
-    monkeypatch.setattr(
-        agentic_traces, "_normalize_conversation", lambda conversation: conversation
+    trace_path.write_text(
+        json.dumps({"type": "agent_end", "messages": messages}) + "\n"
     )
-    monkeypatch.setattr(
-        agentic_traces, "_render_boundary_rows", lambda *args, **kwargs: boundaries
-    )
-    # Final conv must match the normalized conversation for the merge to apply.
-    conversation, _ = pi_messages_to_conversation(_pi_messages())
-    boundaries[-1]["conv"] = conversation
+    renders = [
+        [11, 12],
+        [11, 12, 13],
+        [11, 12, second_history_token, 21, 22],
+        [11, 12, second_history_token, 21, 22, 23, 24],
+    ]
+    requests: list[int] = []
 
+    def post(url, *, json, timeout):
+        size = len(json["messages"])
+        requests.append(size)
+        assert json["truncate_prompt_tokens"] == seq_length
+        assert json["add_generation_prompt"] is (size % 2 == 1)
+        return httpx.Response(200, json={"token_ids": renders[size - 1][:seq_length]})
+
+    monkeypatch.setattr(render_client, "_post", post)
     rows = rows_from_pi_trace(
         trace_path,
-        processor=_TraceProcessor(),
+        processor=cast("ProcessorLike", _FakeProcessor()),
         render_endpoint="http://localhost:8000",
-        seq_length=64,
+        seq_length=seq_length,
         primary_id="inst.abc",
-        row_mode="per_trace",
+        row_mode=row_mode,
     )
 
-    assert len(rows) == 1
-    assert rows[0]["id"] == "inst.abc_trace"
-    assert rows[0]["loss_mask"] == [0, 0, 1, 1]
-    assert rows[0]["metadata"]["row_mode"] == "per_trace"
+    assert requests == [1, 2, 3, 4]  # No extra renders on fallback.
+    if merged:
+        assert [row["id"] for row in rows] == ["inst.abc_trace"]
+        assert rows[0]["input_ids"] == renders[-1][:seq_length]
+        assert rows[0]["loss_mask"] == [0, 0, 1, 0, 0, 1, 1][:seq_length]
+        assert rows[0]["metadata"]["row_mode"] == "per_trace"
+    else:
+        assert [row["input_ids"] for row in rows] == [renders[1], renders[3]]
+        assert [row["loss_mask"] for row in rows] == [[0, 0, 1], [0, 0, 0, 0, 0, 1, 1]]
+        if row_mode == "per_trace":
+            assert all(
+                row["metadata"]["row_mode"] == "per_turn_fallback" for row in rows
+            )
 
 
 def test_rows_from_pi_trace_rejects_unknown_row_mode(tmp_path):
@@ -224,7 +245,7 @@ def test_rows_from_pi_trace_rejects_unknown_row_mode(tmp_path):
     with pytest.raises(ValueError, match="unsupported row_mode"):
         rows_from_pi_trace(
             trace_path,
-            processor=_FakeProcessor(),
+            processor=cast("ProcessorLike", _FakeProcessor()),
             render_endpoint="http://localhost:8000",
             seq_length=64,
             primary_id="inst.abc",
@@ -399,7 +420,7 @@ def test_rows_from_pi_trace_keeps_other_stop_reasons(tmp_path, monkeypatch):
     assert conversation[-1]["content"] == "partial"
 
 
-def test_rows_from_pi_trace_uses_builder(tmp_path, monkeypatch):
+def test_rows_from_pi_trace_formats_rendered_turns(tmp_path, monkeypatch):
     trace_path = tmp_path / "pi.jsonl"
     events = [
         {"type": "agent_start"},
@@ -408,39 +429,32 @@ def test_rows_from_pi_trace_uses_builder(tmp_path, monkeypatch):
     ]
     trace_path.write_text("\n".join(json.dumps(e) for e in events) + "\n")
 
-    captured = {}
+    def render(conversation, tools, index, render_endpoint, max_length):
+        assert max_length == 64
+        assert render_endpoint == "http://localhost:8000"
+        # Both agent_end events re-emit the system and user prompts.
+        assert [turn["role"] for turn in conversation] == [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+        ]
+        assert tools == _pi_messages()[0]["toolsAdded"]
+        return [
+            {"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]},
+            {"input_ids": [1, 4], "loss_mask": [0, 1]},
+        ]
 
-    def fake_build(dataset, processor, max_length, num_proc, **kwargs):
-        captured["dataset"] = dataset
-        captured["max_length"] = max_length
-        captured["num_proc"] = num_proc
-        captured.update(kwargs)
-        return HFDataset.from_list(
-            [
-                {"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]},
-                {"input_ids": [1, 4], "loss_mask": [0, 1]},
-            ]
-        )
-
-    monkeypatch.setattr(agentic_traces, "build_speculator_training_dataset", fake_build)
+    monkeypatch.setattr(agentic_traces, "_render_conversation_rows", render)
 
     rows = rows_from_pi_trace(
         trace_path,
-        processor=_FakeProcessor(),
+        processor=cast("ProcessorLike", _FakeProcessor()),
         render_endpoint="http://localhost:8000",
         seq_length=64,
         primary_id="inst.abc",
     )
-
-    assert captured["max_length"] == 64
-    assert captured["num_proc"] == 1
-    assert captured["render_endpoint"] == "http://localhost:8000"
-    assert captured["minimum_valid_tokens"] == 1
-    # Both agent_end events describe the same conversation, so dedup leaves it.
-    assert captured["dataset"][0]["conversations"][-1]["role"] == "tool"
-    assert isinstance(captured["dataset"][0]["tools"], str)
-    parsed_tools = json.loads(captured["dataset"][0]["tools"])
-    assert parsed_tools == _pi_messages()[0]["toolsAdded"]
 
     assert [row["id"] for row in rows] == ["inst.abc_gen0", "inst.abc_gen1"]
     assert [row["primary_id"] for row in rows] == ["inst.abc", "inst.abc"]
@@ -492,28 +506,16 @@ def test_rows_from_pi_trace_preserves_heterogeneous_tools(tmp_path, monkeypatch)
         json.dumps({"type": "agent_end", "messages": messages}) + "\n"
     )
 
-    captured = {}
+    def post(url, *, json, timeout):
+        assert json["tools"] == tools
+        ids = [1, 2] if json["add_generation_prompt"] else [1, 2, 3]
+        return httpx.Response(200, json={"token_ids": ids})
 
-    def fake_build(dataset, processor, max_length, num_proc, **kwargs):
-        captured["dataset"] = dataset
-        return HFDataset.from_list([])
-
-    monkeypatch.setattr(agentic_traces, "build_speculator_training_dataset", fake_build)
-
-    rows_from_pi_trace(
+    monkeypatch.setattr(render_client, "_post", post)
+    assert rows_from_pi_trace(
         trace_path,
-        processor=_FakeProcessor(),
+        processor=cast("ProcessorLike", _FakeProcessor()),
         render_endpoint="http://localhost:8000",
         seq_length=64,
         primary_id="inst.abc",
     )
-
-    cell = captured["dataset"][0]["tools"]
-    assert isinstance(cell, str)
-    parsed = json.loads(cell)
-    assert parsed == tools
-    for tool, original in zip(parsed, tools, strict=True):
-        assert (
-            tool["function"]["parameters"]["properties"]
-            == (original["function"]["parameters"]["properties"])
-        )
