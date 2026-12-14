@@ -627,6 +627,21 @@ class XPressArgs(_Group):
     )
 
 
+class LiLiCorrArgs(_Group):
+    """LiLiCorr selector-loss weights."""
+
+    lilicorr_w_ce: float = Field(
+        default=0.25,
+        ge=0.0,
+        description="LiLiCorr: weight of the candidate-lattice cross-entropy term.",
+    )
+    lilicorr_w_pen: float = Field(
+        default=0.25,
+        ge=0.0,
+        description="LiLiCorr: weight of the target-weighted distractor penalty.",
+    )
+
+
 class PEagleArgs(_Group):
     num_depths: int = Field(
         default=8,
@@ -667,6 +682,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
     "xpress": XPressArgs,
+    "lilicorr": LiLiCorrArgs,
     "peagle": PEagleArgs,
     "mtp": MTPArgs,
 }
@@ -793,6 +809,7 @@ class TrainConfig(BaseSettings):
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
+    lilicorr: LiLiCorrArgs = Field(default_factory=LiLiCorrArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
     mtp: MTPArgs = Field(default_factory=MTPArgs)
 

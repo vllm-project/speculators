@@ -97,6 +97,7 @@ _ALGORITHM_GROUP_USERS: dict[str, frozenset[str]] = {
     "dflash2": frozenset({"dflash2"}),
     "dspark": frozenset({"dspark"}),
     "xpress": frozenset({"xpress"}),
+    "lilicorr": frozenset({"lilicorr"}),
     "peagle": frozenset({"peagle"}),
     "mtp": frozenset({"mtp"}),
 }
