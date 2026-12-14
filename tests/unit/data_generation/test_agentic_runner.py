@@ -15,10 +15,11 @@ from speculators.data_generation.agentic_runner import (
     run_pi_trace,
 )
 
+PROBLEM_STATEMENT = "Fix the bug."
 VALID = {
     "instance_id": "acme__pkg.abc123.1",
     "image_name": "acme-pkg:latest",
-    "problem_statement": "Fix the bug.",
+    "problem_statement": PROBLEM_STATEMENT,
     "repo": "acme/pkg",
     "FAIL_TO_PASS": ["tests/test_x.py::test_x"],
 }
@@ -54,9 +55,11 @@ def test_load_trace_tasks_from_jsonl_and_directory(tmp_path):
 
 
 def test_load_trace_tasks_from_hf_spec(monkeypatch):
-    captured = {}
+    captured: dict[str, str | None] = {}
 
-    def fake_load_dataset(hf_id, name=None, split=None):
+    def fake_load_dataset(
+        hf_id: str, name: str | None = None, split: str | None = None
+    ):
         captured.update(hf_id=hf_id, name=name, split=split)
         return [dict(VALID)]
 
@@ -140,7 +143,7 @@ def test_build_pi_prompt_includes_problem_and_workdir():
     prompt = build_pi_prompt(VALID)
 
     assert "/testbed" in prompt
-    assert VALID["problem_statement"] in prompt
+    assert PROBLEM_STATEMENT in prompt
 
 
 class _FakeContainer:

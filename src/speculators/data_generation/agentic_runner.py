@@ -327,7 +327,7 @@ def run_pi_trace(
         Dict with ``instance_id``, ``trace_path``, ``patch_path``, ``seconds``,
         ``error`` and ``error_kind`` (both ``None`` on success).
     """
-    import docker  # noqa: PLC0415
+    import docker  # type: ignore[import-not-found, import-untyped]  # noqa: PLC0415
 
     _require_docker_cli()
 
