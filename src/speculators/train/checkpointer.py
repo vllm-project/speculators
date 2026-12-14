@@ -238,7 +238,12 @@ class BaseCheckpointer:
         if not keep_dir.exists() or not keep_dir.is_dir():
             raise FileNotFoundError(f"Best epoch dir does not exist: {keep_dir}")
 
-        train_cmd_file = self.path / self.TRAIN_COMMAND_FILENAME
+        # Root provenance: run.yaml, train_command.txt, speculators.patch.
+        keep_names = {
+            self.TRAIN_COMMAND_FILENAME,
+            "run.yaml",
+            "speculators.patch",
+        }
 
         for child in self.path.iterdir():
             # Keep the symlink itself
@@ -249,7 +254,7 @@ class BaseCheckpointer:
             if child == keep_dir:
                 continue
 
-            if child == train_cmd_file:
+            if child.name in keep_names:
                 continue
 
             # Delete numbered epoch directories and any other stray dirs/files
@@ -311,6 +316,9 @@ class SingleGPUCheckpointer(BaseCheckpointer):
         full_state_dict = convert_float_dtype(
             full_state_dict, float_dtype or model.dtype
         )
+        remap_keys = getattr(model, "remap_checkpoint_keys_for_load", None)
+        if callable(remap_keys):
+            full_state_dict = remap_keys(full_state_dict)
         # Note: `strict=False` because we don't load the verifier weights
         model.load_state_dict(full_state_dict, strict=False)
 
@@ -370,6 +378,10 @@ class DistributedCheckpointer(BaseCheckpointer):
         full_state_dict = convert_float_dtype(
             full_state_dict, float_dtype or model.dtype
         )
+
+        remap_keys = getattr(model, "remap_checkpoint_keys_for_load", None)
+        if callable(remap_keys):
+            full_state_dict = remap_keys(full_state_dict)
 
         # Note: `strict=False` because we don't load the verifier weights
         set_model_state_dict(

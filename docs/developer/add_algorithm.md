@@ -39,6 +39,7 @@ Define how your algorithm is configured. The config stores hyperparameters, arch
 ```python
 from speculators import SpeculatorModelConfig
 
+
 @SpeculatorModelConfig.register("myalgo")
 class MyAlgoSpeculatorConfig(SpeculatorModelConfig):
     speculators_model_type: str = "myalgo"

@@ -16,12 +16,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_REQUEST_TIMEOUT = 120  # seconds
+DEFAULT_LOCK_TIMEOUT = 120.0  # seconds
 DEFAULT_MAX_RETRIES = 3
 RETRY_BACKOFF_BASE = 2  # seconds
+
+# Transient statuses worth retrying: request timeout, conflict, too-early, and
+# rate limiting, plus all 5xx. Other non-2xx replies (e.g. 400/401/404) are
+# permanent config/client errors and fail fast.
+SERVER_ERROR_STATUS = 500
+RETRYABLE_HTTP_STATUSES = {408, 409, 425, 429}
 
 
 class InvalidResponseError(Exception):
     pass
+
+
+def is_retryable_status(status: int) -> bool:
+    return status >= SERVER_ERROR_STATUS or status in RETRYABLE_HTTP_STATUSES
 
 
 def _handle_retry_error(
@@ -30,9 +41,14 @@ def _handle_retry_error(
     """Handle a retry-eligible error.
 
     Returns backoff seconds if the caller should retry, or ``None`` on the
-    final attempt.  Raises ``InvalidResponseError`` immediately.
+    final attempt.  Raises ``InvalidResponseError`` and permanent HTTP errors
+    from the OpenAI client (e.g. 400/404) immediately.
     """
     if isinstance(error, InvalidResponseError):
+        raise error
+    if isinstance(error, openai.APIStatusError) and not is_retryable_status(
+        error.status_code
+    ):
         raise error
     if attempt < total_attempts:
         backoff = RETRY_BACKOFF_BASE**attempt
@@ -44,7 +60,7 @@ def _handle_retry_error(
             backoff,
         )
         return backoff
-    logger.error("Request timed out after %d attempts: %s", total_attempts, error)
+    logger.error("Request failed after %d attempts: %s", total_attempts, error)
     return None
 
 
@@ -186,13 +202,18 @@ async def _poll_lock_async(fd, poll_interval):
 
 async def wait_for_lock_async(
     lock_path,
-    timeout=10.0,  # noqa: ASYNC109
+    timeout=DEFAULT_LOCK_TIMEOUT,  # noqa: ASYNC109
     poll_interval=0.1,
 ):
     fd = os.open(lock_path, os.O_RDWR)
     try:
         async with asyncio.timeout(timeout):
             await _poll_lock_async(fd, poll_interval)
+    except TimeoutError:
+        os.close(fd)
+        raise TimeoutError(
+            f"Timed out after {timeout}s waiting for lock: {lock_path}"
+        ) from None
     except BaseException:
         os.close(fd)
         raise
@@ -200,7 +221,7 @@ async def wait_for_lock_async(
     os.remove(lock_path)
 
 
-def wait_for_lock(lock_path, timeout=10.0, poll_interval=0.1):
+def wait_for_lock(lock_path, timeout=DEFAULT_LOCK_TIMEOUT, poll_interval=0.1):
     fd = os.open(lock_path, os.O_RDWR)
     try:
         deadline = time.monotonic() + timeout
@@ -211,7 +232,7 @@ def wait_for_lock(lock_path, timeout=10.0, poll_interval=0.1):
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
-                        f"Timed out waiting for lock: {lock_path}"
+                        f"Timed out after {timeout}s waiting for lock: {lock_path}"
                     ) from None
                 time.sleep(poll_interval)
     except BaseException:

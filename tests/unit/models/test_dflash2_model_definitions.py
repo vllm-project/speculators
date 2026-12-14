@@ -4,17 +4,20 @@ from typing import Any
 
 import pytest
 import torch
+from safetensors.torch import load_file
 from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 
 from speculators import SpeculatorModelConfig, SpeculatorsConfig, VerifierConfig
 from speculators.losses import resolve_loss_config
+from speculators.models.components import BlockLayout
 from speculators.models.dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from speculators.models.dflash2.metrics import (
-    compute_metrics as compute_dflash2_metrics,
-)
-from speculators.models.dflash2.metrics import (
+    SelectorTrainingOutput,
     compute_selector_loss,
     selector_training_candidates,
+)
+from speculators.models.dflash2.metrics import (
+    compute_metrics as compute_dflash2_metrics,
 )
 from speculators.models.dflash2.model_definitions import (
     CandidateSelector,
@@ -238,15 +241,16 @@ def test_candidate_codebooks_use_adamw_under_muon_optimizer():
 
 def _tiny_config(**overrides) -> DFlash2SpeculatorConfig:
     transformer_config = Qwen3Config(
-        hidden_size=16,
+        hidden_size=32,
         intermediate_size=32,
         num_hidden_layers=1,
         num_attention_heads=2,
         num_key_value_heads=1,
-        head_dim=8,
+        # TorchInductor requires a head dimension of at least 16 for FlexAttention.
+        head_dim=16,
         vocab_size=64,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    transformer_config._attn_implementation = "eager"
     values: dict[str, Any] = {
         "transformer_layer_config": transformer_config,
         "draft_vocab_size": 64,
@@ -262,11 +266,15 @@ def _tiny_config(**overrides) -> DFlash2SpeculatorConfig:
     return DFlash2SpeculatorConfig(**values)
 
 
-def test_model_uses_canonical_checkpoint_keys():
+def test_model_uses_canonical_checkpoint_keys(tmp_path):
     """Saved parameter names must load directly in the public vLLM implementation."""
     model = DFlash2DraftModel(_tiny_config())
-    state_keys = set(model.state_dict())
+    assert model.layers is model.backbone.layers
+    assert "layers" not in model._modules
+    assert "backbone.layers.0.attention_conv.base_kernel" in model.state_dict()
 
+    model.save_pretrained(tmp_path)
+    state_keys = load_file(tmp_path / "model.safetensors").keys()
     assert "layers.0.attention_conv.base_kernel" in state_keys
     assert "layers.0.attention_conv.kernel_projection.weight" in state_keys
     assert "layers.0.mlp_conv.base_kernel" in state_keys
@@ -309,32 +317,23 @@ def test_model_rejects_pruned_draft_vocabulary():
         DFlash2DraftModel(_tiny_config(draft_vocab_size=32))
 
 
-def test_predecessor_ids_shift_each_block_from_its_anchor():
-    model = DFlash2DraftModel(_tiny_config())
-    input_ids = torch.arange(16).unsqueeze(0)
-    anchored_block_indices = torch.tensor([2, 3, 4, 5, 8, 9, 10, 11])
-
-    predecessor_ids = model._predecessor_ids(
-        input_ids,
-        anchored_block_indices,
+@pytest.mark.parametrize(
+    ("sample_from_anchor", "expected"),
+    [
+        (False, [[2, 2, 3, 4], [8, 8, 9, 10]]),
+        (True, [[2, 3, 4, 5], [8, 9, 10, 11]]),
+    ],
+)
+def test_block_layout_predecessor_ids(sample_from_anchor, expected):
+    layout = BlockLayout(
+        anchor_positions=torch.tensor([2, 8]),
+        block_positions=torch.tensor([2, 3, 4, 5, 8, 9, 10, 11]),
+        loss_mask=torch.ones(1, 8),
+        block_size=4,
+        sample_from_anchor=sample_from_anchor,
     )
-
-    expected = torch.tensor([[2, 2, 3, 4], [8, 8, 9, 10]])
-    torch.testing.assert_close(predecessor_ids, expected)
-
-
-def test_predecessor_ids_sample_from_anchor():
-    model = DFlash2DraftModel(_tiny_config(sample_from_anchor=True))
-    input_ids = torch.arange(16).unsqueeze(0)
-    anchored_block_indices = torch.tensor([2, 3, 4, 5, 8, 9, 10, 11])
-
-    predecessor_ids = model._predecessor_ids(
-        input_ids,
-        anchored_block_indices,
-    )
-
-    expected = torch.tensor([[2, 3, 4, 5], [8, 9, 10, 11]])
-    torch.testing.assert_close(predecessor_ids, expected)
+    actual = layout.predecessor_ids(torch.arange(16).unsqueeze(0))
+    torch.testing.assert_close(actual, torch.tensor(expected))
 
 
 def test_selector_training_candidates_keep_strict_top_k_and_inject_missing_target():
@@ -434,7 +433,6 @@ def test_selector_loss_alpha_zero_preserves_unary_objective():
     unary_logits[0, 2, (target_ids[0, 2] + 2) % 7] = 5.0
     unary_logits.requires_grad_()
     loss_config = resolve_loss_config("ce", "eager")
-    tv_loss_fn = resolve_loss_config("tv", "eager")["tv"][0]
 
     expected, unary_metrics = compute_unary_metrics(
         unary_logits,
@@ -443,7 +441,6 @@ def test_selector_loss_alpha_zero_preserves_unary_objective():
         loss_mask,
         4,
         loss_config=loss_config,
-        tv_loss_fn=tv_loss_fn,
         gamma=4.0,
         confidence_head_alpha=0.0,
         per_position_loss_weight="fixed-exp-decay",
@@ -461,54 +458,131 @@ def test_selector_loss_alpha_zero_preserves_unary_objective():
     actual, metrics = compute_dflash2_metrics(
         unary_logits=unary_logits,
         targets=targets,
-        training_candidate_ids=training_candidate_ids,
-        candidate_logits=candidate_logits,
-        target_positions=target_positions,
-        contains_target=contains_target,
+        correction=SelectorTrainingOutput(
+            unary_candidate_ids=candidate_ids,
+            candidate_logits=candidate_logits,
+            target_positions=target_positions,
+            contains_target=contains_target,
+            selected_token_ids=target_ids,
+            target_ids=target_ids,
+        ),
         loss_mask=loss_mask,
         block_size=4,
         top_k=selector.top_k,
         loss_config=loss_config,
-        tv_loss_fn=tv_loss_fn,
         selector_loss_alpha=0.0,
     )
 
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(metrics["unary_loss_sum"], expected.detach())
+    torch.testing.assert_close(metrics["unary_loss_sum"], unary_metrics["loss_sum"])
+    torch.testing.assert_close(metrics["unary_loss_total"], unary_metrics["loss_total"])
     assert metrics["selector_loss_sum"] > 0
     # One selected draft token plus the verifier's bonus token.
     assert metrics["eal_sum"].item() == 2.0
     assert metrics["eal_total"].item() == 1.0
     # The inherited unary EAL would stop at the first drafted position.
     assert unary_metrics["eal_sum"].item() == 1.0
-    torch.testing.assert_close(
-        metrics["accept_len_sum"], unary_metrics["accept_len_sum"]
+    assert metrics["full_acc_sum"].item() == 2.0
+    assert metrics["full_acc_total"].item() == 3.0
+    assert metrics["position_1_acc_sum"].item() == 1.0
+    assert metrics["position_2_acc_sum"].item() == 0.0
+    assert metrics["position_3_acc_sum"].item() == 1.0
+    for name in ("accept_rate", "accept_len"):
+        for suffix in ("sum", "total"):
+            key = f"{name}_{suffix}"
+            assert key not in metrics
+            torch.testing.assert_close(metrics[f"unary_{key}"], unary_metrics[key])
+
+
+@pytest.mark.parametrize(
+    ("sample_from_anchor", "expected_sum", "expected_total"),
+    [(False, 4, 2), (True, 6, 3)],
+)
+def test_top_k_oracle_accepted_length_respects_anchor_sampling(
+    sample_from_anchor, expected_sum, expected_total
+):
+    # All hits, a slot-zero miss followed by a hit, and only slot zero valid.
+    logits = torch.tensor([[[1.0, 0.0]] * 2 + [[0.0, 1.0]] + [[1.0, 0.0]] * 3])
+    targets = torch.tensor([[[1.0, 0.0]] * 6])
+    target_ids = targets.argmax(dim=-1)
+    candidate_ids = logits.topk(1, dim=-1).indices
+    _, target_positions, contains_target = selector_training_candidates(
+        candidate_ids, target_ids, miss_policy="strict"
+    )
+    loss_mask = torch.tensor(
+        [
+            [
+                sample_from_anchor,
+                True,
+                sample_from_anchor,
+                True,
+                sample_from_anchor,
+                False,
+            ]
+        ]
+    )
+    _, metrics = compute_dflash2_metrics(
+        unary_logits=logits,
+        targets=targets,
+        correction=SelectorTrainingOutput(
+            unary_candidate_ids=candidate_ids,
+            candidate_logits=logits.gather(-1, candidate_ids),
+            target_positions=target_positions,
+            contains_target=contains_target,
+            selected_token_ids=candidate_ids.squeeze(-1),
+            target_ids=target_ids,
+        ),
+        loss_mask=loss_mask,
+        block_size=2,
+        top_k=1,
+        sample_from_anchor=sample_from_anchor,
+        loss_config=resolve_loss_config("ce", "eager"),
+        selector_miss_policy="strict",
     )
 
+    assert metrics["unary_top_1_oracle_accepted_length_sum"].item() == expected_sum
+    assert metrics["unary_top_1_oracle_accepted_length_total"].item() == expected_total
 
-def test_candidate_target_mass_matches_dense_reference():
+
+@pytest.mark.parametrize("all_hits", [False, True])
+def test_candidate_target_mass_matches_dense_reference(all_hits):
     """Chunk boundaries and a partial final chunk preserve FP32 target mass."""
     num_rows = 2052
     generator = torch.Generator().manual_seed(7)
     targets = torch.randn(1, num_rows, 17, generator=generator, dtype=torch.bfloat16)
     unary_logits = torch.randn(targets.shape, generator=generator, dtype=torch.bfloat16)
-    candidate_ids, target_positions, contains_target = selector_training_candidates(
-        unary_logits.topk(2, dim=-1).indices, targets.argmax(dim=-1)
+    if all_hits:
+        targets[..., 0] = 10.0
+        unary_logits = targets
+    candidate_ids = unary_logits.topk(2, dim=-1).indices
+    training_candidate_ids, target_positions, contains_target = (
+        selector_training_candidates(candidate_ids, targets.argmax(dim=-1))
     )
     loss_mask = torch.ones(1, num_rows)
-    loss_mask[:, ::3] = 0
+    if all_hits:
+        loss_mask[:, 257:] = 0
+    else:
+        loss_mask[:, ::3] = 0
+        assert ((~contains_target) & loss_mask.bool()).any()
+    candidate_logits = unary_logits.gather(-1, training_candidate_ids)
+    selected_token_ids = training_candidate_ids.gather(
+        -1, candidate_logits.argmax(dim=-1, keepdim=True)
+    ).squeeze(-1)
     _, metrics = compute_dflash2_metrics(
         unary_logits=unary_logits,
         targets=targets,
-        training_candidate_ids=candidate_ids,
-        candidate_logits=unary_logits.gather(-1, candidate_ids),
-        target_positions=target_positions,
-        contains_target=contains_target,
+        correction=SelectorTrainingOutput(
+            unary_candidate_ids=candidate_ids,
+            candidate_logits=candidate_logits,
+            target_positions=target_positions,
+            contains_target=contains_target,
+            selected_token_ids=selected_token_ids,
+            target_ids=targets.argmax(dim=-1),
+        ),
         loss_mask=loss_mask,
         block_size=4,
         top_k=2,
         loss_config=resolve_loss_config("ce", "eager"),
-        tv_loss_fn=resolve_loss_config("tv", "eager")["tv"][0],
     )
     expected_mass = torch.exp(
         torch.logsumexp(targets.gather(-1, candidate_ids).float(), dim=-1)
@@ -523,8 +597,14 @@ def test_candidate_target_mass_matches_dense_reference():
     )
     torch.testing.assert_close(
         metrics["unary_candidate_target_mass_at_2_total"],
-        loss_mask.to(unary_logits.dtype).sum(),
+        loss_mask.count_nonzero(),
     )
+    if all_hits:
+        for name in ("unary_candidate_recall_at_2", "teacher_forced_selector_acc"):
+            for suffix in ("sum", "total"):
+                torch.testing.assert_close(
+                    metrics[f"{name}_{suffix}"], torch.tensor(257)
+                )
 
 
 def test_selector_loss_reaches_every_selector_parameter():
@@ -602,7 +682,6 @@ def test_compute_metrics_rejects_unknown_selector_miss_policy():
         loss_mask,
     ) = _selector_objective_inputs()
     loss_config = resolve_loss_config("ce", "eager")
-    tv_loss_fn = resolve_loss_config("tv", "eager")["tv"][0]
     candidate_ids = unary_logits.topk(selector.top_k, dim=-1).indices
     training_candidate_ids, target_positions, contains_target = (
         selector_training_candidates(candidate_ids, target_ids)
@@ -611,19 +690,25 @@ def test_compute_metrics_rejects_unknown_selector_miss_policy():
         unary_logits, hidden_states, predecessor_ids, training_candidate_ids
     )
 
+    selected_token_ids = training_candidate_ids.gather(
+        -1, candidate_logits.argmax(dim=-1, keepdim=True)
+    ).squeeze(-1)
     with pytest.raises(ValueError, match="Unknown selector miss policy"):
         compute_dflash2_metrics(
             unary_logits=unary_logits,
             targets=targets,
-            training_candidate_ids=training_candidate_ids,
-            candidate_logits=candidate_logits,
-            target_positions=target_positions,
-            contains_target=contains_target,
+            correction=SelectorTrainingOutput(
+                unary_candidate_ids=candidate_ids,
+                candidate_logits=candidate_logits,
+                target_positions=target_positions,
+                contains_target=contains_target,
+                selected_token_ids=selected_token_ids,
+                target_ids=target_ids,
+            ),
             loss_mask=loss_mask,
             block_size=4,
             top_k=selector.top_k,
             loss_config=loss_config,
-            tv_loss_fn=tv_loss_fn,
             selector_miss_policy="bogus",
         )
 
@@ -700,13 +785,11 @@ def test_tiny_gpu_forward_backward_reaches_all_new_parameters():
         "document_ids": torch.zeros(1, seq_len, device="cuda", dtype=torch.long),
     }
     eager_kl = resolve_loss_config("kl_div", "eager")
-    eager_tv = resolve_loss_config("tv", "eager")["tv"][0]
 
     _, loss, _ = model(  # type: ignore[call-arg]
         **inputs,
         max_anchors=4,
         loss_config=eager_kl,
-        tv_loss_fn=eager_tv,
     )
     assert torch.isfinite(loss)
     loss.backward()

@@ -9,7 +9,6 @@ from speculators.losses import eager
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.core import DSparkDraftModel
 from speculators.models.eagle3.core import Eagle3DraftModel
-from speculators.models.peagle.core import PEagleDraftModel
 from speculators.train.config import TrainConfig
 from speculators.train.config.schema import FLEX_ATTENTION_BLOCK_SIZE
 
@@ -84,28 +83,11 @@ def test_eagle3_explicit_ce(monkeypatch):
     assert "ce" in val_kw["loss_config"]
 
 
-def test_peagle_default_uses_kl(monkeypatch):
-    args = _parse(monkeypatch, [])
-    train_kw, val_kw = PEagleDraftModel.get_trainer_kwargs(**vars(args))
-    assert "kl_div" in train_kw["loss_config"]
-    assert train_kw["loss_config"]["kl_div"][0] is losses.kl_div_loss
-    assert "kl_div" in val_kw["loss_config"]
-
-
-def test_peagle_explicit_ce(monkeypatch):
-    args = _parse(monkeypatch, ["--loss-fn", "ce"])
-    train_kw, val_kw = PEagleDraftModel.get_trainer_kwargs(**vars(args))
-    assert "ce" in train_kw["loss_config"]
-    assert train_kw["loss_config"]["ce"][0] is losses.ce_loss
-    assert "ce" in val_kw["loss_config"]
-
-
 def test_dspark_default_uses_kl(monkeypatch):
     args = _parse(monkeypatch, [])
     train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
     assert "kl_div" in train_kw["loss_config"]
     assert train_kw["loss_config"]["kl_div"][0] is losses.kl_div_loss
-    assert train_kw["tv_loss_fn"] is losses.tv_loss
     assert "kl_div" in val_kw["loss_config"]
     assert train_kw["confidence_head_alpha"] == 1.0
     assert val_kw["confidence_head_alpha"] == 1.0
@@ -115,8 +97,6 @@ def test_dspark_explicit_eager(monkeypatch):
     args = _parse(monkeypatch, ["--loss-implementation", "eager"])
     train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
     assert train_kw["loss_config"]["kl_div"][0] is eager.kl_div_loss
-    assert train_kw["tv_loss_fn"] is eager.tv_loss
-    assert val_kw["tv_loss_fn"] is eager.tv_loss
 
 
 def test_dspark_compound_loss(monkeypatch):
@@ -292,3 +272,34 @@ def test_eagle3_flex_rejects_unaligned_total_seq_len(monkeypatch, total_seq_len)
 def test_unaligned_total_seq_len_allowed_elsewhere(monkeypatch, extra):
     args = _parse(monkeypatch, extra)
     assert args.total_seq_len == int(extra[1])
+
+
+# ---------------------------------------------------------------------------
+# Gradient accumulation
+# ---------------------------------------------------------------------------
+
+
+def test_gradient_accumulation_steps_default(monkeypatch):
+    args = _parse(monkeypatch, [])
+    assert args.gradient_accumulation_steps == 1
+
+
+def test_gradient_accumulation_steps_explicit(monkeypatch):
+    args = _parse(monkeypatch, ["--gradient-accumulation-steps", "8"])
+    assert args.gradient_accumulation_steps == 8
+
+
+def test_gradient_accumulation_steps_rejects_zero(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(monkeypatch, ["--gradient-accumulation-steps", "0"])
+
+
+def test_dflash_fused_linear_options(monkeypatch):
+    args = _parse(monkeypatch, ["--loss-implementation", "fused_linear"])
+    train_kw, val_kw = DFlashDraftModel.get_trainer_kwargs(**vars(args))
+    assert train_kw["fused_linear"]
+    assert val_kw["fused_linear"]
+    assert train_kw["fused_linear_grad_mode"] == "auto"
+    args = _parse(monkeypatch, ["--fused-linear-grad-mode", "recompute"])
+    train_kw, _ = DFlashDraftModel.get_trainer_kwargs(**vars(args))
+    assert train_kw["fused_linear_grad_mode"] == "recompute"

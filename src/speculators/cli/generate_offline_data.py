@@ -34,6 +34,7 @@ from speculators.data_generation.offline import (
     get_indices_to_process,
 )
 from speculators.data_generation.vllm_client import (
+    DEFAULT_LOCK_TIMEOUT,
     DEFAULT_MAX_RETRIES,
     DEFAULT_REQUEST_TIMEOUT,
     generate_hidden_states_async,
@@ -178,7 +179,12 @@ async def _worker(  # noqa: C901
                 vllm_s = time.perf_counter() - t_vllm
             lock_path = hidden_states_path + ".lock"
             if Path(lock_path).exists():  # noqa: ASYNC240
-                await wait_for_lock_async(lock_path)
+                lock_timeout = (
+                    request_timeout
+                    if request_timeout is not None
+                    else DEFAULT_LOCK_TIMEOUT
+                )
+                await wait_for_lock_async(lock_path, timeout=lock_timeout)
 
             async with write_semaphore:
                 write_s = await asyncio.to_thread(
