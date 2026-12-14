@@ -49,12 +49,13 @@ def compute_selector_objective(
     lattice: LatticeScores,
     target_logits: torch.Tensor,
     label_ids: torch.Tensor,
-    valid_blocks: torch.Tensor,
+    valid_prefix: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return CE and penalty numerators and the number of supervised prefix slots."""
+    """Return CE/penalty sums over the valid, candidate-covered prefix."""
     matches = lattice.candidate_ids == label_ids.unsqueeze(-1)
     label_ranks = matches.long().argmax(-1)
-    supervised = matches.any(-1).long().cumprod(-1).bool() & valid_blocks[:, None]
+    candidate_prefix = matches.any(-1).long().cumprod(-1).bool()
+    supervised = candidate_prefix & valid_prefix
 
     # Teacher-force each transition on the previous label's candidate rank.
     previous = label_ranks[:, :-1, None, None].expand(-1, -1, 1, lattice.start.size(-1))
@@ -97,20 +98,20 @@ def compute_metrics(
         dpace_alpha=dpace_alpha,
     )
     verifier_ids = unary.target_ids.reshape(-1, block)[:, 1:]
-    slot_mask = layout.loss_mask.reshape(-1, block).bool()
-    valid_blocks = slot_mask[:, 1:].all(-1)
+    valid_slots = layout.loss_mask.reshape(-1, block)[:, 1:].bool()
+    valid_prefix = valid_slots.long().cumprod(-1).bool()
     ce_sum, penalty_sum, count = compute_selector_objective(
         lattice,
         targets.reshape(-1, block, targets.size(-1))[:, 1:],
         verifier_ids,
-        valid_blocks,
+        valid_prefix,
     )
     selector_sum = lilicorr_w_ce * ce_sum + lilicorr_w_pen * penalty_sum
     loss = unary.loss + selector_sum
 
     selected = lattice.greedy_ids()
-    # Preserve the original slot numbering (zero is the anchor) in position accuracy.
-    eval_mask = slot_mask & valid_blocks[:, None]
+    # Metrics cover the same contiguous loss-mask prefix, keeping slot zero as anchor.
+    eval_mask = F.pad(valid_prefix, (1, 0))
     metrics = compute_base_metrics(
         loss.detach(),
         unary.term_loss_sums,

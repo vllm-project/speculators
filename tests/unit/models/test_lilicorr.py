@@ -113,7 +113,7 @@ def test_lattice_terms_alone_reach_the_backbone(mocker):
     torch.manual_seed(0)
     model = _tiny_model()
     batch = _batch()
-    # The only fully supervised block crosses the document boundary at position 16.
+    # The valid prefixes cross the document boundary at position 16.
     batch["loss_mask"].zero_()
     batch["loss_mask"][0, 14:18] = 1
     # Keep every ground-truth token in the candidate lattice, independent of
@@ -132,8 +132,8 @@ def test_lattice_terms_alone_reach_the_backbone(mocker):
         **dict(CALL_KWARGS, loss_config=resolve_loss_config('{"ce": 0.0}', "eager")),
     )
     handle.remove()
-    assert metrics["lilicorr_ce_total"] == BLOCK - 1
-    assert metrics["eal_total"] == 1
+    assert metrics["lilicorr_ce_total"] == 6
+    assert metrics["eal_total"] == 3
     assert metrics["lilicorr_ce_sum"] > 0
     assert metrics["dflash_loss_sum"] == 0
     loss.backward()
@@ -187,7 +187,7 @@ def test_checkpoint_round_trip_preserves_head_and_backbone(tmp_path):
 
 @pytest.mark.parametrize(
     ("case", "expected_count"),
-    [("valid", 3), ("miss", 1), ("masked", 0)],
+    [("valid", 3), ("miss", 1), ("masked", 1)],
 )
 def test_lattice_supervision_and_penalty(case, expected_count):
     # Uniform candidate scores give CE=log(2) and expected verifier gap=2.
@@ -358,9 +358,9 @@ def test_pooled_loss_and_greedy_metrics(weighting):
     )
     torch.testing.assert_close(combined["loss_total"], mask.count_nonzero())
     assert metrics["loss"] == pytest.approx(loss.item() / mask.count_nonzero().item())
-    assert combined["lilicorr_ce_total"] == 6
+    assert combined["lilicorr_ce_total"] == 7
     torch.testing.assert_close(combined["dflash_loss_total"], mask.count_nonzero())
     assert combined["lilicorr_penalty_sum"] > 0
-    assert metrics["eal"] == metrics["lilicorr_oracle_eal"] == BLOCK
+    assert metrics["eal"] == metrics["lilicorr_oracle_eal"] == pytest.approx(10 / 3)
     assert metrics["full_acc"] == metrics["position_1_acc"] == 1
     assert metrics["lilicorr_top1_eal"] == 1
