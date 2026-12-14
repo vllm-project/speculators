@@ -231,6 +231,23 @@ def test_run_pi_trace_without_docker(tmp_path, monkeypatch):
     }
 
 
+def test_bundled_ripgrep_takes_precedence_over_cached_copy(tmp_path, monkeypatch):
+    _fake_docker(monkeypatch)
+    monkeypatch.setattr(agentic_runner, "_docker_exec", _fake_exec)
+    kwargs = _run_kwargs(tmp_path)
+    runtime_bin = kwargs["pi_runtime"] / "bin"
+    runtime_bin.mkdir()
+    (runtime_bin / "rg").touch()
+    managed_bin = kwargs["out_dir"] / VALID["instance_id"] / "pi-home" / "bin"
+    managed_bin.mkdir(parents=True)
+    (managed_bin / "rg").touch()
+    (managed_bin / "fd").touch()
+
+    assert run_pi_trace(VALID, **kwargs)["error"] is None
+    assert not (managed_bin / "rg").exists()
+    assert (managed_bin / "fd").exists()
+
+
 def test_run_pi_trace_requires_docker_cli(tmp_path, monkeypatch):
     _fake_docker(monkeypatch)
     monkeypatch.setattr(agentic_runner.shutil, "which", lambda _: None)

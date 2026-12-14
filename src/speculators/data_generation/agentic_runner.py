@@ -345,6 +345,10 @@ def run_pi_trace(
 
     pi_home = run_dir / "pi-home"
     pi_home.mkdir(exist_ok=True)
+    if (Path(pi_runtime) / "bin" / "rg").is_file():
+        # Pi searches its managed bin directory before the runtime on PATH.
+        managed_bin = _child_path(run_dir, "pi-home", "bin")
+        (managed_bin / "rg").unlink(missing_ok=True)
     (run_dir / "prompt.txt").write_text(build_pi_prompt(task))
     (pi_home / "models.json").write_text(
         json.dumps(

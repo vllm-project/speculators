@@ -18,6 +18,7 @@ Usage::
         --output ./traces.jsonl
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -53,7 +54,18 @@ from speculators.provenance import atomic_write
 log = PipelineLogger(__name__)
 
 DEFAULT_NODE_VERSION = "v24.22.2"
-PI_PACKAGE = "@earendil-works/pi-coding-agent"
+PI_PACKAGE = "@earendil-works/pi-coding-agent@1.5.0"
+RIPGREP_VERSION = "15.2.0"
+_RIPGREP_ASSETS = {
+    "linux-x64": (
+        "x86_64",
+        "33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c",
+    ),
+    "linux-arm64": (
+        "aarch64",
+        "800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915",
+    ),
+}
 RenderTrace = Callable[[dict], list[dict] | None]
 
 generate_agentic_traces_app = typer.Typer(
@@ -101,6 +113,31 @@ def _download_node(version: str, destination: Path) -> None:
             shutil.move(str(entry), str(destination / entry.name))
 
 
+def _install_ripgrep(destination: Path) -> None:
+    arch, expected_sha256 = _RIPGREP_ASSETS[_node_platform()]
+    release = f"ripgrep-{RIPGREP_VERSION}-{arch}-unknown-linux-musl"
+    url = f"https://github.com/BurntSushi/ripgrep/releases/download/{RIPGREP_VERSION}/{release}.tar.gz"
+    log.info(f"Downloading {url}")
+
+    with tempfile.TemporaryFile() as archive:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            shutil.copyfileobj(response, archive)
+        archive.seek(0)
+        if hashlib.file_digest(archive, "sha256").hexdigest() != expected_sha256:
+            raise typer.BadParameter(f"SHA-256 mismatch for {release}.tar.gz")
+        archive.seek(0)
+        with tarfile.open(fileobj=archive, mode="r:gz") as tar:
+            member = tar.getmember(f"{release}/rg")
+            binary = tar.extractfile(member) if member.isfile() else None
+            if binary is None:
+                raise typer.BadParameter(
+                    f"Expected a regular rg binary in {release}.tar.gz"
+                )
+            with binary, destination.open("wb") as handle:
+                shutil.copyfileobj(binary, handle)
+    destination.chmod(0o755)
+
+
 def _verify_pi(pi_launcher: Path, env: dict[str, str]) -> None:
     log.info(f"Verifying {pi_launcher}")
     version = subprocess.run(  # noqa: S603
@@ -121,7 +158,6 @@ def _install_pi(
     path: Path,
     node_version: str,
     force: bool,
-    skip_rg: bool,
 ) -> None:
     pi_launcher = path / "bin" / "pi"
     env = os.environ.copy()
@@ -159,17 +195,10 @@ def _install_pi(
 
     bin_dir = path / "bin"
     bin_dir.mkdir(exist_ok=True)
+    _install_ripgrep(bin_dir / "rg")
     pi_package_bin = path / "node_modules" / ".bin" / "pi"
     pi_launcher.unlink(missing_ok=True)
     pi_launcher.symlink_to(os.path.relpath(pi_package_bin, bin_dir))
-
-    if not skip_rg:
-        rg = shutil.which("rg")
-        if rg is None:
-            log.warning("ripgrep (rg) not found on PATH; skipping copy")
-        else:
-            shutil.copy2(rg, bin_dir / "rg")
-            log.info(f"Copied rg from {rg}")
 
     _verify_pi(pi_launcher, env)
 
@@ -195,10 +224,6 @@ def setup_pi(
         bool,
         typer.Option(help="Replace an existing installation"),
     ] = False,
-    skip_rg: Annotated[
-        bool,
-        typer.Option(help="Do not copy ripgrep into the runtime"),
-    ] = False,
     yes: Annotated[
         bool,
         typer.Option("--yes", "-y", help="Skip the confirmation prompt"),
@@ -211,20 +236,17 @@ def setup_pi(
     )
     target = path.resolve()
     if not yes:
-        rg_note = (
-            "do not copy ripgrep" if skip_rg else "copy ripgrep from PATH when found"
-        )
         replace_note = " and replace the existing directory" if force else ""
         typer.echo(
             f"Install the Pi runtime in {target}{replace_note}:\n"
             f"  Node.js {node_version} from nodejs.org\n"
-            f"  @earendil-works/pi-coding-agent from npm\n"
-            f"  {rg_note}\n"
+            f"  {PI_PACKAGE} from npm\n"
+            f"  ripgrep {RIPGREP_VERSION} from GitHub\n"
         )
         if not typer.confirm("Continue?", default=False):
             typer.echo("Aborted.")
             raise typer.Exit(1)
-    _install_pi(target, node_version, force, skip_rg)
+    _install_pi(target, node_version, force)
 
 
 def _cleanup_traces(

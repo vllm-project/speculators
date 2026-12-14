@@ -27,17 +27,16 @@ Install the runtime with the built-in installer:
 speculators generate-agentic-traces setup-pi --path ./pi-runtime
 ```
 
-The installer downloads the pinned Node.js release for the host platform, runs `npm install @earendil-works/pi-coding-agent` into the target directory, creates `bin/pi`, and copies `rg` from your PATH when it finds it. It then runs `bin/pi --version` to check that the launcher starts. Point `--pi-runtime` at the resulting directory.
+The installer downloads the pinned Node.js release, installs `@earendil-works/pi-coding-agent@1.5.0`, and bundles a checksum-verified static ripgrep 15.2.0 as `bin/rg`. It does not depend on `rg` being present on your PATH. It then runs `bin/pi --version` to check that the launcher starts. Point `--pi-runtime` at the resulting directory.
 
 Options:
 
 - `--path` / `-p` (default: `./pi-runtime`) Target directory.
 - `--node-version` (default: `v24.22.2`) Node.js version to download.
 - `--force` Replace an existing installation. Without it the installer leaves an existing directory alone, and it refuses to write into a non-empty directory that is not a Pi runtime.
-- `--skip-rg` Do not copy ripgrep into `bin/rg`. Pass this when the task container provides `rg` itself.
-- `--yes` / `-y` Skip the confirmation prompt. The prompt defaults to No and lists the Node version, npm package, ripgrep step, and whether an existing directory will be replaced.
+- `--yes` / `-y` Skip the confirmation prompt. The prompt defaults to No and lists the Node, Pi, and ripgrep versions and whether an existing directory will be replaced.
 
-The installer supports Linux x86_64 and arm64. It fails on other platforms. If you prefer to build the runtime by hand, reproduce the same steps: download Node, install the Pi package with `npm install --prefix`, symlink `bin/pi` to `../node_modules/.bin/pi`, and copy `rg` into `bin/`.
+The installer builds a runtime for the Linux host architecture (x86_64 or arm64). The runtime must match the task container architecture; the current SWE-smith runner uses x86_64 containers. Use `--force` to replace an older runtime. If you build one by hand, download Node, install the Pi package with `npm install --prefix`, symlink `bin/pi` to `../node_modules/.bin/pi`, and put a matching `rg` in `bin/`.
 
 ## Basic usage
 

@@ -4,7 +4,11 @@ The Docker SDK loads only when a task runs, so these tests exercise just the CLI
 surface, with no docker, network, or model downloads.
 """
 
+import hashlib
+import io
 import json
+import os
+import tarfile
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -95,13 +99,8 @@ def run_generate(
     return calls, output
 
 
-def fake_which(rg_path=None):
-    def which(name, path=None):
-        if name == "npm":
-            return "/usr/bin/npm"
-        return rg_path
-
-    return which
+def fake_which(name, path=None):
+    return "/usr/bin/npm" if name == "npm" else None
 
 
 class TestGenerateAgenticTracesCommand:
@@ -401,7 +400,7 @@ class TestSetupPiCommand:
         result = runner.invoke(app, ["generate-agentic-traces", "setup-pi", "--help"])
         assert result.exit_code == 0
         output = unstyled_output(result)
-        for flag in ("--path", "-p", "--node-version", "--force", "--skip-rg", "--yes"):
+        for flag in ("--path", "-p", "--node-version", "--force", "--yes"):
             assert flag in output
 
 
@@ -449,7 +448,7 @@ class TestInstallPi:
             lambda *a, **k: gat.subprocess.CompletedProcess(a[0], 0, "1.0.0", ""),
         )
 
-        gat._install_pi(tmp_path, "v24.22.2", force=False, skip_rg=True)
+        gat._install_pi(tmp_path, "v24.22.2", force=False)
 
         assert pi_launcher.exists()
 
@@ -464,13 +463,13 @@ class TestInstallPi:
         )
 
         with pytest.raises(typer.Exit):
-            gat._install_pi(tmp_path, "v24.22.2", force=False, skip_rg=True)
+            gat._install_pi(tmp_path, "v24.22.2", force=False)
 
     def test_non_runtime_directory_requires_force(self, tmp_path):
         (tmp_path / "notes.txt").write_text("keep me")
 
         with pytest.raises(typer.BadParameter, match="--force"):
-            gat._install_pi(tmp_path, "v24.22.2", force=False, skip_rg=True)
+            gat._install_pi(tmp_path, "v24.22.2", force=False)
 
         assert (tmp_path / "notes.txt").exists()
 
@@ -482,40 +481,53 @@ class TestInstallPi:
             (destination / "bin" / "node").touch()
 
         monkeypatch.setattr(gat, "_download_node", fake_download)
-        monkeypatch.setattr(gat.shutil, "which", fake_which())
+        monkeypatch.setattr(gat.shutil, "which", fake_which)
+        monkeypatch.setattr(
+            gat, "_install_ripgrep", lambda dest: dest.write_bytes(b"rg")
+        )
         monkeypatch.setattr(
             gat.subprocess,
             "run",
             lambda *a, **k: gat.subprocess.CompletedProcess(a[0], 0, "", ""),
         )
 
-        gat._install_pi(tmp_path, "v24.22.2", force=True, skip_rg=True)
+        gat._install_pi(tmp_path, "v24.22.2", force=True)
 
         assert not (tmp_path / "old.txt").exists()
         launcher = tmp_path / "bin" / "pi"
         assert launcher.is_symlink()
         assert launcher.readlink().as_posix() == "../node_modules/.bin/pi"
-        assert not (tmp_path / "bin" / "rg").exists()
+        assert (tmp_path / "bin" / "rg").read_bytes() == b"rg"
 
-    def test_copies_rg_when_available(self, tmp_path, monkeypatch):
-        rg = tmp_path / "rg-source"
-        rg.write_text("rg")
-        runtime = tmp_path / "runtime"
+    @pytest.mark.parametrize("valid", [True, False])
+    def test_installs_only_checksum_verified_ripgrep(
+        self, tmp_path, monkeypatch, valid
+    ):
+        release = f"ripgrep-{gat.RIPGREP_VERSION}-x86_64-unknown-linux-musl"
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+            member = tarfile.TarInfo(f"{release}/rg")
+            member.size = 2
+            tar.addfile(member, io.BytesIO(b"rg"))
+        data = archive.getvalue()
+        sha256 = hashlib.sha256(data).hexdigest() if valid else "0" * 64
 
-        def fake_download(version, destination):
-            (destination / "bin").mkdir()
+        def download(url, *, timeout):
+            assert url.endswith(f"/{gat.RIPGREP_VERSION}/{release}.tar.gz")
+            return io.BytesIO(data)
 
-        monkeypatch.setattr(gat, "_download_node", fake_download)
-        monkeypatch.setattr(gat.shutil, "which", fake_which(str(rg)))
-        monkeypatch.setattr(
-            gat.subprocess,
-            "run",
-            lambda *a, **k: gat.subprocess.CompletedProcess(a[0], 0, "", ""),
-        )
-
-        gat._install_pi(runtime, "v24.22.2", force=False, skip_rg=False)
-
-        assert (runtime / "bin" / "rg").read_text() == "rg"
+        monkeypatch.setattr(gat, "_node_platform", lambda: "linux-x64")
+        monkeypatch.setitem(gat._RIPGREP_ASSETS, "linux-x64", ("x86_64", sha256))
+        monkeypatch.setattr(gat.urllib.request, "urlopen", download)
+        rg = tmp_path / "rg"
+        if valid:
+            gat._install_ripgrep(rg)
+            assert rg.read_bytes() == b"rg"
+            assert os.access(rg, os.X_OK)
+        else:
+            with pytest.raises(typer.BadParameter, match="SHA-256 mismatch"):
+                gat._install_ripgrep(rg)
+            assert not rg.exists()
 
     def test_version_failure_exits(self, tmp_path, monkeypatch):
         def fake_download(version, destination):
@@ -529,10 +541,12 @@ class TestInstallPi:
             return gat.subprocess.CompletedProcess(command, returncode, "", "boom")
 
         monkeypatch.setattr(gat, "_download_node", fake_download)
-        monkeypatch.setattr(gat.shutil, "which", fake_which())
+        monkeypatch.setattr(gat.shutil, "which", fake_which)
+        monkeypatch.setattr(gat, "_install_ripgrep", lambda dest: None)
         monkeypatch.setattr(gat.subprocess, "run", fake_run)
 
         with pytest.raises(typer.Exit):
-            gat._install_pi(tmp_path, "v24.22.2", force=False, skip_rg=True)
+            gat._install_pi(tmp_path, "v24.22.2", force=False)
 
-        assert any("--version" in command for command in commands)
+        assert commands[0][-1] == "@earendil-works/pi-coding-agent@1.5.0"
+        assert "--version" in commands[1]
