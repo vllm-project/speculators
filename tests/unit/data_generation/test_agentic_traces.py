@@ -351,13 +351,14 @@ def test_rows_from_pi_trace_rejects_aborted_final_response(tmp_path, monkeypatch
         _capture_conversations(tmp_path, monkeypatch, events)
 
 
-def test_rows_from_pi_trace_requires_a_completed_run(tmp_path, monkeypatch):
+def test_rows_from_pi_trace_requires_the_final_retry_to_complete(tmp_path, monkeypatch):
     events = [
+        {"type": "agent_end", "messages": _pi_messages()},
         {
             "type": "agent_end",
             "messages": [{"role": "assistant", "content": "", "stopReason": "error"}],
             "willRetry": True,
-        }
+        },
     ]
 
     with pytest.raises(ValueError, match="No completed agent_end run"):
@@ -365,15 +366,11 @@ def test_rows_from_pi_trace_requires_a_completed_run(tmp_path, monkeypatch):
 
 
 def test_rows_from_pi_trace_rejects_prompt_without_assistant(tmp_path, monkeypatch):
-    # The retry never finished, so the trace holds only the failed attempt's prompt.
     events = [
         {
             "type": "agent_end",
-            "messages": [
-                {"role": "user", "content": "task"},
-                {"role": "assistant", "content": "", "stopReason": "error"},
-            ],
-            "willRetry": True,
+            "messages": [{"role": "user", "content": "task"}],
+            "willRetry": False,
         }
     ]
 

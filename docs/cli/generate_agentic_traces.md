@@ -99,7 +99,7 @@ speculators generate-agentic-traces \
 
 ## Retry failed rollouts
 
-If any rollouts fail, the command writes `<trace-dir>/failed_tasks.jsonl` after the rollout phase, even if no training rows are produced. It contains the original task fields plus `error` and `error_kind` and can be passed directly to `--data` to retry those tasks. The rollout summary counts failures by cause, such as checkout, timeout, or Pi errors. Use a different `--output` for a retry-only run if you want to preserve the original rows. The manifest does not include conversion failures, and a rollout batch with no failures removes any previous manifest in the same trace directory.
+If any rollouts fail, the command writes `<trace-dir>/failed_tasks.jsonl` after the rollout phase, even if no training rows are produced. It contains the original task fields plus `error` and `error_kind` and can be passed directly to `--data` to retry those tasks. The rollout summary counts failures by cause, such as checkout, timeout, or Pi errors. A rollout requires both a zero Pi exit status and a completed assistant response without an error or abort; a zero exit status alone is not enough. Use a different `--output` for a retry-only run if you want to preserve the original rows. The manifest does not include conversion failures, and a rollout batch with no failures removes any previous manifest in the same trace directory.
 
 ## Resume rollouts
 

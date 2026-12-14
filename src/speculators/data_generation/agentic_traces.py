@@ -15,6 +15,7 @@ from typing import Any
 
 from datasets import Dataset as HFDataset
 
+from speculators.data_generation.agentic_trace_events import read_completed_pi_messages
 from speculators.data_generation.preprocessing import (
     ProcessorLike,
     _normalize_conversation,
@@ -140,74 +141,6 @@ def pi_messages_to_conversation(
     return conversation, tools
 
 
-def _completed_run_messages(trace_path: Path) -> list[dict]:
-    """Concatenate messages from every ``agent_end`` run.
-
-    Each ``agent_end`` carries only the messages produced by that low-level run,
-    so retries and follow-up work append to the earlier runs. A run
-    with ``willRetry`` ends in the failed assistant turn that the retry replaces,
-    so that turn is dropped and the rest of the run is kept. Repeated system and
-    user messages are dropped so a re-emitted prompt does not appear twice.
-    """
-    messages: list[dict] = []
-    seen_context: set[tuple[str, str]] = set()
-    found_run = False
-
-    with trace_path.open(encoding="utf-8") as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            event_type = event.get("type")
-            if event_type == "compaction_end" and event.get("result") is not None:
-                raise ValueError(
-                    f"Cannot reconstruct a compacted Pi trace: {trace_path}"
-                )
-            if event_type != "agent_end":
-                continue
-            found_run = True
-            run_messages = event.get("messages") or []
-            if (
-                event.get("willRetry")
-                and run_messages
-                and run_messages[-1].get("role") == "assistant"
-            ):
-                run_messages = run_messages[:-1]
-            for message in run_messages:
-                role = message.get("role")
-                if role in ("system", "user"):
-                    key = (role, json.dumps(message, sort_keys=True))
-                    if key in seen_context:
-                        continue
-                    seen_context.add(key)
-                messages.append(message)
-
-    if not found_run:
-        raise ValueError(f"No agent_end event found in Pi trace: {trace_path}")
-    if not messages:
-        raise ValueError(f"No completed agent_end run in Pi trace: {trace_path}")
-    return messages
-
-
-def _reject_failed_response(messages: list[dict], trace_path: Path) -> None:
-    """Raise when the trace has no final assistant response, or a failed one."""
-    final = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
-    if final is None:
-        raise ValueError(f"No assistant response in Pi trace: {trace_path}")
-    stop_reason = final.get("stopReason")
-    if stop_reason in ("error", "aborted"):
-        raise ValueError(
-            f"Pi trace ended with assistant stopReason={stop_reason!r}, "
-            f"skipping: {trace_path}"
-        )
-
-
 def _to_list(values: Any) -> list[int]:
     """Normalize a dataset cell (list, tensor, or array) to a Python list."""
     if hasattr(values, "tolist"):
@@ -323,9 +256,7 @@ def rows_from_pi_trace(
     """Convert one Pi JSONL trace into speculator-format training rows."""
     if row_mode not in ("per_turn", "per_trace"):
         raise ValueError(f"unsupported row_mode: {row_mode}")
-    path = Path(trace_path)
-    messages = _completed_run_messages(path)
-    _reject_failed_response(messages, path)
+    messages = read_completed_pi_messages(Path(trace_path))
     conversation, tools = pi_messages_to_conversation(messages)
 
     if row_mode == "per_trace":

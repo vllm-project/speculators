@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from speculators.data_generation.agentic_trace_events import read_completed_pi_messages
 from speculators.provenance import atomic_write
 
 logger = logging.getLogger(__name__)
@@ -453,6 +454,12 @@ def run_pi_trace(
                 elif not trace_path.is_file() or trace_path.stat().st_size == 0:
                     result["error"] = "Missing or empty Pi trace (pi.jsonl)"
                     result["error_kind"] = "artifact"
+                else:
+                    try:
+                        read_completed_pi_messages(trace_path)
+                    except ValueError as exc:
+                        result["error"] = str(exc)
+                        result["error_kind"] = "pi"
 
         diff = _docker_exec(
             name, ["git", "-C", _WORKDIR, "diff", "HEAD"], timeout=remaining()

@@ -3,6 +3,7 @@ import shlex
 import subprocess
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -191,10 +192,15 @@ def _run_kwargs(tmp_path, **overrides):
     return kwargs
 
 
+_GOOD_TRACE = (
+    b'{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}]}\n'
+)
+
+
 def _fake_exec(container_name, argv, *, timeout=None):
     if argv[0] == "cat":
         outputs = {
-            "/tmp/pi.jsonl": b'{"type":"agent_end"}\n',
+            "/tmp/pi.jsonl": _GOOD_TRACE,
             "/tmp/pi.err": b"",
             "/tmp/pi.rc": b"0\n",
         }
@@ -222,7 +228,7 @@ def test_run_pi_trace_without_docker(tmp_path, monkeypatch):
     assert settings["defaultProjectTrust"] == "always"
     assert settings["defaultTools"] == ["read", "bash", "edit", "write"]
     assert settings["compaction"] == {"enabled": False}
-    assert (run_dir / "pi.jsonl").read_text() == '{"type":"agent_end"}\n'
+    assert (run_dir / "pi.jsonl").read_bytes() == _GOOD_TRACE
     assert result["patch_path"] == str(run_dir / "patch.diff")
     assert (run_dir / "patch.diff").read_text() == "diff --git a/f b/f\n"
     assert container.started
@@ -386,6 +392,32 @@ def test_run_pi_trace_requires_fresh_artifacts(
         assert not old_artifact.exists()
     else:
         assert old_artifact.read_bytes() == content
+
+
+@pytest.mark.parametrize("stop_reason", ["error", "aborted", None])
+def test_zero_exit_does_not_checkpoint_failed_response(
+    tmp_path, monkeypatch, stop_reason
+):
+    _fake_docker(monkeypatch)
+    messages = [{"role": "assistant", "stopReason": stop_reason}] if stop_reason else []
+    trace = (json.dumps({"type": "agent_end", "messages": messages}) + "\n").encode()
+
+    def fake_exec(container_name, argv, *, timeout=None):
+        if argv == ["cat", "/tmp/pi.jsonl"]:
+            return subprocess.CompletedProcess(argv, 0, trace, b"")
+        return _fake_exec(container_name, argv, timeout=timeout)
+
+    monkeypatch.setattr(agentic_runner, "_docker_exec", fake_exec)
+    resume = tmp_path / "resume.json"
+    kwargs = _run_kwargs(tmp_path)
+    (result,) = generate_traces([VALID], workers=1, resume_from=resume, **kwargs)
+
+    assert result["error_kind"] == "pi"
+    assert (
+        f"stopReason={stop_reason!r}" if stop_reason else "No assistant response"
+    ) in result["error"]
+    assert Path(result["trace_path"]).read_bytes() == trace
+    assert json.loads(resume.read_text()) == {}
 
 
 def test_run_pi_trace_keeps_timeout_error_on_nonzero_rc(tmp_path, monkeypatch):
