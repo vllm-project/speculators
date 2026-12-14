@@ -351,17 +351,17 @@ def test_mla_attention_applies_yarn_mscale_from_upstream():
     assert attn.scaling == pytest.approx(cfg.qk_head_dim**-0.5 * mscale * mscale)
 
 
-def _make_dflash_dense_mla(attn_impl: str | None = None) -> DFlashDraftModel:
-    overrides = {"_attn_implementation": attn_impl} if attn_impl else {}
-    tl_config = _tiny_dense_mla_config(**overrides)
+def _make_dflash_dense_mla(attn_impl: str = "eager") -> DFlashDraftModel:
     config = DFlashSpeculatorConfig(
-        transformer_layer_config=tl_config,
+        transformer_layer_config=_tiny_dense_mla_config(),
         draft_vocab_size=64,
         block_size=4,
         aux_hidden_state_layer_ids=[0, 1],
         mask_token_id=0,
         sample_from_anchor=False,
     )
+    # Transformers can drop the backend passed to the config constructor.
+    config.transformer_layer_config._attn_implementation = attn_impl
     model = DFlashDraftModel(config)
     torch.nn.init.normal_(model.verifier_lm_head.weight)
     torch.nn.init.ones_(model.verifier_norm.weight)
