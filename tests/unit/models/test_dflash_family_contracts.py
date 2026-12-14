@@ -166,11 +166,16 @@ def contract_report(recipe, sample_from_anchor, model=None, *, record_legacy=Fal
         "document_ids": torch.tensor([[0] * 12 + [1] * 12]),
         "position_ids": torch.tensor([list(range(12)) * 2]),
     }
+    recipe_kwargs = {}
+    # The reference DFlash2 recipe injected missing targets into the top-K.
+    if recipe == "dflash2" and not record_legacy:
+        recipe_kwargs["selector_miss_policy"] = "replace"
     # Reset immediately before sampling so constructor RNG never affects anchors.
     torch.manual_seed(42)
     with patch.object(module, "compute_metrics", capture_metrics):
         _, loss, metrics = model(
             **batch,
+            **recipe_kwargs,
             max_anchors=3,
             loss_config=resolve_loss_config("kl_div", "eager"),
         )
