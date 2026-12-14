@@ -5,6 +5,7 @@ from .dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from .dspark import DSparkDraftModel, DSparkSpeculatorConfig
 from .eagle3 import Eagle3DraftModel, Eagle3SpeculatorConfig
 from .mtp import MTPDraftModel, MTPSpeculatorConfig
+from .papaspec import PaPaSpecDraftModel, PaPaSpecSpeculatorConfig
 from .peagle import PEagleDraftModel, PEagleSpeculatorConfig
 from .xpress import XPressDraftModel, XPressSpeculatorConfig
 
@@ -19,6 +20,8 @@ __all__ = [
     "Eagle3SpeculatorConfig",
     "MTPDraftModel",
     "MTPSpeculatorConfig",
+    "PaPaSpecDraftModel",
+    "PaPaSpecSpeculatorConfig",
     "PEagleDraftModel",
     "PEagleSpeculatorConfig",
     "XPressDraftModel",
