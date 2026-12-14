@@ -39,13 +39,13 @@ This experimental implementation directly trains full-vocabulary predecessor and
 
 ## Key Parameters
 
-| Parameter                |   Default | Description                               |
-| ------------------------ | --------: | ----------------------------------------- |
-| `--conv-kernel-size`     |         2 | Number of causal convolution taps         |
-| `--conv-group-size`      |        16 | Hidden channels sharing a dynamic kernel  |
-| `--selector-rank`        |       256 | Rank of the transition factorization      |
-| `--selector-top-k`       |        16 | Unary candidates reranked per position    |
-| `--selector-loss-alpha`  |       1.0 | Weight of the selector K-way CE term      |
+| Parameter                |  Default | Description                               |
+| ------------------------ | -------: | ----------------------------------------- |
+| `--conv-kernel-size`     |        2 | Number of causal convolution taps         |
+| `--conv-group-size`      |       16 | Hidden channels sharing a dynamic kernel  |
+| `--selector-rank`        |      256 | Rank of the transition factorization      |
+| `--selector-top-k`       |       16 | Unary candidates reranked per position    |
+| `--selector-loss-alpha`  |      1.0 | Weight of the selector K-way CE term      |
 | `--selector-miss-policy` | `strict` | Gold-miss handling: `replace` or `strict` |
 
 All [DFlash](dflash.md) backbone parameters also apply. DFlash2 defaults to five draft layers, block size 8, `sample_from_anchor: False`, fixed exponential position weighting, and KL divergence loss. Set all shared knobs explicitly when comparing it with another algorithm.
