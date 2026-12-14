@@ -547,7 +547,7 @@ class DFlash2Args(_Group):
         description="DFlash2: weight of the candidate-selector K-way CE term.",
     )
     selector_miss_policy: Literal["replace", "strict"] = Field(
-        default="replace",
+        default="strict",
         description=(
             "DFlash2 selector target-miss policy. 'replace' inserts the gold token "
             "into the training candidates; 'strict' leaves top-K unchanged and "
