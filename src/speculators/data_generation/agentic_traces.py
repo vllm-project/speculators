@@ -1,10 +1,9 @@
 """Convert agentic (Pi) event traces into speculator training rows.
 
 Pi records a session as a JSONL event stream. Each ``agent_end`` event closes
-one low-level run; retries, compaction, and follow-up work can start more runs.
-This module concatenates the messages from completed runs into one ordered
-conversation and runs it through the regular speculator preprocessing pipeline,
-which applies render-boundary loss masks.
+one low-level run; retries and follow-up work can start more runs. This module
+concatenates messages from completed runs, rejects compacted traces, and applies
+the regular speculator preprocessing pipeline's render-boundary loss masks.
 """
 
 from __future__ import annotations
@@ -145,7 +144,7 @@ def _completed_run_messages(trace_path: Path) -> list[dict]:
     """Concatenate messages from every ``agent_end`` run.
 
     Each ``agent_end`` carries only the messages produced by that low-level run,
-    so retries, compaction, and follow-up work append to the earlier runs. A run
+    so retries and follow-up work append to the earlier runs. A run
     with ``willRetry`` ends in the failed assistant turn that the retry replaces,
     so that turn is dropped and the rest of the run is kept. Repeated system and
     user messages are dropped so a re-emitted prompt does not appear twice.
@@ -163,7 +162,14 @@ def _completed_run_messages(trace_path: Path) -> list[dict]:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(event, dict) or event.get("type") != "agent_end":
+            if not isinstance(event, dict):
+                continue
+            event_type = event.get("type")
+            if event_type == "compaction_end" and event.get("result") is not None:
+                raise ValueError(
+                    f"Cannot reconstruct a compacted Pi trace: {trace_path}"
+                )
+            if event_type != "agent_end":
                 continue
             found_run = True
             run_messages = event.get("messages") or []

@@ -4,6 +4,8 @@ Generates agentic execution traces with [Pi](https://github.com/earendil-works/p
 
 For each task in a SWE-smith-style dataset, a Pi agent runs inside the task container against a vLLM-served target model and records its tool calls and observations as a raw trace. The command then renders and tokenizes each trace into rows with `input_ids` and `loss_mask` for `speculators train`.
 
+The generated Pi settings disable automatic context compaction. Long rollouts may hit the model's context limit instead of compacting and continuing. If Pi does compact (for example, because of a project setting), conversion skips the trace rather than rendering a history different from the one the model saw.
+
 ```mermaid
 flowchart LR
     A["--data\nSWE-smith tasks"] --> B["Pi agent in task container\nagainst vLLM endpoint"]

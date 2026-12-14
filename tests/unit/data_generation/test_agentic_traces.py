@@ -243,7 +243,7 @@ def test_rows_from_pi_trace_accumulates_runs(tmp_path, monkeypatch):
         },
         {"role": "toolResult", "toolCallId": "call_1", "content": "ok"},
     ]
-    # Compaction re-emits the system prompt and starts a new run.
+    # A follow-up run can re-emit the system and user prompt.
     second_run = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "task"},
@@ -269,6 +269,21 @@ def test_rows_from_pi_trace_accumulates_runs(tmp_path, monkeypatch):
         ("tool", "ok"),
         ("assistant", "step two"),
     ]
+
+
+@pytest.mark.parametrize("compaction_result", [{"summary": "earlier context"}, None])
+def test_rows_from_pi_trace_handles_compaction_events(
+    tmp_path, monkeypatch, compaction_result
+):
+    events = [
+        {"type": "compaction_end", "result": compaction_result},
+        {"type": "agent_end", "messages": _pi_messages()},
+    ]
+    if compaction_result is not None:
+        with pytest.raises(ValueError, match="compacted Pi trace"):
+            _capture_conversations(tmp_path, monkeypatch, events)
+    else:
+        assert _capture_conversations(tmp_path, monkeypatch, events)
 
 
 def test_rows_from_pi_trace_keeps_prompt_from_failed_retry_attempt(

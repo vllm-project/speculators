@@ -221,6 +221,7 @@ def test_run_pi_trace_without_docker(tmp_path, monkeypatch):
     settings = json.loads((run_dir / "pi-home" / "settings.json").read_text())
     assert settings["defaultProjectTrust"] == "always"
     assert settings["defaultTools"] == ["read", "bash", "edit", "write"]
+    assert settings["compaction"] == {"enabled": False}
     assert (run_dir / "pi.jsonl").read_text() == '{"type":"agent_end"}\n'
     assert result["patch_path"] == str(run_dir / "patch.diff")
     assert (run_dir / "patch.diff").read_text() == "diff --git a/f b/f\n"

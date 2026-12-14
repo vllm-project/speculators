@@ -87,6 +87,7 @@ def _settings_config(tools: str) -> dict:
     return {
         "defaultProjectTrust": "always",
         "defaultTools": [t.strip() for t in tools.split(",") if t.strip()],
+        "compaction": {"enabled": False},
     }
 
 
