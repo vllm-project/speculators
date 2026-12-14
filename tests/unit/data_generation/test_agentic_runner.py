@@ -396,9 +396,18 @@ def test_generate_traces_isolates_failures(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(agentic_runner, "as_completed", reversed)
     tasks = [VALID, {**VALID, "instance_id": "boom"}]
 
-    with caplog.at_level("INFO"):
-        results = generate_traces(tasks, out_dir=tmp_path, workers=2, timeout=1)
+    completed = []
 
+    def on_result(result):
+        assert (tmp_path / result["instance_id"] / "result.json").is_file()
+        completed.append(result["instance_id"])
+
+    with caplog.at_level("INFO"):
+        results = generate_traces(
+            tasks, out_dir=tmp_path, workers=2, timeout=1, on_result=on_result
+        )
+
+    assert completed == ["boom", VALID["instance_id"]]
     assert "Trace 1/2 completed: boom" in caplog.text
     assert f"Trace 2/2 completed: {VALID['instance_id']}" in caplog.text
     assert [r["instance_id"] for r in results] == [VALID["instance_id"], "boom"]

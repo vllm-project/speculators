@@ -6,6 +6,7 @@ surface, with no docker, network, or model downloads.
 
 import json
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import click
@@ -124,6 +125,7 @@ class TestGenerateAgenticTracesCommand:
             "--max-samples",
             "--tools",
             "--trace-dir",
+            "--incremental-render",
             "--verify-branches",
             "--resume-from",
             "--keep-traces",
@@ -153,6 +155,33 @@ class TestGenerateAgenticTracesCommand:
         )
         assert result.exit_code != 0
         assert "--pi-runtime" in unstyled_output(result)
+
+
+def test_incremental_render_flushes_before_slow_trace_finishes(tmp_path):
+    slow_started = Event()
+    release_slow = Event()
+    first = {"instance_id": "first", "trace_path": "first.jsonl"}
+    second = {"instance_id": "second", "trace_path": "second.jsonl"}
+    partial_path = tmp_path / "out.jsonl.partial.jsonl"
+
+    def render(result):
+        if result is first:
+            slow_started.set()
+            assert release_slow.wait(timeout=5)
+        return [{"id": result["instance_id"]}]
+
+    with gat._render_pipeline(render, partial_path) as (submit, get_rows):
+        assert submit is not None
+        submit(second)  # Finishes first, despite being second in the input.
+        submit(first)
+        try:
+            assert slow_started.wait(timeout=5)
+            assert json.loads(partial_path.read_text()) == {"id": "second"}
+        finally:
+            release_slow.set()
+        rows, count = gat._convert_traces([first, second], get_rows, max_samples=1)
+    assert rows == [{"id": "first"}]
+    assert count == 1
 
 
 class TestGenerateAgenticTracesRun:

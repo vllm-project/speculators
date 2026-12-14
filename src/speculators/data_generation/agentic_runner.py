@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -474,11 +475,13 @@ def generate_traces(
     out_dir: str | Path,
     workers: int,
     resume_from: Path | None = None,
+    on_result: Callable[[dict], None] | None = None,
     **run_kwargs: Any,
 ) -> list[dict]:
     """Run Pi traces, optionally trusting a JSON checkpoint of successful results.
 
-    The function also writes each result to ``<out_dir>/<instance_id>/result.json``.
+    Each new result is saved to ``<out_dir>/<instance_id>/result.json`` before
+    calling ``on_result``. Reused results are also passed to the callback.
     """
     saved: dict[str, dict] = {}
     if resume_from is not None:
@@ -496,6 +499,8 @@ def generate_traces(
         previous = saved.get(task.get("instance_id", ""))
         if previous and not previous.get("error") and previous.get("trace_path"):
             results[index] = previous
+            if on_result is not None:
+                on_result(previous)
         else:
             pending.append((index, task))
     reused = len(tasks) - len(pending)
@@ -552,6 +557,8 @@ def generate_traces(
             result.get("instance_id"),
             result.get("error"),
         )
+        if on_result is not None:
+            on_result(result)
 
     if workers <= 1:
         for completed, (index, task) in enumerate(pending, start=reused + 1):

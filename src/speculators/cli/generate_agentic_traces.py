@@ -28,6 +28,10 @@ import tarfile
 import tempfile
 import urllib.request
 from collections import Counter
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
@@ -50,6 +54,7 @@ log = PipelineLogger(__name__)
 
 DEFAULT_NODE_VERSION = "v24.22.2"
 PI_PACKAGE = "@earendil-works/pi-coding-agent"
+RenderTrace = Callable[[dict], list[dict] | None]
 
 generate_agentic_traces_app = typer.Typer(
     help="Generate agentic traces with Pi and convert them to speculator rows.",
@@ -321,36 +326,78 @@ def _preflight_branches(tasks: list[dict]) -> None:
         raise typer.Exit(1)
 
 
-def _convert_traces(
-    succeeded: list[dict],
+def _render_trace(
+    result: dict,
     *,
     processor: ProcessorLike,
     render_endpoint: str,
     seq_length: int,
     row_mode: str,
-    max_samples: int | None,
+) -> list[dict] | None:
+    try:
+        return rows_from_pi_trace(
+            result["trace_path"],
+            processor=processor,
+            render_endpoint=render_endpoint,
+            seq_length=seq_length,
+            primary_id=result["instance_id"],
+            row_mode=row_mode,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"Failed to convert trace for {result['instance_id']}: {exc!r}")
+        return None
+
+
+@contextmanager
+def _render_pipeline(
+    render: RenderTrace, partial_path: Path | None
+) -> Iterator[tuple[Callable[[dict], None] | None, RenderTrace]]:
+    if partial_path is None:
+        yield None, render
+        return
+
+    partial_path.parent.mkdir(parents=True, exist_ok=True)
+    log.info(f"Live rows: {partial_path}")
+    futures: dict[str, Future[list[dict] | None]] = {}
+    with (
+        partial_path.open("w", encoding="utf-8") as stream,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+
+        def write_rows(result: dict) -> list[dict] | None:
+            rows = render(result)
+            if rows:
+                stream.writelines(
+                    json.dumps(row, ensure_ascii=False) + "\n" for row in rows
+                )
+                stream.flush()
+            return rows
+
+        def submit(result: dict) -> None:
+            if not result.get("error") and result.get("trace_path"):
+                futures[result["instance_id"]] = executor.submit(write_rows, result)
+
+        def rendered(result: dict) -> list[dict] | None:
+            return futures[result["instance_id"]].result()
+
+        yield submit, rendered
+        # Surface write errors even if the final row limit skipped reading a future.
+        for future in futures.values():
+            future.result()
+
+
+def _convert_traces(
+    succeeded: list[dict], render: RenderTrace, max_samples: int | None
 ) -> tuple[list[dict], int]:
     rows: list[dict] = []
     converted = conversion_failed = empty = 0
     for result in succeeded:
         if max_samples is not None and len(rows) >= max_samples:
             break
-        try:
-            trace_rows = rows_from_pi_trace(
-                result["trace_path"],
-                processor=processor,
-                render_endpoint=render_endpoint,
-                seq_length=seq_length,
-                primary_id=result["instance_id"],
-                row_mode=row_mode,
-            )
-        except Exception as exc:  # noqa: BLE001
+        trace_rows = render(result)
+        if trace_rows is None:
             conversion_failed += 1
-            log.warning(
-                f"Failed to convert trace for {result.get('instance_id')}: {exc!r}"
-            )
-            continue
-        if trace_rows:
+        elif trace_rows:
             converted += 1
             rows.extend(trace_rows)
         else:
@@ -386,6 +433,7 @@ def _run_generate(
     row_mode: str = "per_turn",
     resume_from: Path | None = None,
     verify_branches: bool = False,
+    incremental_render: bool = False,
 ) -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -399,12 +447,15 @@ def _run_generate(
         raise typer.BadParameter("--resume-from requires --keep-traces")
     trace_path = Path(trace_dir) if trace_dir is not None else Path(f"{output}.traces")
     failure_path = trace_path / "failed_tasks.jsonl"
+    partial_path = Path(f"{output}.partial.jsonl") if incremental_render else None
     paths = [
-        p.resolve() for p in (output_path, failure_path, resume_from) if p is not None
+        p.resolve()
+        for p in (output_path, failure_path, partial_path, resume_from)
+        if p is not None
     ]
     if len(paths) != len(set(paths)):
         raise typer.BadParameter(
-            "Output, failure manifest and resume paths must be distinct"
+            "Output, failure manifest, partial output and resume paths must be distinct"
         )
     resolved_pi_model = pi_model or model
     trace_path_existed = trace_path.is_dir()
@@ -440,27 +491,29 @@ def _run_generate(
     if verify_branches:
         _preflight_branches(tasks)
 
-    results = generate_traces(
-        tasks,
-        out_dir=trace_path,
-        workers=workers,
-        pi_runtime=pi_runtime,
-        pi_endpoint=pi_endpoint,
-        pi_provider=pi_provider,
-        pi_model=resolved_pi_model,
-        tools=tools,
-        timeout=timeout,
-        resume_from=resume_from,
-    )
-    succeeded = _report_rollouts(failure_path, tasks, results)
-    rows, converted = _convert_traces(
-        succeeded,
+    render = partial(
+        _render_trace,
         processor=processor,
         render_endpoint=render_endpoint,
         seq_length=seq_length,
         row_mode=row_mode,
-        max_samples=max_samples,
     )
+    with _render_pipeline(render, partial_path) as (on_result, get_rows):
+        results = generate_traces(
+            tasks,
+            out_dir=trace_path,
+            workers=workers,
+            pi_runtime=pi_runtime,
+            pi_endpoint=pi_endpoint,
+            pi_provider=pi_provider,
+            pi_model=resolved_pi_model,
+            tools=tools,
+            timeout=timeout,
+            resume_from=resume_from,
+            on_result=on_result,
+        )
+        succeeded = _report_rollouts(failure_path, tasks, results)
+        rows, converted = _convert_traces(succeeded, get_rows, max_samples)
 
     if not rows:
         log.warning("No training rows were produced")
@@ -470,6 +523,8 @@ def _run_generate(
     with output_path.open("w", encoding="utf-8") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    if partial_path is not None:
+        partial_path.unlink()
 
     if not keep_traces:
         _cleanup_traces(
@@ -574,6 +629,12 @@ def generate_agentic_traces(
             help="Directory for raw traces (defaults to <output>.traces)",
         ),
     ] = None,
+    incremental_render: Annotated[
+        bool,
+        typer.Option(
+            help="Render completed traces in the background and write live rows"
+        ),
+    ] = False,
     verify_branches: Annotated[
         bool,
         typer.Option(help="Check selected instance branches before starting rollouts"),
@@ -641,4 +702,5 @@ def generate_agentic_traces(
         keep_traces=keep_traces,
         resume_from=resume_from,
         verify_branches=verify_branches,
+        incremental_render=incremental_render,
     )

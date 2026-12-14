@@ -88,6 +88,8 @@ speculators generate-agentic-traces \
 
 - **`--seq-length`** (int, default: `32768`) Maximum sequence length of an output row.
 
+- **`--incremental-render`** (flag) Render completed traces in one background worker while other rollouts continue. Rows are appended to `<output>.partial.jsonl` in completion order and are readable during the run. The preview is uncapped; `--max-samples` and input ordering still apply to the final `--output`. The preview is removed after a successful write and reset when the next incremental run starts.
+
 - **`--output`** (str, required) Output JSONL path, e.g. `traces.jsonl`. Parent directories are created.
 
 - **`--trace-dir`** (str, default: `<output>.traces`) Directory holding the raw traces.
