@@ -4,6 +4,7 @@ The Docker SDK loads only when a task runs, so these tests exercise just the CLI
 surface, with no docker, network, or model downloads.
 """
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,9 @@ def unstyled_output(result):
     return click.unstyle(result.output)
 
 
-def run_generate(tmp_path, monkeypatch, *, on_generate=None, post=None, **overrides):
+def run_generate(
+    tmp_path, monkeypatch, *, on_generate=None, post=None, results=None, **overrides
+):
     output = Path(overrides.pop("output", tmp_path / "out.jsonl"))
     params: dict[str, Any] = {
         "model": "Qwen/Qwen3-32B",
@@ -47,7 +50,15 @@ def run_generate(tmp_path, monkeypatch, *, on_generate=None, post=None, **overri
     params.update(overrides)
 
     monkeypatch.setattr(
-        gat, "load_trace_tasks", lambda data: [{"instance_id": "task-1"}]
+        gat,
+        "load_trace_tasks",
+        lambda data: [
+            {
+                "instance_id": "task-1",
+                "image_name": "fixture",
+                "problem_statement": "Fix it",
+            }
+        ],
     )
     monkeypatch.setattr(gat, "load_processor", lambda model: object())
     monkeypatch.setattr(
@@ -56,15 +67,20 @@ def run_generate(tmp_path, monkeypatch, *, on_generate=None, post=None, **overri
         post or (lambda *a, **kw: httpx.Response(200, json={"token_ids": [1]})),
     )
 
-    monkeypatch.setattr(
-        gat, "rows_from_pi_trace", lambda trace_path, **kwargs: [{"id": "row"}]
-    )
+    def fake_convert(trace_path, *, primary_id, **kwargs):
+        if primary_id == "bad-trace":
+            raise ValueError("broken trace")
+        return [] if primary_id == "empty-trace" else [{"id": "row"}]
+
+    monkeypatch.setattr(gat, "rows_from_pi_trace", fake_convert)
     calls = []
 
     def fake_generate(tasks, *, out_dir, **kwargs):
         calls.append({"out_dir": Path(out_dir), **kwargs})
         if on_generate is not None:
             on_generate(Path(out_dir))
+        if results is not None:
+            return results
         return [
             {
                 "instance_id": "task-1",
@@ -189,6 +205,54 @@ class TestGenerateAgenticTracesRun:
 
         with pytest.raises(typer.Exit):
             run_generate(tmp_path, monkeypatch, post=post, limit=0)
+
+    def test_conversion_summary_counts_only_contributing_traces(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        results = [
+            {"instance_id": task, "trace_path": "trace.jsonl"}
+            for task in ("bad-trace", "empty-trace", "good-trace", "skipped-trace")
+        ]
+        results.extend(
+            {
+                "instance_id": f"bad-rollout-{index}",
+                "error": "failed",
+                "error_kind": kind,
+            }
+            for index, kind in enumerate(("checkout", "timeout", "checkout"))
+        )
+        with caplog.at_level("INFO"):
+            run_generate(tmp_path, monkeypatch, results=results, max_samples=1)
+        assert "Rollouts: 4 succeeded, 3 failed (2 checkout, 1 timeout)" in caplog.text
+        assert (
+            "Conversion: 1 produced rows, 1 failed, 1 produced no rows, 1 skipped"
+            in caplog.text
+        )
+        assert "Wrote 1 row(s) from 1 trace(s)" in caplog.text
+
+    def test_failed_tasks_manifest_can_be_retried(self, tmp_path, monkeypatch):
+        trace_dir = tmp_path / "traces"
+        failed = [
+            {"instance_id": "task-1", "error": "Pi timed out", "error_kind": "timeout"}
+        ]
+        with pytest.raises(typer.Exit):
+            run_generate(
+                tmp_path, monkeypatch, results=failed, trace_dir=str(trace_dir)
+            )
+
+        manifest = trace_dir / "failed_tasks.jsonl"
+        row = json.loads(manifest.read_text())
+        assert row["error"] == "Pi timed out"
+        assert row["error_kind"] == "timeout"
+        assert gat.load_trace_tasks([str(manifest)]) == [
+            {
+                "instance_id": "task-1",
+                "image_name": "fixture",
+                "problem_statement": "Fix it",
+            }
+        ]
+        run_generate(tmp_path, monkeypatch, trace_dir=str(trace_dir))
+        assert not manifest.exists()
 
     def test_pi_model_defaults_to_target_model(self, tmp_path, monkeypatch):
         calls, _ = run_generate(tmp_path, monkeypatch)

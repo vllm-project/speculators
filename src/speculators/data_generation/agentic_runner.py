@@ -258,8 +258,8 @@ def run_pi_trace(
     ``<out_dir>/<instance_id>/``.
 
     Returns:
-        Dict with ``instance_id``, ``trace_path``, ``patch_path``, ``seconds``
-        and ``error`` (``None`` on success).
+        Dict with ``instance_id``, ``trace_path``, ``patch_path``, ``seconds``,
+        ``error`` and ``error_kind`` (both ``None`` on success).
     """
     import docker  # noqa: PLC0415
 
@@ -302,6 +302,7 @@ def run_pi_trace(
         "patch_path": str(patch_path),
         "seconds": 0.0,
         "error": None,
+        "error_kind": None,
     }
 
     client = docker.from_env()
@@ -342,8 +343,10 @@ def run_pi_trace(
     def remaining() -> float:
         return max(deadline - time.time(), 1.0)
 
+    stage = "setup"
     try:
         container.start()
+        stage = "checkout"
         checkout = _docker_exec(
             name, ["git", "-C", _WORKDIR, "checkout", instance_id], timeout=timeout
         )
@@ -351,6 +354,7 @@ def run_pi_trace(
             stderr = checkout.stderr.decode(errors="replace")
             raise RuntimeError(f"git checkout {instance_id} failed: {stderr}")
 
+        stage = "pi"
         pi_cmd = (
             f"cd {shlex.quote(_WORKDIR)} && "
             "PATH=/opt/pi-runtime/bin:/opt/pi-runtime/node_modules/.bin:$PATH "
@@ -365,7 +369,9 @@ def run_pi_trace(
             _docker_exec(name, ["/bin/sh", "-lc", pi_cmd], timeout=timeout)
         except subprocess.TimeoutExpired:
             result["error"] = f"TimeoutExpired: Pi exceeded {timeout}s"
+            result["error_kind"] = "timeout"
 
+        stage = "artifact"
         _collect_file(name, "/tmp/pi.jsonl", trace_path, timeout=remaining())  # noqa: S108
         _collect_file(name, "/tmp/pi.err", err_path, timeout=remaining())  # noqa: S108
         _collect_file(name, "/tmp/pi.rc", rc_path, timeout=remaining())  # noqa: S108
@@ -374,11 +380,14 @@ def run_pi_trace(
                 pi_rc = int(rc_path.read_bytes())
             except (FileNotFoundError, ValueError):
                 result["error"] = "Missing or invalid Pi exit status (pi.rc)"
+                result["error_kind"] = "artifact"
             else:
                 if pi_rc != 0:
                     result["error"] = f"Pi exited with code {pi_rc}"
+                    result["error_kind"] = "pi"
                 elif not trace_path.is_file() or trace_path.stat().st_size == 0:
                     result["error"] = "Missing or empty Pi trace (pi.jsonl)"
+                    result["error_kind"] = "artifact"
 
         diff = _docker_exec(
             name, ["git", "-C", _WORKDIR, "diff", "HEAD"], timeout=remaining()
@@ -387,6 +396,9 @@ def run_pi_trace(
     except Exception as exc:
         if result["error"] is None:
             result["error"] = f"{type(exc).__name__}: {exc}"
+            result["error_kind"] = (
+                "timeout" if isinstance(exc, subprocess.TimeoutExpired) else stage
+            )
     finally:
         result["seconds"] = time.time() - started
         try:
@@ -406,7 +418,7 @@ def generate_traces(
     """
     results: list[dict | None] = [None] * len(tasks)
 
-    def _run(index: int, task: dict) -> dict:
+    def _run(task: dict) -> dict:
         try:
             result = run_pi_trace(task, out_dir=out_dir, **run_kwargs)
         except Exception as exc:
@@ -416,14 +428,8 @@ def generate_traces(
                 "patch_path": None,
                 "seconds": 0.0,
                 "error": f"{type(exc).__name__}: {exc}",
+                "error_kind": "setup",
             }
-        logger.info(
-            "Trace %d/%d %s finished (error=%s)",
-            index + 1,
-            len(tasks),
-            result.get("instance_id"),
-            result.get("error"),
-        )
         instance_id = result.get("instance_id")
         if instance_id:
             try:
@@ -438,19 +444,30 @@ def generate_traces(
                 message = f"Failed to write result.json: {exc}"
                 if result.get("error"):
                     message = f"{result['error']}; {message}"
+                else:
+                    result["error_kind"] = "result_write"
                 result["error"] = message
         return result
 
+    def _record(index: int, result: dict, completed: int) -> None:
+        results[index] = result
+        logger.info(
+            "Trace %d/%d completed: %s (error=%s)",
+            completed,
+            len(tasks),
+            result.get("instance_id"),
+            result.get("error"),
+        )
+
     if workers <= 1:
         for index, task in enumerate(tasks):
-            results[index] = _run(index, task)
+            _record(index, _run(task), index + 1)
     else:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {
-                executor.submit(_run, index, task): index
-                for index, task in enumerate(tasks)
+                executor.submit(_run, task): index for index, task in enumerate(tasks)
             }
-            for future in as_completed(futures):
-                results[futures[future]] = future.result()
+            for completed, future in enumerate(as_completed(futures), start=1):
+                _record(futures[future], future.result(), completed)
 
     return [result for result in results if result is not None]

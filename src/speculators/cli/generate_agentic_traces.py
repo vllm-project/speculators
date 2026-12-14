@@ -27,6 +27,7 @@ import subprocess
 import tarfile
 import tempfile
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from typing import Annotated
 
@@ -39,9 +40,10 @@ from speculators.data_generation.agentic_runner import (
 )
 from speculators.data_generation.agentic_traces import rows_from_pi_trace
 from speculators.data_generation.logging_utils import PipelineLogger
-from speculators.data_generation.preprocessing import load_processor
+from speculators.data_generation.preprocessing import ProcessorLike, load_processor
 from speculators.data_generation.render_client import RenderError, render_conversation
 from speculators.data_generation.vllm_client import InvalidResponseError
+from speculators.provenance import atomic_write
 
 log = PipelineLogger(__name__)
 
@@ -240,6 +242,38 @@ def _cleanup_traces(
         trace_path.rmdir()
 
 
+def _report_rollouts(path: Path, tasks: list[dict], results: list[dict]) -> list[dict]:
+    succeeded = []
+    errors = {}
+    for result in results:
+        if not result.get("error") and result.get("trace_path"):
+            succeeded.append(result)
+        else:
+            errors[result["instance_id"]] = {
+                "error": result.get("error") or "No trace was collected",
+                "error_kind": result.get("error_kind") or "unknown",
+            }
+    summary = f"Rollouts: {len(succeeded)} succeeded, {len(errors)} failed"
+    if errors:
+        counts = Counter(error["error_kind"] for error in errors.values())
+        breakdown = ", ".join(f"{count} {kind}" for kind, count in counts.most_common())
+        summary += f" ({breakdown})"
+    log.info(summary)
+
+    if errors:
+        rows = (
+            {**task, **errors[task["instance_id"]]}
+            for task in tasks
+            if task["instance_id"] in errors
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, "".join(json.dumps(row) + "\n" for row in rows))
+        log.info(f"Failed tasks: {path}")
+    else:
+        path.unlink(missing_ok=True)
+    return succeeded
+
+
 def _validate_limits(limit: int | None, max_samples: int | None) -> None:
     if limit is not None and limit < 0:
         raise typer.BadParameter(f"--limit must be non-negative, got {limit}")
@@ -273,6 +307,51 @@ def _preflight_render(endpoint: str, seq_length: int) -> None:
         raise typer.Exit(1) from exc
 
 
+def _convert_traces(
+    succeeded: list[dict],
+    *,
+    processor: ProcessorLike,
+    render_endpoint: str,
+    seq_length: int,
+    row_mode: str,
+    max_samples: int | None,
+) -> tuple[list[dict], int]:
+    rows: list[dict] = []
+    converted = conversion_failed = empty = 0
+    for result in succeeded:
+        if max_samples is not None and len(rows) >= max_samples:
+            break
+        try:
+            trace_rows = rows_from_pi_trace(
+                result["trace_path"],
+                processor=processor,
+                render_endpoint=render_endpoint,
+                seq_length=seq_length,
+                primary_id=result["instance_id"],
+                row_mode=row_mode,
+            )
+        except Exception as exc:  # noqa: BLE001
+            conversion_failed += 1
+            log.warning(
+                f"Failed to convert trace for {result.get('instance_id')}: {exc!r}"
+            )
+            continue
+        if trace_rows:
+            converted += 1
+            rows.extend(trace_rows)
+        else:
+            empty += 1
+
+    skipped = len(succeeded) - converted - conversion_failed - empty
+    log.info(
+        f"Conversion: {converted} produced rows, {conversion_failed} failed, "
+        f"{empty} produced no rows, {skipped} skipped"
+    )
+    if max_samples is not None:
+        rows = rows[:max_samples]
+    return rows, converted
+
+
 def _run_generate(
     model: str,
     data: list[str],
@@ -301,6 +380,9 @@ def _run_generate(
 
     output_path = Path(output)
     trace_path = Path(trace_dir) if trace_dir is not None else Path(f"{output}.traces")
+    failure_path = trace_path / "failed_tasks.jsonl"
+    if failure_path.resolve() == output_path.resolve():
+        raise typer.BadParameter("Output and failure manifest paths must be distinct")
     resolved_pi_model = pi_model or model
     trace_path_existed = trace_path.is_dir()
     existing_trace_names = (
@@ -344,32 +426,15 @@ def _run_generate(
         tools=tools,
         timeout=timeout,
     )
-    succeeded = [r for r in results if not r.get("error") and r.get("trace_path")]
-    failed = len(results) - len(succeeded)
-    log.info(f"{len(succeeded)} trace(s) succeeded, {failed} failed")
-
-    rows: list[dict] = []
-    for result in succeeded:
-        try:
-            rows.extend(
-                rows_from_pi_trace(
-                    result["trace_path"],
-                    processor=processor,
-                    render_endpoint=render_endpoint,
-                    seq_length=seq_length,
-                    primary_id=result["instance_id"],
-                    row_mode=row_mode,
-                )
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning(
-                f"Failed to convert trace for {result.get('instance_id')}: {exc!r}"
-            )
-        if max_samples is not None and len(rows) >= max_samples:
-            break
-
-    if max_samples is not None:
-        rows = rows[:max_samples]
+    succeeded = _report_rollouts(failure_path, tasks, results)
+    rows, converted = _convert_traces(
+        succeeded,
+        processor=processor,
+        render_endpoint=render_endpoint,
+        seq_length=seq_length,
+        row_mode=row_mode,
+        max_samples=max_samples,
+    )
 
     if not rows:
         log.warning("No training rows were produced")
@@ -390,7 +455,7 @@ def _run_generate(
         )
 
     log.section("Done")
-    log.success(f"Wrote {len(rows)} row(s) from {len(succeeded)} trace(s)")
+    log.success(f"Wrote {len(rows)} row(s) from {converted} trace(s)")
     log.info(f"Output: {output_path}")
 
 

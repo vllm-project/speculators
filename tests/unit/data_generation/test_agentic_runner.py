@@ -273,6 +273,20 @@ def test_run_pi_trace_captures_staged_and_unstaged_changes(tmp_path, monkeypatch
     assert diff_calls == [["git", "-C", "/testbed", "diff", "HEAD"]]
 
 
+def test_run_pi_trace_classifies_checkout_failure(tmp_path, monkeypatch):
+    _fake_docker(monkeypatch)
+    monkeypatch.setattr(
+        agentic_runner,
+        "_docker_exec",
+        lambda name, argv, **kwargs: subprocess.CompletedProcess(
+            argv, 1, b"", b"missing branch"
+        ),
+    )
+    result = run_pi_trace(VALID, **_run_kwargs(tmp_path))
+    assert result["error_kind"] == "checkout"
+    assert "missing branch" in result["error"]
+
+
 def test_run_pi_trace_sets_error_on_nonzero_rc(tmp_path, monkeypatch):
     _fake_docker(monkeypatch)
 
@@ -286,6 +300,7 @@ def test_run_pi_trace_sets_error_on_nonzero_rc(tmp_path, monkeypatch):
     result = run_pi_trace(VALID, **_run_kwargs(tmp_path))
 
     assert result["error"] == "Pi exited with code 3"
+    assert result["error_kind"] == "pi"
     assert (tmp_path / "out" / VALID["instance_id"] / "pi.rc").read_text() == "3\n"
 
 
@@ -318,6 +333,7 @@ def test_run_pi_trace_requires_fresh_artifacts(
     result = run_pi_trace(VALID, **_run_kwargs(tmp_path))
 
     assert error in result["error"]
+    assert result["error_kind"] == "artifact"
     if content is None:
         assert not old_artifact.exists()
     else:
@@ -337,22 +353,29 @@ def test_run_pi_trace_keeps_timeout_error_on_nonzero_rc(tmp_path, monkeypatch):
     result = run_pi_trace(VALID, **_run_kwargs(tmp_path))
 
     assert result["error"] == "TimeoutExpired: Pi exceeded 10s"
+    assert result["error_kind"] == "timeout"
 
 
-def test_generate_traces_isolates_failures(tmp_path, monkeypatch):
+def test_generate_traces_isolates_failures(tmp_path, monkeypatch, caplog):
     def fake_run(task, **kwargs):
         if task["instance_id"] == "boom":
             raise RuntimeError("container failed")
         return {"instance_id": task["instance_id"], "error": None}
 
     monkeypatch.setattr(agentic_runner, "run_pi_trace", fake_run)
+    monkeypatch.setattr(agentic_runner, "as_completed", reversed)
     tasks = [VALID, {**VALID, "instance_id": "boom"}]
 
-    results = generate_traces(tasks, out_dir=tmp_path, workers=2, timeout=1)
+    with caplog.at_level("INFO"):
+        results = generate_traces(tasks, out_dir=tmp_path, workers=2, timeout=1)
 
+    assert "Trace 1/2 completed: boom" in caplog.text
+    assert f"Trace 2/2 completed: {VALID['instance_id']}" in caplog.text
+    assert [r["instance_id"] for r in results] == [VALID["instance_id"], "boom"]
     by_id = {r["instance_id"]: r for r in results}
     assert by_id[VALID["instance_id"]]["error"] is None
     assert "container failed" in by_id["boom"]["error"]
+    assert by_id["boom"]["error_kind"] == "setup"
     for task in tasks:
         assert (tmp_path / task["instance_id"] / "result.json").exists()
 
@@ -370,5 +393,6 @@ def test_generate_traces_reports_result_write_failure(tmp_path, monkeypatch):
 
     by_id = {r["instance_id"]: r for r in results}
     assert "result.json" in by_id[VALID["instance_id"]]["error"]
+    assert by_id[VALID["instance_id"]]["error_kind"] == "result_write"
     assert by_id["other"]["error"] is None
     assert (tmp_path / "other" / "result.json").exists()
