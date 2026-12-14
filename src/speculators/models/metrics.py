@@ -18,8 +18,11 @@ def compute_greedy_block_metrics(
     correct_per_pos = correct_and_valid.sum(dim=0)
     total_per_pos = valid_slots.sum(dim=0)
     # Count only the leading run of correct slots, plus the verifier bonus token.
+    # Cast to float32 before the cumprod: some accelerators' cumprod kernels do
+    # not accept BOOL input (e.g. Ascend aclnnCumprod, EZ1001), and bool -> 0.0/1.0
+    # makes the result numerically identical.
     accepted_length = (
-        correct_and_valid.cumprod(dim=-1, dtype=torch.float32).sum(dim=-1) + 1.0
+        correct_and_valid.to(torch.float32).cumprod(dim=-1).sum(dim=-1) + 1.0
     )
     valid_blocks = valid_slots.any(dim=-1)
 

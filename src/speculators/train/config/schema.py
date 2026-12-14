@@ -313,6 +313,11 @@ class LossArgs(_Group):
         "fused_linear (DFlash only) computes the loss from hidden states in row "
         "chunks without materializing the draft logits.",
     )
+    fused_linear_grad_mode: Literal["auto", "deferred", "recompute"] = Field(
+        default="auto",
+        description="fused_linear gradient mode: deferred (no GEMM in backward) or "
+        "recompute; auto picks deferred for up to two differentiated loss terms.",
+    )
     loss_fn: str | None = Field(
         default=None,
         description="Loss function specification. A name (kl_div, rkl, jsd, ce, tv, "

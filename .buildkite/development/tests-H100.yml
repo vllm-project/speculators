@@ -51,11 +51,11 @@ steps:
                         value: "{{matrix.python}}"
                       - name: TRANSFORMERS_VERSION
                         value: "{{matrix.transformers}}"
-                      - name: HF_TOKEN
+                      - name: HF_OIDC_RESOURCE
                         valueFrom:
                           secretKeyRef:
-                            name: hf-token-secret
-                            key: token
+                            name: hf-oidc-resource
+                            key: HF_OIDC_RESOURCE
 
                 volumes:
                   - name: ci-cache
@@ -123,11 +123,11 @@ steps:
                         value: "{{matrix.python}}"
                       - name: TRANSFORMERS_VERSION
                         value: "{{matrix.transformers}}"
-                      - name: HF_TOKEN
+                      - name: HF_OIDC_RESOURCE
                         valueFrom:
                           secretKeyRef:
-                            name: hf-token-secret
-                            key: token
+                            name: hf-oidc-resource
+                            key: HF_OIDC_RESOURCE
 
                 volumes:
                   - name: ci-cache
