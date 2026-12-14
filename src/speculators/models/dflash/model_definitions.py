@@ -25,11 +25,11 @@ def _run_attention(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Execute projected Q/K/V through the configured attention backend."""
     implementation = module.config._attn_implementation or "eager"  # noqa: SLF001
-    attention_fn = (
-        eager_attention_forward
-        if implementation == "eager"
-        else ALL_ATTENTION_FUNCTIONS[implementation]
-    )
+    if implementation == "eager":
+        attention_fn = eager_attention_forward
+    else:
+        attention_fn = ALL_ATTENTION_FUNCTIONS[implementation]
+        kwargs["sliding_window"] = module.sliding_window
     return attention_fn(
         module,
         query,
@@ -38,7 +38,6 @@ def _run_attention(
         attention_mask,
         dropout=module.attention_dropout if module.training else 0.0,
         scaling=module.scaling,
-        sliding_window=module.sliding_window,
         **kwargs,
     )
 
