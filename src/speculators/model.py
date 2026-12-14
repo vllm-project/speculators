@@ -6,6 +6,7 @@ in the Speculators library.
 """
 
 import os
+import warnings
 from abc import abstractmethod
 from typing import ClassVar
 
@@ -117,6 +118,19 @@ class DraftVocabMixin(nn.Module):
                 f"d2t.shape[0] ({d2t.shape[0]}) must match"
                 f" draft_vocab_size ({self.draft_vocab_size})."
             )
+
+        old_t2d = self.t2d.bool()  # type: ignore[union-attr]
+        if old_t2d.any() and not torch.equal(old_t2d, t2d.to(old_t2d.device).bool()):
+            # Row i of lm_head belongs to the i-th token selected by t2d, so the
+            # checkpoint rows no longer line up with the new mapping. NaN marks
+            # the head as unset and load_verifier_weights() rebuilds it.
+            warnings.warn(
+                "The supplied t2d/d2t mapping differs from the checkpoint. "
+                "lm_head is reloaded from the verifier and the checkpoint "
+                "lm_head values are discarded.",
+                stacklevel=2,
+            )
+            self.lm_head.weight.data.fill_(torch.nan)
 
         self.load_state_dict({"t2d": t2d, "d2t": d2t}, strict=False)
 

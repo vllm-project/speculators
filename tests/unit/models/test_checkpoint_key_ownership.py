@@ -170,3 +170,55 @@ def test_checkpoint_weights_take_precedence(monkeypatch: pytest.MonkeyPatch):
 
     assert torch.equal(model.embed_tokens.weight, expected_embed)
     assert torch.equal(model.lm_head.weight, expected_head)
+
+
+def test_new_vocab_mapping_reloads_lm_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A t2d that differs from the checkpoint reloads lm_head from the verifier."""
+    model = _make_model(DFlashDraftModel, draft_vocab_size=16)  # tokens 0..15
+    model.save_pretrained(tmp_path)
+    fake = _fake_verifier()
+    monkeypatch.setattr(
+        "speculators.utils.loading.load_model_layers",
+        _make_fake_loader(fake),
+    )
+    new_tokens = torch.tensor([*range(4, 16), 40, 41, 42, 43])
+    t2d = torch.zeros(VERIFIER_VOCAB, dtype=torch.bool)
+    t2d[new_tokens] = True
+
+    with pytest.warns(UserWarning, match="differs from the checkpoint"):
+        loaded = cast(
+            "DFlashDraftModel",
+            DFlashDraftModel.from_pretrained(
+                tmp_path, local_files_only=True, t2d=t2d, d2t=new_tokens
+            ),
+        )
+
+    assert torch.equal(loaded.lm_head.weight, fake["lm_head.weight"][t2d])
+    assert torch.equal(loaded.verifier_lm_head.weight, fake["lm_head.weight"][t2d])
+
+
+def test_same_vocab_mapping_keeps_checkpoint_lm_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Supplying the checkpoint's own t2d keeps the checkpoint lm_head."""
+    model = _make_model(DFlashDraftModel, draft_vocab_size=16)
+    saved_head = model.lm_head.weight.detach().clone()
+    model.save_pretrained(tmp_path)
+    monkeypatch.setattr(
+        "speculators.utils.loading.load_model_layers",
+        _make_fake_loader(_fake_verifier()),
+    )
+
+    loaded = cast(
+        "DFlashDraftModel",
+        DFlashDraftModel.from_pretrained(
+            tmp_path,
+            local_files_only=True,
+            t2d=model.t2d.clone(),
+            d2t=model.d2t.clone(),
+        ),
+    )
+
+    assert torch.equal(loaded.lm_head.weight, saved_head)
