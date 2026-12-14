@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from speculators.provenance import atomic_write
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["build_pi_prompt", "generate_traces", "load_trace_tasks", "run_pi_trace"]
@@ -410,13 +412,38 @@ def run_pi_trace(
 
 
 def generate_traces(
-    tasks: list[dict], *, out_dir: str | Path, workers: int, **run_kwargs: Any
+    tasks: list[dict],
+    *,
+    out_dir: str | Path,
+    workers: int,
+    resume_from: Path | None = None,
+    **run_kwargs: Any,
 ) -> list[dict]:
-    """Run Pi traces for many tasks, isolating per-task failures.
+    """Run Pi traces, optionally trusting a JSON checkpoint of successful results.
 
     The function also writes each result to ``<out_dir>/<instance_id>/result.json``.
     """
+    saved: dict[str, dict] = {}
+    if resume_from is not None:
+        if resume_from.exists():
+            saved = json.loads(resume_from.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                raise ValueError(f"Expected a JSON object in resume file {resume_from}")
+        else:
+            resume_from.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(resume_from, "{}\n")
+
     results: list[dict | None] = [None] * len(tasks)
+    pending = []
+    for index, task in enumerate(tasks):
+        previous = saved.get(task.get("instance_id", ""))
+        if previous and not previous.get("error") and previous.get("trace_path"):
+            results[index] = previous
+        else:
+            pending.append((index, task))
+    reused = len(tasks) - len(pending)
+    if resume_from is not None:
+        logger.info("Reusing %d/%d rollouts from %s", reused, len(tasks), resume_from)
 
     def _run(task: dict) -> dict:
         try:
@@ -451,6 +478,16 @@ def generate_traces(
 
     def _record(index: int, result: dict, completed: int) -> None:
         results[index] = result
+        if (
+            resume_from is not None
+            and not result.get("error")
+            and result.get("trace_path")
+        ):
+            saved[result["instance_id"]] = {
+                **result,
+                "trace_path": str(Path(result["trace_path"]).resolve()),
+            }
+            atomic_write(resume_from, json.dumps(saved) + "\n")
         logger.info(
             "Trace %d/%d completed: %s (error=%s)",
             completed,
@@ -460,14 +497,12 @@ def generate_traces(
         )
 
     if workers <= 1:
-        for index, task in enumerate(tasks):
-            _record(index, _run(task), index + 1)
+        for completed, (index, task) in enumerate(pending, start=reused + 1):
+            _record(index, _run(task), completed)
     else:
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {
-                executor.submit(_run, task): index for index, task in enumerate(tasks)
-            }
-            for completed, future in enumerate(as_completed(futures), start=1):
+            futures = {executor.submit(_run, task): index for index, task in pending}
+            for completed, future in enumerate(as_completed(futures), start=reused + 1):
                 _record(futures[future], future.result(), completed)
 
     return [result for result in results if result is not None]

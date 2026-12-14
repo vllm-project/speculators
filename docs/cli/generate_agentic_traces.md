@@ -96,6 +96,14 @@ speculators generate-agentic-traces \
 
 If any rollouts fail, the command writes `<trace-dir>/failed_tasks.jsonl` after the rollout phase, even if no training rows are produced. It contains the original task fields plus `error` and `error_kind` and can be passed directly to `--data` to retry those tasks. The rollout summary counts failures by cause, such as checkout, timeout, or Pi errors. Use a different `--output` for a retry-only run if you want to preserve the original rows. The manifest does not include conversion failures, and a rollout batch with no failures removes any previous manifest in the same trace directory.
 
+## Resume rollouts
+
+Add `--resume-from rollout-progress.json` to the initial command and reuse that file when restarting. The command saves successful rollout results there as they finish. On restart it matches them by `instance_id`, runs the remaining tasks, and rebuilds the output JSONL from both old and new traces. Rendering starts over, even if the interrupted run had already started conversion.
+
+Resume requires `--keep-traces` (the default) and a checkpoint path distinct from `--output`. Use the checkpoint only with compatible tasks and rollout settings, and keep the original raw traces in place: the command trusts saved results and does not verify their configuration or trace contents. Without `--resume-from`, all selected tasks run as usual.
+
+To resume a run that did not use this option, you can build a checkpoint from its successful per-task `result.json` files: use a JSON object keyed by `instance_id`, with the result record as the value and an absolute `trace_path` in each record.
+
 ## Output format
 
 Rows are in speculator format, one row per training segment of a trace:

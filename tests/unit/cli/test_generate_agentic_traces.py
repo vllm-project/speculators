@@ -124,6 +124,7 @@ class TestGenerateAgenticTracesCommand:
             "--max-samples",
             "--tools",
             "--trace-dir",
+            "--resume-from",
             "--keep-traces",
         ):
             assert flag in output
@@ -271,6 +272,20 @@ class TestGenerateAgenticTracesRun:
     def test_negative_limits_are_rejected(self, tmp_path, monkeypatch, option, value):
         with pytest.raises(typer.BadParameter, match=f"--{option.replace('_', '-')}"):
             run_generate(tmp_path, monkeypatch, **{option: value})
+
+    def test_resume_file_is_forwarded(self, tmp_path, monkeypatch):
+        resume_from = tmp_path / "progress.json"
+        calls, _ = run_generate(tmp_path, monkeypatch, resume_from=resume_from)
+        assert calls[0]["resume_from"] == resume_from
+
+    def test_resume_requires_retaining_traces(self, tmp_path, monkeypatch):
+        with pytest.raises(typer.BadParameter, match="--keep-traces"):
+            run_generate(
+                tmp_path,
+                monkeypatch,
+                resume_from=tmp_path / "progress.json",
+                keep_traces=False,
+            )
 
     def test_no_keep_traces_removes_only_created_dirs(self, tmp_path, monkeypatch):
         trace_dir = tmp_path / "traces"

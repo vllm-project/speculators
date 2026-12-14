@@ -380,6 +380,43 @@ def test_generate_traces_isolates_failures(tmp_path, monkeypatch, caplog):
         assert (tmp_path / task["instance_id"] / "result.json").exists()
 
 
+def test_generate_traces_resumes_only_successful_rollouts(tmp_path, monkeypatch):
+    resume_from = tmp_path / "progress.json"
+    out_dir = tmp_path / "out"
+    tasks = [{**VALID, "instance_id": name} for name in ("done", "failed", "pending")]
+
+    def result_for(name, error=None):
+        return {
+            "instance_id": name,
+            "trace_path": str(out_dir / name / "pi.jsonl"),
+            "error": error,
+        }
+
+    def interrupted_run(task, **kwargs):
+        name = task["instance_id"]
+        if name == "pending":
+            assert set(json.loads(resume_from.read_text())) == {"done"}
+            raise KeyboardInterrupt
+        return result_for(name, "Pi failed" if name == "failed" else None)
+
+    monkeypatch.setattr(agentic_runner, "run_pi_trace", interrupted_run)
+    with pytest.raises(KeyboardInterrupt):
+        generate_traces(tasks, out_dir=out_dir, workers=1, resume_from=resume_from)
+
+    def finish_run(task, **kwargs):
+        assert task["instance_id"] != "done"
+        return result_for(task["instance_id"])
+
+    monkeypatch.setattr(agentic_runner, "run_pi_trace", finish_run)
+    results = generate_traces(
+        tasks, out_dir=out_dir, workers=2, resume_from=resume_from
+    )
+
+    assert [r["instance_id"] for r in results] == ["done", "failed", "pending"]
+    assert set(json.loads(resume_from.read_text())) == {"done", "failed", "pending"}
+    assert results[0]["trace_path"] == str(out_dir / "done" / "pi.jsonl")
+
+
 def test_generate_traces_reports_result_write_failure(tmp_path, monkeypatch):
     def fake_run(task, **kwargs):
         return {"instance_id": task["instance_id"], "error": None}

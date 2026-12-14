@@ -370,6 +370,7 @@ def _run_generate(
     trace_dir: str | None,
     keep_traces: bool,
     row_mode: str = "per_turn",
+    resume_from: Path | None = None,
 ) -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -379,10 +380,17 @@ def _run_generate(
     _validate_limits(limit, max_samples)
 
     output_path = Path(output)
+    if resume_from is not None and not keep_traces:
+        raise typer.BadParameter("--resume-from requires --keep-traces")
     trace_path = Path(trace_dir) if trace_dir is not None else Path(f"{output}.traces")
     failure_path = trace_path / "failed_tasks.jsonl"
-    if failure_path.resolve() == output_path.resolve():
-        raise typer.BadParameter("Output and failure manifest paths must be distinct")
+    paths = [
+        p.resolve() for p in (output_path, failure_path, resume_from) if p is not None
+    ]
+    if len(paths) != len(set(paths)):
+        raise typer.BadParameter(
+            "Output, failure manifest and resume paths must be distinct"
+        )
     resolved_pi_model = pi_model or model
     trace_path_existed = trace_path.is_dir()
     existing_trace_names = (
@@ -425,6 +433,7 @@ def _run_generate(
         pi_model=resolved_pi_model,
         tools=tools,
         timeout=timeout,
+        resume_from=resume_from,
     )
     succeeded = _report_rollouts(failure_path, tasks, results)
     rows, converted = _convert_traces(
@@ -548,6 +557,13 @@ def generate_agentic_traces(
             help="Directory for raw traces (defaults to <output>.traces)",
         ),
     ] = None,
+    resume_from: Annotated[
+        Path | None,
+        typer.Option(
+            dir_okay=False,
+            help="Create or reuse a JSON checkpoint of successful rollouts",
+        ),
+    ] = None,
     keep_traces: Annotated[
         bool,
         typer.Option(
@@ -602,4 +618,5 @@ def generate_agentic_traces(
         tools=tools,
         trace_dir=trace_dir,
         keep_traces=keep_traces,
+        resume_from=resume_from,
     )
