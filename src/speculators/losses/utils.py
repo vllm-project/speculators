@@ -469,8 +469,8 @@ def compound_loss_reduced(
         metric_terms=metric_terms,
         **kwargs,
     )
-    # Per-term values for logging, reduced from the detached per-row losses.
-    _, term_losses = _weighted_sum(
+    # Per-term sums for logging, reduced from the detached per-row losses.
+    _, term_loss_sums = _weighted_sum(
         loss_config,
         [out.losses[name].detach() for name in names],
         loss_mask,
@@ -478,7 +478,12 @@ def compound_loss_reduced(
         decay_fn,
     )
     return CompoundLossOutput(
-        loss, term_losses, out.pred_ids, out.target_ids, out.metrics
+        loss,
+        out.pred_ids,
+        out.target_ids,
+        out.metrics,
+        term_loss_sums,
+        loss_mask.count_nonzero(),
     )
 
 

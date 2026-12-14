@@ -20,12 +20,9 @@ def test_reduction_matches_autograd(name, alpha):
     losses = torch.rand(fused.N_TERMS, ROWS, generator=gen, dtype=torch.float64)
     mask = torch.tensor([0.0, 1.0, 0.5, 1.0, 1.0, 0.0, 0.25, 1.0], dtype=torch.float64)
     decay = torch.rand(ROWS, generator=gen, dtype=torch.float64)
-    denom = mask.sum() + 1e-5
     names, weights = [name, "ce"], [0.7, 0.3]
 
-    total, mult = _chunk_reduction(
-        losses, names, weights, mask, decay, denom, alpha, BLOCK
-    )
+    total, mult = _chunk_reduction(losses, names, weights, mask, decay, alpha, BLOCK)
 
     terms = {
         t: losses[slot].clone().requires_grad_(True)
@@ -39,7 +36,7 @@ def test_reduction_matches_autograd(name, alpha):
             row_decay = dpace_loss_decay(
                 mask[None], mask[None], BLOCK, alpha, elementwise_loss=el.detach()[None]
             )[0]
-        ref = ref + w * (el * row_decay).sum() / denom
+        ref = ref + w * (el * row_decay).sum()
     grads = torch.autograd.grad(ref, list(terms.values()), allow_unused=True)
 
     torch.testing.assert_close(total, ref.detach())

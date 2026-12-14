@@ -21,7 +21,7 @@ import torch
 
 from speculators.losses import fused
 from speculators.losses import fused_linear as fl
-from speculators.losses.utils import _LOSS_REDUCTION_EPS, dpace_loss_decay
+from speculators.losses.utils import dpace_loss_decay
 
 __all__ = ["fused_linear_reduced"]
 
@@ -40,7 +40,7 @@ def _term_derivatives(name, terms):
     return {name: torch.ones_like(terms[name])}
 
 
-def _chunk_reduction(losses, names, weights, mask, decay, denom, alpha, block_size):
+def _chunk_reduction(losses, names, weights, mask, decay, alpha, block_size):
     """The chunk's share of the scalar loss and its derivative per primitive
     term and row, reduced as ``_weighted_sum`` (D-PACE weights are constants)."""
     terms = {t: losses[slot] for t, slot in fused.TERM_SLOTS.items()}
@@ -54,8 +54,8 @@ def _chunk_reduction(losses, names, weights, mask, decay, denom, alpha, block_si
                 mask[None], mask[None], block_size, alpha, elementwise_loss=el[None]
             )[0]
         # el is masked once, as _weighted_sum does; the mask stays in scale
-        total = total + (el * decay).sum() * (w / denom)
-        scale = decay * mask * (w / denom)
+        total = total + (el * decay).sum() * w
+        scale = decay * mask * w
         for t, d in _term_derivatives(name, terms).items():
             mult[t] = mult[t] + scale * d
     return total, mult
@@ -156,7 +156,6 @@ def _reduced_fwd(
 
     g_hidden, g_extra, g_w2 = map(grad_buffer, (hidden, extra, extra_weight))
     alpha = None if dpace_alpha < 0 else dpace_alpha
-    denom = mask.sum().to(f32) + _LOSS_REDUCTION_EPS
     cat = _concat_weight(weight, extra_weight)
     # a shared head projects the targets through the same W columns
     tile_tw = cat[:, :hid] if target_weight is weight else target_weight
@@ -178,7 +177,6 @@ def _reduced_fwd(
             name_weights,
             mask[start:end].to(f32),
             decay[start:end].to(f32),
-            denom,
             alpha,
             block_size,
         )
