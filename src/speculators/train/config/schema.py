@@ -95,11 +95,11 @@ class DraftArgs(_Group):
         description="Number of draft decoder layers to synthesize. "
         "(default: 5 for dflash/dspark/dflash2, 1 otherwise).",
     )
-    draft_arch: Literal["llama", "qwen3", "glm5"] | None = Field(
+    draft_arch: Literal["llama", "qwen3", "dense_mla"] | None = Field(
         default=None,
         description="Architecture for draft decoder layers "
         "(default: 'llama' for eagle3, 'qwen3' otherwise). "
-        "'glm5' selects Dense MLA layers for DFlash/DSpark (GLM-5.x).",
+        "'dense_mla' selects Dense MLA layers for DFlash/DSpark (GLM-5.x).",
     )
     draft_hidden_act: str = Field(
         default="silu",
@@ -196,14 +196,14 @@ class DraftArgs(_Group):
     q_lora_rank: int | None = Field(
         default=None,
         ge=0,
-        description="Override glm5 draft Q LoRA rank (default: copy verifier "
+        description="Override dense_mla draft Q LoRA rank (default: copy verifier "
         "q_lora_rank). Set 0 to use a full q_proj instead of q_a/q_b. "
         "Negative values are rejected.",
     )
     kv_lora_rank: int | None = Field(
         default=None,
         ge=1,
-        description="Override glm5 draft KV LoRA rank (default: copy verifier "
+        description="Override dense_mla draft KV LoRA rank (default: copy verifier "
         "kv_lora_rank).",
     )
 
@@ -871,23 +871,27 @@ class TrainConfig(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _validate_glm5_draft(self) -> "TrainConfig":
-        """``glm5`` is DFlash/DSpark-only; LoRA rank overrides require glm5."""
-        if self.draft.draft_arch == "glm5" and self.speculator_type not in (
+    def _validate_dense_mla_draft(self) -> "TrainConfig":
+        """Dense MLA is supported by DFlash and DSpark."""
+        if self.draft.draft_arch == "dense_mla" and self.speculator_type not in (
             "dflash",
             "dspark",
         ):
             raise ValueError(
-                "--draft-arch glm5 is only supported for --speculator-type dflash "
+                "--draft-arch dense_mla is only supported for --speculator-type dflash "
                 "or dspark."
             )
         lora_set = (
             self.draft.q_lora_rank is not None or self.draft.kv_lora_rank is not None
         )
-        if lora_set and self.draft.draft_arch != "glm5" and not self.draft.draft_config:
+        if (
+            lora_set
+            and self.draft.draft_arch != "dense_mla"
+            and not self.draft.draft_config
+        ):
             raise ValueError(
-                "--q-lora-rank / --kv-lora-rank require --draft-arch glm5 "
-                "(or a glm5 --draft-config)."
+                "--q-lora-rank / --kv-lora-rank require --draft-arch dense_mla "
+                "(or a dense deepseek_v3 --draft-config)."
             )
         return self
 

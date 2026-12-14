@@ -5,12 +5,12 @@ from collections.abc import Callable
 
 import pytest
 import torch
+from transformers import DeepseekV3Config
 from transformers.models.llama.configuration_llama import LlamaConfig
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from speculators import SpeculatorsConfig, VerifierConfig
 from speculators.models.dflash import DFlashSpeculatorConfig
-from speculators.models.dflash.config import Glm5DSparkDecoderConfig
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.eagle3 import Eagle3SpeculatorConfig
 from speculators.models.eagle3.core import Eagle3DraftModel
@@ -164,7 +164,7 @@ def make_dflash_model(
     return model.to(device=device, dtype=dtype)  # type: ignore[call-arg]
 
 
-def make_dflash_glm5_model(
+def make_dflash_dense_mla_model(
     *,
     draft_vocab_size: int = 64,
     block_size: int = 4,
@@ -178,7 +178,9 @@ def make_dflash_glm5_model(
     rope on ``qk_rope_head_dim`` only) and exercises the padded-V path
     (``v_head_dim != qk_head_dim``).
     """
-    transformer_config = Glm5DSparkDecoderConfig(
+    transformer_config = DeepseekV3Config(
+        n_routed_experts=0,
+        first_k_dense_replace=2,
         vocab_size=128,
         hidden_size=64,
         intermediate_size=256,
@@ -194,7 +196,6 @@ def make_dflash_glm5_model(
         qk_rope_head_dim=8,
         v_head_dim=16,
         rope_interleave=True,
-        layer_types=["full_attention", "full_attention"],
     )
     if draft_attn_impl is not None:
         transformer_config._attn_implementation = draft_attn_impl

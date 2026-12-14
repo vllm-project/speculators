@@ -182,36 +182,36 @@ def test_from_flat_accepts_partial_working_dict():
     assert recovered.trainer.epochs == 20
 
 
-def test_glm5_draft_arch_accepted_for_dflash_and_dspark():
+def test_dense_mla_draft_arch_accepted_for_dflash_and_dspark():
     dflash = TrainConfig(
         speculator_type="dflash",
-        draft=DraftArgs(draft_arch="glm5"),
+        draft=DraftArgs(draft_arch="dense_mla"),
     )
     dspark = TrainConfig(
         speculator_type="dspark",
-        draft=DraftArgs(draft_arch="glm5"),
+        draft=DraftArgs(draft_arch="dense_mla"),
     )
-    assert dflash.draft.draft_arch == "glm5"
-    assert dspark.draft.draft_arch == "glm5"
+    assert dflash.draft.draft_arch == "dense_mla"
+    assert dspark.draft.draft_arch == "dense_mla"
 
 
-def test_glm5_draft_arch_rejected_for_eagle3():
+def test_dense_mla_draft_arch_rejected_for_eagle3():
     with pytest.raises(ValidationError, match="only supported"):
-        TrainConfig(draft=DraftArgs(draft_arch="glm5"))
+        TrainConfig(draft=DraftArgs(draft_arch="dense_mla"))
 
 
-def test_q_lora_rank_requires_glm5_draft_arch():
-    with pytest.raises(ValidationError, match="require --draft-arch glm5"):
+def test_q_lora_rank_requires_dense_mla_draft_arch():
+    with pytest.raises(ValidationError, match="require --draft-arch dense_mla"):
         TrainConfig(
             speculator_type="dflash",
             draft=DraftArgs(q_lora_rank=32),
         )
 
 
-def test_q_lora_rank_accepted_with_glm5_draft_arch():
+def test_q_lora_rank_accepted_with_dense_mla_draft_arch():
     cfg = TrainConfig(
         speculator_type="dspark",
-        draft=DraftArgs(draft_arch="glm5", q_lora_rank=32, kv_lora_rank=16),
+        draft=DraftArgs(draft_arch="dense_mla", q_lora_rank=32, kv_lora_rank=16),
     )
     assert cfg.draft.q_lora_rank == 32
     assert cfg.draft.kv_lora_rank == 16
@@ -221,7 +221,7 @@ def test_q_lora_rank_rejects_negative():
     with pytest.raises(ValidationError):
         TrainConfig(
             speculator_type="dspark",
-            draft=DraftArgs(draft_arch="glm5", q_lora_rank=-1),
+            draft=DraftArgs(draft_arch="dense_mla", q_lora_rank=-1),
         )
 
 
@@ -229,5 +229,5 @@ def test_kv_lora_rank_rejects_non_positive():
     with pytest.raises(ValidationError):
         TrainConfig(
             speculator_type="dspark",
-            draft=DraftArgs(draft_arch="glm5", kv_lora_rank=0),
+            draft=DraftArgs(draft_arch="dense_mla", kv_lora_rank=0),
         )

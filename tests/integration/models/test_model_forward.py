@@ -21,7 +21,7 @@ from tests.integration.conftest import (
     TINY_QWEN3_5_KWARGS,
     VOCAB_SIZE,
     make_batch,
-    make_dflash_glm5_model,
+    make_dflash_dense_mla_model,
     make_dflash_model,
     make_eagle3_model,
     make_mtp_model,
@@ -305,7 +305,7 @@ class TestDFlashMLAParams:
     ATTN_BACKENDS = ["simple_flex_attention", "sdpa", "eager"]
 
     def test_forward_backward(self):
-        model = make_dflash_glm5_model()
+        model = make_dflash_dense_mla_model()
         samples = _make_samples([128])
         batch = make_batch(max_len=MAX_LEN, samples=samples, hidden_size=HIDDEN_SIZE)
         draft_tokens, loss, metrics = model(**batch, max_anchors=8)
@@ -321,7 +321,7 @@ class TestDFlashMLAParams:
         results = {}
         for backend in self.ATTN_BACKENDS:
             torch.manual_seed(0)
-            model = make_dflash_glm5_model(draft_attn_impl=backend)
+            model = make_dflash_dense_mla_model(draft_attn_impl=backend)
             batch = make_batch(
                 max_len=MAX_LEN, samples=samples, hidden_size=HIDDEN_SIZE
             )

@@ -154,28 +154,28 @@ def test_dflash_defaults_norm_output_false(monkeypatch):
     assert args.norm_output is False
 
 
-def test_dspark_accepts_glm5_draft_arch(monkeypatch):
+def test_dspark_accepts_dense_mla_draft_arch(monkeypatch):
     args = _parse(
         monkeypatch,
-        ["--speculator-type", "dspark", "--draft-arch", "glm5"],
+        ["--speculator-type", "dspark", "--draft-arch", "dense_mla"],
     )
-    assert args.draft_arch == "glm5"
+    assert args.draft_arch == "dense_mla"
 
 
-def test_dflash_accepts_glm5_draft_arch(monkeypatch):
+def test_dflash_accepts_dense_mla_draft_arch(monkeypatch):
     args = _parse(
         monkeypatch,
-        ["--speculator-type", "dflash", "--draft-arch", "glm5"],
+        ["--speculator-type", "dflash", "--draft-arch", "dense_mla"],
     )
-    assert args.draft_arch == "glm5"
+    assert args.draft_arch == "dense_mla"
 
 
-def test_eagle3_rejects_glm5_draft_arch(monkeypatch):
+def test_eagle3_rejects_dense_mla_draft_arch(monkeypatch):
     with pytest.raises(SystemExit):
-        _parse(monkeypatch, ["--draft-arch", "glm5"])
+        _parse(monkeypatch, ["--draft-arch", "dense_mla"])
 
 
-def test_q_lora_rank_requires_glm5(monkeypatch):
+def test_q_lora_rank_requires_dense_mla(monkeypatch):
     with pytest.raises(SystemExit):
         _parse(
             monkeypatch,
@@ -183,20 +183,20 @@ def test_q_lora_rank_requires_glm5(monkeypatch):
         )
 
 
-def test_q_lora_rank_accepted_with_glm5(monkeypatch):
+def test_q_lora_rank_accepted_with_dense_mla(monkeypatch):
     args = _parse(
         monkeypatch,
         [
             "--speculator-type",
             "dflash",
             "--draft-arch",
-            "glm5",
+            "dense_mla",
             "--q-lora-rank",
             "32",
         ],
     )
     assert args.q_lora_rank == 32
-    assert args.draft_arch == "glm5"
+    assert args.draft_arch == "dense_mla"
 
 
 def test_q_lora_rank_rejects_negative(monkeypatch):
@@ -207,7 +207,7 @@ def test_q_lora_rank_rejects_negative(monkeypatch):
                 "--speculator-type",
                 "dflash",
                 "--draft-arch",
-                "glm5",
+                "dense_mla",
                 "--q-lora-rank=-1",
             ],
         )

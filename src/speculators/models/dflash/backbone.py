@@ -9,17 +9,16 @@ from transformers import PretrainedConfig
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEmbedding
 
 from speculators.models.components import BackboneOutput
+from speculators.models.dflash.mla import DFlashMLADecoderLayer
 from speculators.models.dflash.model_definitions import (
+    DFlashDecoderLayer,
     Qwen3DFlashDecoderLayer,
-    dflash_model_classes,
 )
 from speculators.models.utils import flatten_rope_parameters
 
 
 class DFlashBackbone(nn.Module):
-    # Subclasses (e.g. DFlash2) override with their own decoder layer class;
-    # None resolves the layer class per ``model_type`` from the registry below.
-    decoder_layer_class: ClassVar[type[Qwen3DFlashDecoderLayer] | None] = None
+    decoder_layer_class: ClassVar[type[DFlashDecoderLayer] | None] = None
 
     def __init__(
         self,
@@ -28,12 +27,11 @@ class DFlashBackbone(nn.Module):
         **decoder_layer_kwargs: int,
     ) -> None:
         super().__init__()
-        decoder_layer_class = self.decoder_layer_class
-        if decoder_layer_class is None:
-            # Unknown decoder types keep the historical Qwen3 GQA backbone.
-            decoder_layer_class = dflash_model_classes.get(
-                tl_config.model_type, dflash_model_classes["qwen3"]
-            ).decoder_layer_class
+        decoder_layer_class = self.decoder_layer_class or (
+            DFlashMLADecoderLayer
+            if tl_config.model_type == "deepseek_v3"
+            else Qwen3DFlashDecoderLayer
+        )
         self.layers = nn.ModuleList(
             [
                 decoder_layer_class(
