@@ -9,14 +9,16 @@ from transformers import PretrainedConfig
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEmbedding
 
 from speculators.models.components import BackboneOutput
-from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
+from speculators.models.dflash.mla import DFlashMLADecoderLayer
+from speculators.models.dflash.model_definitions import (
+    DFlashDecoderLayer,
+    Qwen3DFlashDecoderLayer,
+)
 from speculators.models.utils import flatten_rope_parameters
 
 
 class DFlashBackbone(nn.Module):
-    decoder_layer_class: ClassVar[type[Qwen3DFlashDecoderLayer]] = (
-        Qwen3DFlashDecoderLayer
-    )
+    decoder_layer_class: ClassVar[type[DFlashDecoderLayer] | None] = None
 
     def __init__(
         self,
@@ -25,9 +27,14 @@ class DFlashBackbone(nn.Module):
         **decoder_layer_kwargs: int,
     ) -> None:
         super().__init__()
+        decoder_layer_class = self.decoder_layer_class or (
+            DFlashMLADecoderLayer
+            if tl_config.model_type == "deepseek_v3"
+            else Qwen3DFlashDecoderLayer
+        )
         self.layers = nn.ModuleList(
             [
-                self.decoder_layer_class(
+                decoder_layer_class(
                     tl_config,  # type: ignore[arg-type]
                     layer_idx,
                     **decoder_layer_kwargs,

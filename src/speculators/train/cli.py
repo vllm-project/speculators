@@ -13,14 +13,14 @@ import torch
 import torch.distributed as dist
 import transformers
 from packaging import version
-from transformers import LlamaConfig, PretrainedConfig
+from transformers import DeepseekV3Config, LlamaConfig, PretrainedConfig, Qwen3Config
 from transformers.models.auto.configuration_auto import AutoConfig
-from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from hs_connectors import HiddenStatesBackend
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
+from speculators.models.mla import mla_kwargs_from_verifier
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import (
     get_verifier_config,
@@ -52,6 +52,7 @@ logger = logging.getLogger(__name__)
 DRAFT_ARCH_CONFIGS: dict[str, type] = {
     "llama": LlamaConfig,
     "qwen3": Qwen3Config,
+    "dense_mla": DeepseekV3Config,
 }
 MROPE_INVERSE_TOLERANCE = 1e-6
 
@@ -206,7 +207,12 @@ def create_transformer_layer_config(  # noqa: C901
     num_key_value_heads = verifier_config.num_key_value_heads
     resolved_hidden_size = verifier_config.hidden_size
 
-    if (
+    mla_kwargs = {}
+    if config_class is DeepseekV3Config:
+        mla_kwargs = mla_kwargs_from_verifier(verifier_config, num_layers)
+        head_dim = mla_kwargs["qk_rope_head_dim"]
+        num_key_value_heads = num_attention_heads
+    elif (
         head_dim
         and resolved_hidden_size % num_attention_heads != 0
         and resolved_hidden_size % head_dim == 0
@@ -252,6 +258,7 @@ def create_transformer_layer_config(  # noqa: C901
         sliding_window=sliding_window,
         use_sliding_window="sliding_attention" in layer_types,
         layer_types=layer_types,
+        **mla_kwargs,
     )
 
     # New rope parameters definition introduced in transformers 5.0
@@ -309,23 +316,44 @@ def create_transformer_layer_config(  # noqa: C901
     return config
 
 
+def apply_lora_rank_overrides(
+    config: PretrainedConfig, q_lora_rank: int | None, kv_lora_rank: int | None
+) -> None:
+    if isinstance(config, DeepseekV3Config):
+        if q_lora_rank is not None:
+            config.q_lora_rank = q_lora_rank or None
+        if kv_lora_rank is not None:
+            config.kv_lora_rank = kv_lora_rank
+    elif q_lora_rank is not None or kv_lora_rank is not None:
+        raise ValueError(
+            "--q-lora-rank / --kv-lora-rank require --draft-arch dense_mla "
+            "(or a dense deepseek_v3 --draft-config)."
+        )
+
+
 def load_draft_transformer_layer_config(
     draft_config: str,
     verifier_name_or_path: str,
     trust_remote_code: bool = False,
+    speculator_type: str | None = None,
 ) -> PretrainedConfig:
     """Load the draft decoder ``transformer_layer_config`` from a config source.
 
     ``draft_config`` may be a HF hub id, a local directory containing a
     ``config.json``, or a path to a config JSON file. It is expected to hold a
-    plain decoder config (``LlamaConfig`` for eagle3/peagle, ``Qwen3Config`` for
-    dflash). If a full speculator config is given instead, its nested
-    ``transformer_layer_config`` is extracted as a convenience.
+    plain decoder config (``LlamaConfig`` for eagle3, ``Qwen3Config`` or
+    ``DeepseekV3Config`` for dflash/dspark). If a full speculator config
+    is given instead, its nested ``transformer_layer_config`` is extracted as a
+    convenience.
 
     The decoder is reconciled against the verifier: ``hidden_size`` must match
     (draft/verifier hidden-size mismatch is not yet supported) and ``vocab_size``
     is aligned to the verifier's target vocabulary. The pruned draft vocabulary
     is controlled separately via ``--draft-vocab-size``.
+
+    A dense_mla (MLA) decoder is only usable from dflash/dspark; passing
+    ``speculator_type`` guards against silent mismatch (e.g. dflash2 would
+    train GQA layers yet save them under model_type deepseek_v3).
     """
     config_dict, _ = PretrainedConfig.get_config_dict(draft_config)
     if "transformer_layer_config" in config_dict:
@@ -336,11 +364,24 @@ def load_draft_transformer_layer_config(
     if not model_type:
         raise ValueError(
             "--draft-config must define a 'model_type' (e.g. 'llama' for "
-            "eagle3/peagle, 'qwen3' for dflash); none was found in the config "
-            f"loaded from '{draft_config}'."
+            "eagle3, 'qwen3' or 'deepseek_v3' for dflash/dspark); none was "
+            f"found in the config loaded from '{draft_config}'."
         )
     config_class: type[PretrainedConfig] = type(AutoConfig.for_model(model_type))
     draft_config_obj = config_class.from_dict(config_dict)
+    if isinstance(draft_config_obj, DeepseekV3Config):
+        if speculator_type not in (None, "dflash", "dspark"):
+            raise ValueError(
+                "deepseek_v3 drafts require --speculator-type dflash or dspark."
+            )
+        dense_layers = draft_config_obj.first_k_dense_replace or 0
+        if (
+            draft_config_obj.n_routed_experts
+            and dense_layers < draft_config_obj.num_hidden_layers
+        ):
+            raise ValueError("DeepSeek drafts support only dense layers, not MoE.")
+        # Only the rotary slice of each MLA head receives RoPE.
+        draft_config_obj.head_dim = draft_config_obj.qk_rope_head_dim
 
     verifier_config = get_verifier_config(
         verifier_name_or_path,
@@ -585,6 +626,7 @@ def build_draft_model(
                 args.draft_config,
                 args.verifier_name_or_path,
                 trust_remote_code=args.trust_remote_code,
+                speculator_type=args.speculator_type,
             )
         else:
             full_attention_indices = args.full_attention_indices
@@ -607,6 +649,10 @@ def build_draft_model(
                 mrope_full_head_hack=args.draft_mrope_full_head_hack,
                 trust_remote_code=args.trust_remote_code,
             )
+
+        apply_lora_rank_overrides(
+            transformer_layer_config, args.q_lora_rank, args.kv_lora_rank
+        )
 
         args.mask_token_id = resolve_mask_token_id(
             args.verifier_name_or_path,

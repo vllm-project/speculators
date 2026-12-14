@@ -95,10 +95,11 @@ class DraftArgs(_Group):
         description="Number of draft decoder layers to synthesize. "
         "(default: 5 for dflash/dspark/dflash2, 1 otherwise).",
     )
-    draft_arch: Literal["llama", "qwen3"] | None = Field(
+    draft_arch: Literal["llama", "qwen3", "dense_mla"] | None = Field(
         default=None,
         description="Architecture for draft decoder layers "
-        "(default: 'llama' for eagle3, 'qwen3' otherwise).",
+        "(default: 'llama' for eagle3, 'qwen3' otherwise). "
+        "'dense_mla' selects Dense MLA layers for DFlash/DSpark (GLM-5.x).",
     )
     draft_hidden_act: str = Field(
         default="silu",
@@ -191,6 +192,19 @@ class DraftArgs(_Group):
         default="simple_flex_attention",
         description="Attention implementation for draft layers. Use 'sdpa' or 'eager' "
         "for hardware that doesn't support flex attention.",
+    )
+    q_lora_rank: int | None = Field(
+        default=None,
+        ge=0,
+        description="Override dense_mla draft Q LoRA rank (default: copy verifier "
+        "q_lora_rank). Set 0 to use a full q_proj instead of q_a/q_b. "
+        "Negative values are rejected.",
+    )
+    kv_lora_rank: int | None = Field(
+        default=None,
+        ge=1,
+        description="Override dense_mla draft KV LoRA rank (default: copy verifier "
+        "kv_lora_rank).",
     )
 
 
@@ -851,6 +865,31 @@ class TrainConfig(BaseSettings):
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
         if self.dflash.block_size is None:
             self.dflash.block_size = 8
+        return self
+
+    @model_validator(mode="after")
+    def _validate_dense_mla_draft(self) -> "TrainConfig":
+        """Dense MLA is supported by DFlash and DSpark."""
+        if self.draft.draft_arch == "dense_mla" and self.speculator_type not in (
+            "dflash",
+            "dspark",
+        ):
+            raise ValueError(
+                "--draft-arch dense_mla is only supported for --speculator-type dflash "
+                "or dspark."
+            )
+        lora_set = (
+            self.draft.q_lora_rank is not None or self.draft.kv_lora_rank is not None
+        )
+        if (
+            lora_set
+            and self.draft.draft_arch != "dense_mla"
+            and not self.draft.draft_config
+        ):
+            raise ValueError(
+                "--q-lora-rank / --kv-lora-rank require --draft-arch dense_mla "
+                "(or a dense deepseek_v3 --draft-config)."
+            )
         return self
 
     @model_validator(mode="after")
