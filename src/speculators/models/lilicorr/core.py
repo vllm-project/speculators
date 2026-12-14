@@ -84,14 +84,10 @@ class LiLiCorrDraftModel(DFlashDraftModel):
             raise ValueError(
                 "LiLiCorr requires candidate logits; use fused or eager losses."
             )
-        target_source = kwargs.get("lilicorr_target_source", "input_ids")
-        if target_source not in ("argmax", "input_ids"):
-            raise ValueError("lilicorr_target_source must be 'argmax' or 'input_ids'.")
         for call_kwargs in (train_kwargs, val_kwargs):
             call_kwargs.update(
                 lilicorr_w_ce=kwargs.get("lilicorr_w_ce", 0.25),
                 lilicorr_w_pen=kwargs.get("lilicorr_w_pen", 0.25),
-                lilicorr_target_source=target_source,
             )
         return train_kwargs, val_kwargs
 
@@ -110,7 +106,6 @@ class LiLiCorrDraftModel(DFlashDraftModel):
         dpace_alpha: float = 0.5,
         lilicorr_w_ce: float = 0.25,
         lilicorr_w_pen: float = 0.25,
-        lilicorr_target_source: str = "argmax",
         fused_linear: bool = False,
         **kwargs,
     ):
@@ -131,8 +126,6 @@ class LiLiCorrDraftModel(DFlashDraftModel):
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
             loss_kwargs={
-                "input_ids": input_ids,
-                "target_source": lilicorr_target_source,
                 "lilicorr_w_ce": lilicorr_w_ce,
                 "lilicorr_w_pen": lilicorr_w_pen,
             },

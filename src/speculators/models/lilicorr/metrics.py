@@ -1,7 +1,5 @@
 """LiLiCorr selector supervision and training metrics."""
 
-from functools import partial
-
 import torch
 import torch.nn.functional as F  # noqa: N812
 
@@ -20,22 +18,12 @@ from speculators.models.metrics import (
 )
 
 
-def _observed_ce(logits, _targets, *, labels):
-    """Train CE against observed IDs without modifying the teacher distribution."""
-    return F.cross_entropy(
-        logits.float().reshape(-1, logits.shape[-1]),
-        labels.reshape(-1),
-        reduction="none",
-    ).reshape(logits.shape[:-1])
-
-
 def compute_backbone_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
     layout: BlockLayout,
     *,
     loss_config: LossConfig | None,
-    ce_target_ids: torch.Tensor | None,
     gamma: float,
     per_position_loss_weight: str,
     dpace_alpha: float,
@@ -43,12 +31,6 @@ def compute_backbone_loss(
     config: LossConfig = (
         loss_config if loss_config is not None else {"kl_div": (kl_div_loss, 1.0)}
     )
-    if ce_target_ids is not None and "ce" in config:
-        config = {
-            **config,
-            "ce": (partial(_observed_ce, labels=ce_target_ids), config["ce"][1]),
-        }
-
     mask = layout.loss_mask
     positions, decay = block_positions_and_loss_decay(
         mask,
@@ -96,8 +78,6 @@ def compute_metrics(
     layout: BlockLayout,
     lattice: LatticeScores,
     *,
-    input_ids: torch.Tensor,
-    target_source: str,
     loss_config: LossConfig | None = None,
     gamma: float = 4.0,
     per_position_loss_weight: str = "fixed-exp-decay",
@@ -107,27 +87,22 @@ def compute_metrics(
 ):
     """Train on eligible prefixes and measure the greedy walk against the verifier."""
     block = layout.block_size
-    observed = (
-        input_ids[:, layout.block_positions] if target_source == "input_ids" else None
-    )
     unary = compute_backbone_loss(
         logits,
         targets,
         layout,
-        ce_target_ids=observed,
         loss_config=loss_config,
         gamma=gamma,
         per_position_loss_weight=per_position_loss_weight,
         dpace_alpha=dpace_alpha,
     )
     verifier_ids = unary.target_ids.reshape(-1, block)[:, 1:]
-    label_ids = verifier_ids if observed is None else observed.reshape(-1, block)[:, 1:]
     slot_mask = layout.loss_mask.reshape(-1, block).bool()
     valid_blocks = slot_mask[:, 1:].all(-1)
     ce_sum, penalty_sum, count = compute_selector_objective(
         lattice,
         targets.reshape(-1, block, targets.size(-1))[:, 1:],
-        label_ids,
+        verifier_ids,
         valid_blocks,
     )
     selector_sum = lilicorr_w_ce * ce_sum + lilicorr_w_pen * penalty_sum
@@ -161,14 +136,6 @@ def compute_metrics(
             lattice.candidate_ids == verifier_ids.unsqueeze(-1)
         ).any(-1),
     }
-    if observed is not None:
-        comparisons.update(
-            lilicorr_observed_eal=selected == label_ids,
-            lilicorr_observed_top1_eal=top1 == label_ids,
-            lilicorr_observed_oracle_eal=(
-                lattice.candidate_ids == label_ids.unsqueeze(-1)
-            ).any(-1),
-        )
     for name, correct in comparisons.items():
         counts = compute_greedy_block_metrics(
             F.pad(correct, (1, 0)), eval_mask, block, False
