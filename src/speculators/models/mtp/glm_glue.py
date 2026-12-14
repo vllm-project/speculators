@@ -79,6 +79,20 @@ class GlmMTPLayer(MTPLayerMixin, GlmMoeDsaDecoderLayer):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
+        if attention_mask is None:
+            # transformers >= 5.27 consumes right-aligned cumulative valid-token
+            # counts. An unpadded, cache-less MTP batch is [1..S].
+            attention_mask = (
+                torch.arange(
+                    0,
+                    hidden_states.shape[1] + 1,
+                    device=hidden_states.device,
+                    dtype=torch.long,
+                )
+                .unsqueeze(0)
+                .expand(hidden_states.shape[0], -1)
+            )
+
         if (
             position_ids is not None
             and token_embeddings.shape[:-1] == position_ids.shape
