@@ -9,7 +9,7 @@ from transformers import PretrainedConfig
 from speculators.losses import LossConfig, resolve_loss_config
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
-from speculators.models.components import BackboneInputs, BlockLayout
+from speculators.models.components import BackboneInputs, BackboneOutput, BlockLayout
 from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
 from speculators.models.dflash.backbone import DFlashBackbone
@@ -42,6 +42,7 @@ _compiled_create_block_mask = torch.compile(create_block_mask)
 
 @SpeculatorModel.register("dflash")
 class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
+    aux_outputs: ClassVar[tuple[str, ...]] = ()
     config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig  # type: ignore[misc]
     supports_gradient_checkpointing = True  # noqa: D003  # Qwen3DFlashDecoderLayer inherits GradientCheckpointingLayer
     _no_split_modules = ["Qwen3DFlashDecoderLayer"]
@@ -550,9 +551,11 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         inputs, layout = self.prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
         )
-        hidden = self.backbone(*inputs, **backbone_kwargs)
+        output = self.backbone(*inputs, aux_outputs=self.aux_outputs, **backbone_kwargs)
         logits = (
-            self.lm_head(hidden) if materialize_logits and not fused_linear else hidden
+            self.lm_head(output.hidden)
+            if materialize_logits and not fused_linear
+            else output.hidden
         )
         targets = self._build_targets(
             verifier_last_hidden_states,
@@ -560,7 +563,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             project=not fused_linear,
         )
         correction = self.apply_training_correction(
-            hidden,
+            output,
             logits,
             targets,
             layout,
@@ -583,7 +586,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         )
         return None, loss, metrics
 
-    def apply_training_correction(self, *_args, **_kwargs):
+    def apply_training_correction(self, _output: BackboneOutput, /, *_args, **_kwargs):
         """Prepare algorithm-specific outputs for the training loss."""
         return None  # noqa: RET501 - plain DFlash has no correction output
 
