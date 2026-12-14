@@ -57,3 +57,49 @@ class TestSelectAnchors:
         anchors, anchor_valid = select_anchors(loss_mask, num_anchors=8, block_size=4)
         selected = anchors[anchor_valid]
         assert torch.equal(selected, torch.sort(selected).values)
+
+    def test_min_followups_supervised_requires_consecutive_mask(self):
+        # D-MTP anchors need supervised T1 and T2 (official SpecForge
+        # validity): positions whose next two slots are unsupervised are
+        # excluded.
+        torch.manual_seed(0)
+        loss_mask = torch.ones(1, 12)
+        loss_mask[0, 4] = 0  # breaks followups for anchors 2 and 3
+        anchors, anchor_valid = select_anchors(
+            loss_mask,
+            num_anchors=64,
+            block_size=4,
+            min_followups_supervised=2,
+            min_position=1,
+        )
+        chosen = set(anchors[anchor_valid].tolist())
+        expected = {
+            p
+            for p in range(1, 8)  # block_size excludes the last 4 positions
+            if loss_mask[0, p] and loss_mask[0, p + 1] and loss_mask[0, p + 2]
+        }
+        assert chosen == expected
+
+    def test_min_position_excludes_leading_anchor(self):
+        # Anchor 0 would clamp the T1-predicting MTP hidden at index -1 to a
+        # misaligned row 0; min_position=1 excludes it.
+        torch.manual_seed(0)
+        anchors, anchor_valid = select_anchors(
+            torch.ones(1, 12),
+            num_anchors=64,
+            block_size=4,
+            min_followups_supervised=2,
+            min_position=1,
+        )
+        chosen = set(anchors[anchor_valid].tolist())
+        assert 0 not in chosen
+        assert chosen == set(range(1, 8))
+
+    def test_defaults_keep_dflash_behavior(self):
+        # Without the D-MTP constraints every maskable position is admissible,
+        # including position 0.
+        torch.manual_seed(0)
+        anchors, anchor_valid = select_anchors(
+            torch.ones(1, 12), num_anchors=64, block_size=4
+        )
+        assert set(anchors[anchor_valid].tolist()) == set(range(8))

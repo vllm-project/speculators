@@ -494,6 +494,7 @@ def _build_from_config_only(
     d2t: torch.Tensor | None,
     verifier_name_or_path: str | None = None,
     draft_attn_impl: str | None = None,
+    dmtp_train_mtp: bool | None = None,
 ) -> SpeculatorModel:
     """Initialize a fresh draft from a saved speculator *config* (no weights).
 
@@ -504,6 +505,8 @@ def _build_from_config_only(
     config = model_class.config_class.from_pretrained(path)
     if draft_attn_impl is not None:
         config.transformer_layer_config._attn_implementation = draft_attn_impl  # noqa: SLF001
+    if dmtp_train_mtp is not None and hasattr(config, "train_mtp"):
+        config.train_mtp = dmtp_train_mtp
     speculators_config = getattr(config, "speculators_config", None)
     # Fall back to the CLI --verifier-name-or-path only when the saved config has
     # no verifier path -- either null or blanked to "". A real path in the config
@@ -557,11 +560,15 @@ def build_draft_model(
                 d2t=d2t,
                 verifier_name_or_path=args.verifier_name_or_path,
                 draft_attn_impl=args.draft_attn_impl,
+                dmtp_train_mtp=getattr(args, "dmtp_train_mtp", None),
             )
         # _attn_implementation is never serialized by HF configs, so re-apply
         # the CLI selection before construction -- mirroring from_training_args.
         config = model_class.config_class.from_pretrained(args.from_pretrained)
         config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
+        train_mtp = getattr(args, "dmtp_train_mtp", None)
+        if train_mtp is not None and hasattr(config, "train_mtp"):
+            config.train_mtp = train_mtp
         return model_class.from_pretrained(
             args.from_pretrained,
             config=config,

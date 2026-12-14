@@ -5,6 +5,7 @@ import math
 
 import torch
 
+# Matches the official DMTP v1.5 LogTV epsilon: -log(max(overlap, 1e-6)).
 _NLA_EPS = 1e-5
 
 
@@ -145,6 +146,8 @@ def tv_loss(
 def neg_log_acceptance_loss(
     logits: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
     targets: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
+    *,
+    eps: float = _NLA_EPS,
 ):
     """Compute per-position negative log-acceptance (LK) loss.
 
@@ -166,7 +169,7 @@ def neg_log_acceptance_loss(
     draft_p = torch.nn.functional.softmax(logits, dim=-1, dtype=torch.float32)
     target_p = torch.nn.functional.softmax(targets, dim=-1, dtype=torch.float32)
     overlap = torch.minimum(draft_p, target_p).sum(dim=-1)  # alpha, shape: [1, seq_len]
-    elementwise_loss = -torch.log(overlap.clamp_min(_NLA_EPS))
+    elementwise_loss = -torch.log(overlap.clamp_min(eps))
 
     return elementwise_loss  # noqa: RET504
 

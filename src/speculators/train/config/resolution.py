@@ -93,8 +93,9 @@ REQUIRED_FLAGS: dict[str, str] = _required_flags()
 # warns. DFlash2, DSpark and XPress share the DFlash backbone group; their exclusive
 # architecture knobs remain in their own groups. eagle3 uses no group.
 _ALGORITHM_GROUP_USERS: dict[str, frozenset[str]] = {
-    "dflash": frozenset({"dflash", "dflash2", "dspark", "xpress"}),
-    "dflash2": frozenset({"dflash2"}),
+    "dflash": frozenset({"dflash", "dflash2", "dmtp", "dmtp2", "dspark", "xpress"}),
+    "dflash2": frozenset({"dflash2", "dmtp2"}),
+    "dmtp": frozenset({"dmtp", "dmtp2"}),
     "dspark": frozenset({"dspark"}),
     "xpress": frozenset({"xpress"}),
     "peagle": frozenset({"peagle"}),

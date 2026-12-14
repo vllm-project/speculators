@@ -9,9 +9,11 @@ def compute_greedy_block_metrics(
     loss_mask: torch.Tensor,
     block_size: int,
     sample_from_anchor: bool,
+    *,
+    first_pred_slot: int = 1,
 ) -> dict[str, torch.Tensor]:
     """Pool greedy accuracy and accepted-length counts across draft blocks."""
-    start_pos = 0 if sample_from_anchor else 1
+    start_pos = 0 if sample_from_anchor else first_pred_slot
     correct_slots = correct.reshape(-1, block_size)[:, start_pos:]
     valid_slots = loss_mask.to(torch.bool).reshape(-1, block_size)[:, start_pos:]
     correct_and_valid = correct_slots & valid_slots
