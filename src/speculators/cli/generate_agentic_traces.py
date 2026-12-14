@@ -30,6 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Annotated
 
+import httpx
 import typer
 
 from speculators.data_generation.agentic_runner import (
@@ -39,6 +40,8 @@ from speculators.data_generation.agentic_runner import (
 from speculators.data_generation.agentic_traces import rows_from_pi_trace
 from speculators.data_generation.logging_utils import PipelineLogger
 from speculators.data_generation.preprocessing import load_processor
+from speculators.data_generation.render_client import RenderError, render_conversation
+from speculators.data_generation.vllm_client import InvalidResponseError
 
 log = PipelineLogger(__name__)
 
@@ -246,7 +249,31 @@ def _validate_limits(limit: int | None, max_samples: int | None) -> None:
         )
 
 
-def _run_generate(  # noqa: PLR0917
+def _preflight_render(endpoint: str, seq_length: int) -> None:
+    try:
+        token_ids = render_conversation(
+            endpoint,
+            [{"role": "user", "content": "Hello"}],
+            add_generation_prompt=True,
+            truncate_prompt_tokens=seq_length,
+            truncation_side="right",
+            timeout=5.0,
+            max_retries=0,
+        )
+        if not isinstance(token_ids, list) or not token_ids:
+            raise InvalidResponseError("Render probe returned no token IDs")
+    except (
+        httpx.HTTPError,
+        InvalidResponseError,
+        RenderError,
+        ValueError,
+        TypeError,
+    ) as exc:
+        log.error(f"Render preflight failed for --render-endpoint {endpoint}: {exc}")
+        raise typer.Exit(1) from exc
+
+
+def _run_generate(
     model: str,
     data: list[str],
     output: str,
@@ -303,6 +330,9 @@ def _run_generate(  # noqa: PLR0917
         log.warning("No tasks to run")
         raise typer.Exit(1)
 
+    _preflight_render(render_endpoint, seq_length)
+    processor = load_processor(model)
+
     results = generate_traces(
         tasks,
         out_dir=trace_path,
@@ -314,12 +344,9 @@ def _run_generate(  # noqa: PLR0917
         tools=tools,
         timeout=timeout,
     )
-
     succeeded = [r for r in results if not r.get("error") and r.get("trace_path")]
     failed = len(results) - len(succeeded)
     log.info(f"{len(succeeded)} trace(s) succeeded, {failed} failed")
-
-    processor = load_processor(model)
 
     rows: list[dict] = []
     for result in succeeded:
@@ -368,7 +395,7 @@ def _run_generate(  # noqa: PLR0917
 
 
 @generate_agentic_traces_app.callback(invoke_without_command=True)
-def generate_agentic_traces(  # noqa: PLR0917
+def generate_agentic_traces(
     ctx: typer.Context,
     model: Annotated[
         str | None,

@@ -5,14 +5,17 @@ surface, with no docker, network, or model downloads.
 """
 
 from pathlib import Path
+from typing import Any
 
 import click
+import httpx
 import pytest
 import typer
 from typer.testing import CliRunner
 
 import speculators.cli.generate_agentic_traces as gat
 from speculators.cli import app
+from speculators.data_generation import render_client
 
 runner = CliRunner(env={"COLUMNS": "200"})
 
@@ -21,9 +24,9 @@ def unstyled_output(result):
     return click.unstyle(result.output)
 
 
-def run_generate(tmp_path, monkeypatch, *, on_generate=None, **overrides):
+def run_generate(tmp_path, monkeypatch, *, on_generate=None, post=None, **overrides):
     output = Path(overrides.pop("output", tmp_path / "out.jsonl"))
-    params = {
+    params: dict[str, Any] = {
         "model": "Qwen/Qwen3-32B",
         "data": ["tasks.jsonl"],
         "output": str(output),
@@ -47,6 +50,12 @@ def run_generate(tmp_path, monkeypatch, *, on_generate=None, **overrides):
         gat, "load_trace_tasks", lambda data: [{"instance_id": "task-1"}]
     )
     monkeypatch.setattr(gat, "load_processor", lambda model: object())
+    monkeypatch.setattr(
+        render_client,
+        "_post",
+        post or (lambda *a, **kw: httpx.Response(200, json={"token_ids": [1]})),
+    )
+
     monkeypatch.setattr(
         gat, "rows_from_pi_trace", lambda trace_path, **kwargs: [{"id": "row"}]
     )
@@ -129,6 +138,58 @@ class TestGenerateAgenticTracesCommand:
 
 
 class TestGenerateAgenticTracesRun:
+    def test_render_preflight_uses_render_route_before_rollouts(
+        self, tmp_path, monkeypatch
+    ):
+        probes = []
+
+        def post(url, *, json, timeout):
+            assert url == "http://localhost:8000/v1/chat/completions/render"
+            assert json["truncate_prompt_tokens"] == 128
+            assert json["add_generation_prompt"] is True
+            assert timeout == 5.0
+            probes.append(url)
+            return httpx.Response(200, json={"token_ids": [1]})
+
+        def on_generate(_):
+            assert len(probes) == 1
+
+        run_generate(tmp_path, monkeypatch, post=post, on_generate=on_generate)
+
+    @pytest.mark.parametrize(
+        ("response", "message"),
+        [
+            (
+                httpx.Response(403, text="Start vLLM with --enable-scale-out"),
+                "--enable-scale-out",
+            ),
+            (httpx.Response(200, json={"token_ids": []}), "no token IDs"),
+            (httpx.ConnectError("connection refused"), "connection refused"),
+        ],
+    )
+    def test_failed_render_probe_stops_rollouts(
+        self, tmp_path, monkeypatch, caplog, response, message
+    ):
+        def post(*args, **kwargs):
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        def on_generate(_):
+            pytest.fail("rollouts started after preflight failed")
+
+        with pytest.raises(typer.Exit) as exc:
+            run_generate(tmp_path, monkeypatch, post=post, on_generate=on_generate)
+        assert exc.value.exit_code == 1
+        assert message in caplog.text
+
+    def test_no_tasks_skips_render_preflight(self, tmp_path, monkeypatch):
+        def post(*args, **kwargs):
+            pytest.fail("render probe ran without tasks")
+
+        with pytest.raises(typer.Exit):
+            run_generate(tmp_path, monkeypatch, post=post, limit=0)
+
     def test_pi_model_defaults_to_target_model(self, tmp_path, monkeypatch):
         calls, _ = run_generate(tmp_path, monkeypatch)
 
