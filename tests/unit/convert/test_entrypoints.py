@@ -29,6 +29,24 @@ class TestMaybeConvertExternalCheckpoint:
         assert mock_convert.call_args.kwargs["algorithm"] == "dflash"
         assert mock_convert.call_args.kwargs["verifier"] == "Qwen/Qwen3-8B"
 
+    @pytest.mark.parametrize(
+        "config_dict",
+        [
+            {"architectures": ["DFlash2DraftModel"], "dflash_config": {}},
+            {"dflash_config": {"conv_kernel_size": 2}},
+        ],
+    )
+    @patch("speculators.convert.entrypoints.convert_model")
+    @patch("speculators.convert.entrypoints.PretrainedConfig.get_config_dict")
+    def test_external_dflash2_converts(self, mock_cfg, mock_convert, config_dict):
+        mock_cfg.return_value = (config_dict, None)
+        maybe_convert_external_checkpoint(
+            "incoai/GLM-5.3-Flash-DFlash2",
+            verifier="zai-org/GLM-5.3-Flash",
+            output_path="/tmp/out",
+        )
+        assert mock_convert.call_args.kwargs["algorithm"] == "dflash2"
+
     @patch("speculators.convert.entrypoints.PretrainedConfig.get_config_dict")
     def test_external_without_verifier_raises(self, mock_cfg):
         mock_cfg.return_value = ({"architectures": ["DFlashDraftModel"]}, None)

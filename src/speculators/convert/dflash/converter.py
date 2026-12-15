@@ -11,6 +11,7 @@ before saving.
 """
 
 from pathlib import Path
+from typing import Any, ClassVar
 
 import torch
 from loguru import logger
@@ -52,6 +53,10 @@ class DFlashConverter:
     Copies the draft transformer body as-is and fills the embedding, LM head, and
     verifier norm from the verifier model so the saved checkpoint is self-contained.
     """
+
+    algorithm: ClassVar[str] = "dflash"
+    config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig
+    model_class: ClassVar[type[DFlashDraftModel]] = DFlashDraftModel
 
     def convert(
         self,
@@ -130,7 +135,7 @@ class DFlashConverter:
             ]
 
         speculators_config = SpeculatorsConfig(
-            algorithm="dflash",
+            algorithm=self.algorithm,
             proposal_methods=[
                 GreedyTokenProposalConfig(
                     speculative_tokens=block_size - 1,
@@ -143,14 +148,19 @@ class DFlashConverter:
             ),
         )
 
-        return DFlashSpeculatorConfig(
+        return self.config_class(
             transformer_layer_config=transformer_config,  # type: ignore[arg-type]
             draft_vocab_size=transformer_config["vocab_size"],
             block_size=block_size,
             aux_hidden_state_layer_ids=aux_hidden_state_layer_ids,
             mask_token_id=dflash.get("mask_token_id"),
             speculators_config=speculators_config,
+            **self._algorithm_fields(dflash),
         )
+
+    def _algorithm_fields(self, dflash_config: dict) -> dict[str, Any]:  # noqa: ARG002
+        """Return config fields that only a DFlash variant defines."""
+        return {}
 
     def _remap_weights(
         self,
@@ -219,7 +229,7 @@ class DFlashConverter:
         weights: dict[str, torch.Tensor],
         output_path: str | Path,
     ) -> Path:
-        model = DFlashDraftModel(config=config)
+        model = self.model_class(config=config)
 
         body = {k: v for k, v in weights.items() if k not in ("t2d", "d2t")}
         body = self._remap_weights(body, config, model)
@@ -229,7 +239,7 @@ class DFlashConverter:
         if unexpected:
             raise ValueError(
                 "Unexpected keys in checkpoint -- the structure does not match "
-                f"DFlashDraftModel. Unexpected keys: {unexpected}"
+                f"{self.model_class.__name__}. Unexpected keys: {unexpected}"
             )
         critical_missing = [k for k in missing if k not in _VERIFIER_FILLED_KEYS]
         if critical_missing:
@@ -247,7 +257,7 @@ class DFlashConverter:
     def _validate(self, output_path: Path) -> None:
         logger.info("Validating converted DFlash checkpoint...")
         try:
-            model = DFlashDraftModel.from_pretrained(str(output_path))
+            model = self.model_class.from_pretrained(str(output_path))
         except (OSError, ValueError, RuntimeError) as exc:
             logger.error(f"Validation failed: {exc}")
             raise
