@@ -207,6 +207,17 @@ class DraftArgs(_Group):
         "kv_lora_rank).",
     )
 
+    draft_num_key_value_heads: int | None = Field(
+        default=None,
+        description="Number of key/value heads for the synthesized draft decoder "
+        "(grouped-query attention); must divide the draft num_attention_heads. "
+        "Defaults to the verifier's num_key_value_heads. For verifiers using "
+        "Multi-head Latent Attention (e.g. DeepSeek-V3, GLM-5) that value is nominal "
+        "and equals num_attention_heads, so by default the draft uses full "
+        "multi-head attention; a smaller value shrinks the draft's KV cache "
+        "proportionally. Ignored when --draft-arch dense_mla (the draft uses MLA "
+        "layout from kv_lora_rank).",
+    )
 
 class DataArgs(_Group):
     data_path: str = Field(
