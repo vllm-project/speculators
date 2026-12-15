@@ -167,6 +167,8 @@ class LiLiCorrDraftModel(DFlashDraftModel):
         correction,
         *,
         fused_linear=False,  # noqa: ARG002 - consumed by the DFlash forward contract
+        # Fused linear is unsupported, but the DFlash contract still supplies this.
+        fused_linear_grad_mode: str = "auto",  # noqa: ARG002
         **metric_kwargs,
     ):
         return compute_metrics(logits, targets, layout, correction, **metric_kwargs)

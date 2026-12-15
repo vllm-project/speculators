@@ -125,7 +125,9 @@ def test_lattice_terms_alone_reach_the_backbone(mocker):
 
     handle = model.lm_head.register_forward_hook(capture_logits)
     mocker.patch.object(
-        model, "_build_targets", side_effect=lambda *_: captured["targets"]
+        model,
+        "_build_targets",
+        side_effect=lambda *_args, **_kwargs: captured["targets"],
     )
     _, loss, metrics = model(
         **batch,
