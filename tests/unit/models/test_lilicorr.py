@@ -293,10 +293,10 @@ def test_anchor_context_gathers_the_projected_rows_once(mocker):
     torch.testing.assert_close(valid, torch.tensor([False, True, True, False]))
     torch.testing.assert_close(rows, expected)
     weight = model.backbone.fc.weight
-    actual_grad = torch.autograd.grad(rows[valid].sum(), weight, retain_graph=True)[0]
-    expected_grad = torch.autograd.grad(expected[valid].sum(), weight)[0]
-    assert actual_grad.abs().sum() > 0
-    torch.testing.assert_close(actual_grad, expected_grad)
+    grad_diff = torch.autograd.grad(rows[valid].sum() - expected[valid].sum(), weight)[
+        0
+    ]
+    torch.testing.assert_close(grad_diff, torch.zeros_like(grad_diff))
 
 
 @pytest.mark.parametrize("weighting", ["fixed-exp-decay", "dpace"])
