@@ -150,3 +150,21 @@ class ClassRegistryMixin:
             )
 
         return tuple(cls.registry.values())
+
+    @classmethod
+    def get_class(cls, name: str) -> type[Any]:
+        """Return the class registered under ``name``.
+
+        A small convenience wrapper over :attr:`registry` so callers do not need to
+        reach into the mapping directly.
+
+        :param name: Registration name passed to :meth:`register`.
+        :return: The registered class.
+        :raises KeyError: If no class is registered under ``name``.
+        """
+        if cls.registry is None or name not in cls.registry:
+            available = sorted(cls.registry) if cls.registry else []
+            raise KeyError(
+                f"No class registered under {name!r}. Available: {available}"
+            )
+        return cls.registry[name]
