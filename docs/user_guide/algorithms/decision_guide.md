@@ -1,6 +1,6 @@
 # Algorithm Decision Guide
 
-Speculators currently supports seven speculative decoding algorithms: **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **LiLiCorr**, and **MTP**. All are lossless -- they produce output from the same distribution as the target model.
+The [algorithm overview](index.md) lists the supported speculative decoding algorithms. All are lossless -- they produce output from the same distribution as the target model.
 
 > ⚠️ **Warning: P-EAGLE is deprecated**
 >

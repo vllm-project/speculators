@@ -46,7 +46,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--trust-remote-code`** (flag) Allow executing code from HF Hub when loading the verifier's tokenizer.
 
-- **`--speculator-type`** (str, default: `"eagle3"`) Type of speculator model to train. Options: `eagle3`, `dflash`, `dflash2`, `dspark`, `lilicorr`, `peagle`, `mtp`. `peagle` is deprecated and scheduled for removal in Speculators 0.11.
+- **`--speculator-type`** (str, default: `"eagle3"`) Type of speculator model to train. Options: `eagle3`, `dflash`, `dflash2`, `dspark`, `xpress`, `lilicorr`, `peagle`, `mtp`. `peagle` is deprecated and scheduled for removal in Speculators 0.11.
 
 - **`--from-pretrained`** (str, default: `""`) Path or HF id of an existing draft checkpoint to load weights from and train — either a previously trained draft or the initialized-but-untrained checkpoint produced by `--dry-run`. May also point to a local directory containing only a `config.json`, in which case a fresh draft is initialized from that full speculator config. Takes precedence over all other model-definition options: it is mutually exclusive with `--draft-config` and the decoder-shaping flags (`--num-layers`, `--draft-arch`, `--draft-hidden-act`, `--sliding-window`, `--full-attention-indices`).
 
@@ -203,7 +203,11 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 ### LiLiCorr-Specific Arguments
 
-LiLiCorr builds on DFlash, so all DFlash-specific arguments apply as well. It defaults to five draft layers, block size 16, CE loss, and the full verifier vocabulary (reduced draft vocabularies are not servable in vLLM).
+LiLiCorr uses DFlash's backbone settings with five draft layers, block size 8, CE loss, and the full verifier vocabulary by default. Anchor sampling (`--sample-from-anchor`), reduced draft vocabularies, and `--loss-implementation fused_linear` are unsupported.
+
+- **`--lilicorr-w-ce`** (float, default: `0.25`) Weight of the teacher-forced lattice cross-entropy term.
+
+- **`--lilicorr-w-pen`** (float, default: `0.25`) Weight of the distractor penalty.
 
 ### DFlash2-Specific Arguments
 
