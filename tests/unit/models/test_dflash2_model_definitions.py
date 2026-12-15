@@ -348,6 +348,7 @@ def test_selector_training_candidates_keep_strict_top_k_and_inject_missing_targe
         selector_training_candidates(
             strict_candidate_ids,
             target_ids,
+            miss_policy="replace",
         )
     )
 
@@ -368,7 +369,7 @@ def test_selector_training_candidates_strict_policy_never_modifies_candidates():
     target_ids = torch.tensor([[4, 0]])  # position 0 hits top-k; position 1 misses
 
     training_candidate_ids, target_positions, contains_target = (
-        selector_training_candidates(candidate_ids, target_ids, miss_policy="strict")
+        selector_training_candidates(candidate_ids, target_ids)
     )
 
     torch.testing.assert_close(training_candidate_ids, original_candidate_ids)
@@ -450,7 +451,7 @@ def test_selector_loss_alpha_zero_preserves_unary_objective():
     target_ids = targets.argmax(dim=-1)
     candidate_ids = unary_logits.topk(selector.top_k, dim=-1).indices
     training_candidate_ids, target_positions, contains_target = (
-        selector_training_candidates(candidate_ids, target_ids)
+        selector_training_candidates(candidate_ids, target_ids, miss_policy="replace")
     )
     assert contains_target.tolist() == [[True, True, False, True]]
     candidate_logits = torch.zeros_like(training_candidate_ids, dtype=torch.float32)
@@ -471,10 +472,12 @@ def test_selector_loss_alpha_zero_preserves_unary_objective():
         top_k=selector.top_k,
         loss_config=loss_config,
         selector_loss_alpha=0.0,
+        selector_miss_policy="replace",
     )
 
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(metrics["unary_loss_sum"], expected.detach())
+    torch.testing.assert_close(metrics["unary_loss_sum"], unary_metrics["loss_sum"])
+    torch.testing.assert_close(metrics["unary_loss_total"], unary_metrics["loss_total"])
     assert metrics["selector_loss_sum"] > 0
     # One selected draft token plus the verifier's bonus token.
     assert metrics["eal_sum"].item() == 2.0
@@ -596,13 +599,13 @@ def test_candidate_target_mass_matches_dense_reference(all_hits):
     )
     torch.testing.assert_close(
         metrics["unary_candidate_target_mass_at_2_total"],
-        loss_mask.sum(dtype=torch.float32),
+        loss_mask.count_nonzero(),
     )
     if all_hits:
         for name in ("unary_candidate_recall_at_2", "teacher_forced_selector_acc"):
             for suffix in ("sum", "total"):
                 torch.testing.assert_close(
-                    metrics[f"{name}_{suffix}"], torch.tensor(257.0)
+                    metrics[f"{name}_{suffix}"], torch.tensor(257)
                 )
 
 
@@ -723,25 +726,25 @@ def test_trainer_kwargs_include_selector_loss_alpha():
     assert val_kwargs["selector_loss_alpha"] == pytest.approx(0.25)
 
 
-def test_trainer_kwargs_selector_miss_policy_defaults_to_replace():
+def test_trainer_kwargs_selector_miss_policy_defaults_to_strict():
     train_kwargs, val_kwargs = DFlash2DraftModel.get_trainer_kwargs(
         loss_fn="ce",
         loss_implementation="eager",
     )
 
-    assert train_kwargs["selector_miss_policy"] == "replace"
-    assert val_kwargs["selector_miss_policy"] == "replace"
+    assert train_kwargs["selector_miss_policy"] == "strict"
+    assert val_kwargs["selector_miss_policy"] == "strict"
 
 
 def test_trainer_kwargs_include_selector_miss_policy():
     train_kwargs, val_kwargs = DFlash2DraftModel.get_trainer_kwargs(
         loss_fn="ce",
         loss_implementation="eager",
-        selector_miss_policy="strict",
+        selector_miss_policy="replace",
     )
 
-    assert train_kwargs["selector_miss_policy"] == "strict"
-    assert val_kwargs["selector_miss_policy"] == "strict"
+    assert train_kwargs["selector_miss_policy"] == "replace"
+    assert val_kwargs["selector_miss_policy"] == "replace"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

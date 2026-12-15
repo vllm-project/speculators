@@ -44,6 +44,25 @@ export UV_TORCH_BACKEND=cu130
 export HF_HOME=/model-cache
 uv pip install .[dev]
 
+# Keep the one-hour Hugging Face credential fresh for long-running test jobs.
+export HF_TOKEN_PATH="${TMPDIR:-/tmp}/hf-token-${BUILDKITE_JOB_ID:-$$}"
+unset HF_TOKEN
+.buildkite/scripts/refresh-hf-token.sh once
+.buildkite/scripts/refresh-hf-token.sh loop &
+HF_TOKEN_REFRESH_PID=$!
+
+# shellcheck disable=SC2317  # Invoked indirectly by the EXIT trap.
+cleanup_hf_auth() {
+  kill "${HF_TOKEN_REFRESH_PID}" 2>/dev/null || true
+  wait "${HF_TOKEN_REFRESH_PID}" 2>/dev/null || true
+  rm -f -- "${HF_TOKEN_PATH}" "${HF_TOKEN_PATH}.tmp"
+}
+trap cleanup_hf_auth EXIT
+
+# The refresh process inherited the resource; test processes should use only
+# the rotated token file instead of attempting another exchange themselves.
+unset HF_OIDC_ID_TOKEN HF_OIDC_RESOURCE
+
 if [ -n "${TRANSFORMERS_VERSION:-}" ] && [ "${TRANSFORMERS_VERSION}" != "latest" ]; then
   if [ "${TRANSFORMERS_VERSION}" = "main" ]; then
     uv pip install --reinstall "transformers @ git+https://github.com/huggingface/transformers.git@main"

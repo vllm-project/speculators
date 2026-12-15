@@ -1,8 +1,9 @@
 """Numerical contracts recorded before the DFlash backbone extraction.
 
-To regenerate, run this file with --record using speculators from reference
-revision 988ed16b1f91315942049da3093d88dba70c45d9 on PYTHONPATH. Never regenerate
-the fixture from the implementation under test to accommodate a refactor.
+To regenerate, run this file twice with the corresponding speculators revision
+on PYTHONPATH. Use --record with REFERENCE_REVISION, then --record-dflash2
+with DFLASH2_REFERENCE_REVISION for the strict selector baseline. Never record
+from the implementation under test to accommodate a refactor.
 """
 
 import hashlib
@@ -17,6 +18,7 @@ from transformers import Qwen3Config
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.losses import resolve_loss_config
+from speculators.models.components import BackboneOutput
 from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
 from speculators.models.dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
@@ -25,7 +27,11 @@ from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.train.optimizers import split_named_params_for_muon
 
 REFERENCE_REVISION = "988ed16b1f91315942049da3093d88dba70c45d9"
+DFLASH2_REFERENCE_REVISION = "8a9419830726544bba2415a32fc4461d6f720efb"
 REFERENCE_PATH = Path(__file__).parent / "data" / "dflash_family_reference.json"
+TOTAL_SEQ_LEN = 24
+GRADIENT_ACCUMULATION_STEPS = 2
+REFERENCE_TOKEN_COUNTS = {False: 8, True: 11}
 RECIPES = {
     "dflash": (DFlashDraftModel, DFlashSpeculatorConfig, {}),
     "dflash2": (
@@ -94,12 +100,40 @@ def make_contract_model(recipe, sample_from_anchor):
     return model
 
 
+@pytest.mark.parametrize("recipe", ["dflash", "dflash2"])
+def test_backbone_aux_outputs(recipe):
+    model = make_contract_model(recipe, sample_from_anchor=False)
+    input_ids = torch.arange(24).view(1, -1)
+    inputs, _ = model.prepare_backbone_inputs(
+        torch.randn(1, 24, 32),
+        input_ids,
+        torch.ones_like(input_ids, dtype=torch.float),
+        torch.zeros_like(input_ids),
+        max_anchors=3,
+    )
+    plain = model.backbone(*inputs)
+    with_context = model.backbone(*inputs, aux_outputs=("projected_context",))
+
+    assert isinstance(plain, BackboneOutput)
+    assert isinstance(with_context, BackboneOutput)
+    assert plain.aux == {}
+    assert plain.hidden.shape == inputs.token_embeddings.shape
+    torch.testing.assert_close(with_context.hidden, plain.hidden)
+    assert with_context.aux.keys() == {"projected_context"}
+    torch.testing.assert_close(
+        with_context.aux["projected_context"],
+        model.backbone.hidden_norm(model.backbone.fc(inputs.target_hidden)),
+    )
+
+
 def summarize(tensor):
     values = tensor.detach().float().flatten()
     return {"probe": values[:8].tolist(), "norm": values.norm().item()}
 
 
-def contract_report(recipe, sample_from_anchor, model=None):
+def contract_report(
+    recipe, sample_from_anchor, model=None, *, record_legacy=False, **recipe_kwargs
+):
     if model is None:
         model = make_contract_model(recipe, sample_from_anchor)
     captured = {}
@@ -125,12 +159,14 @@ def contract_report(recipe, sample_from_anchor, model=None):
 
     # Two packed documents and nontrivial position IDs exercise rotary alignment.
     batch = {
-        "hidden_states": torch.cos(torch.arange(24 * 32).float()).view(1, 24, 32),
-        "input_ids": (torch.arange(24).view(1, -1) * 7) % 32,
-        "loss_mask": torch.tensor([[0, 0, 1, 1, 1, 1, 1, 1] * 3]).float(),
-        "verifier_last_hidden_states": torch.sin(torch.arange(24 * 16).float()).view(
-            1, 24, 16
+        "hidden_states": torch.cos(torch.arange(TOTAL_SEQ_LEN * 32).float()).view(
+            1, TOTAL_SEQ_LEN, 32
         ),
+        "input_ids": (torch.arange(TOTAL_SEQ_LEN).view(1, -1) * 7) % 32,
+        "loss_mask": torch.tensor([[0, 0, 1, 1, 1, 1, 1, 1] * 3]).float(),
+        "verifier_last_hidden_states": torch.sin(
+            torch.arange(TOTAL_SEQ_LEN * 16).float()
+        ).view(1, TOTAL_SEQ_LEN, 16),
         "document_ids": torch.tensor([[0] * 12 + [1] * 12]),
         "position_ids": torch.tensor([list(range(12)) * 2]),
     }
@@ -139,10 +175,13 @@ def contract_report(recipe, sample_from_anchor, model=None):
     with patch.object(module, "compute_metrics", capture_metrics):
         _, loss, metrics = model(
             **batch,
+            **recipe_kwargs,
             max_anchors=3,
             loss_config=resolve_loss_config("kl_div", "eager"),
         )
     handle.remove()
+    if not record_legacy:
+        loss = loss / (TOTAL_SEQ_LEN * GRADIENT_ACCUMULATION_STEPS)
     loss.backward()
     muon, adamw = split_named_params_for_muon(model)
     return {
@@ -191,11 +230,18 @@ def test_legacy_recipe_numerical_contract(recipe, sample_from_anchor):
     actual = contract_report(recipe, sample_from_anchor)
     expected = reference["recipes"][f"{recipe}:{sample_from_anchor}"]
     if recipe == "dflash2":
-        # The old accuracy counted unary predictions. The selector tests cover
-        # the new accuracy, including a target injected outside the original top-k.
-        for report in (actual, expected):
-            report["metrics"].pop("full_acc_sum")
-    elif recipe == "xpress":
+        assert reference["dflash2_revision"] == DFLASH2_REFERENCE_REVISION
+    else:
+        # Convert the historical per-token mean and gradients to the trainer scale
+        # using the supervised counts from the reference revision.
+        scale = (REFERENCE_TOKEN_COUNTS[sample_from_anchor] + 1e-5) / (
+            TOTAL_SEQ_LEN * GRADIENT_ACCUMULATION_STEPS
+        )
+        expected["loss"] *= scale
+        for gradient in expected["gradients"].values():
+            gradient["norm"] *= scale
+            gradient["probe"] = [value * scale for value in gradient["probe"]]
+    if recipe == "xpress":
         # The pre-refactor fixture predates verifier-based XPress greedy metrics.
         for key in ("full_acc_sum", "full_acc_total", "eal_sum", "eal_total"):
             actual["metrics"].pop(key)
@@ -206,22 +252,31 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--record", action="store_true", required=True)
-    parser.parse_args()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--record", action="store_true")
+    mode.add_argument("--record-dflash2", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(1)
     REFERENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REFERENCE_PATH.write_text(
-        json.dumps(
-            {
-                "revision": REFERENCE_REVISION,
-                "torch": torch.__version__,
-                "recipes": {
-                    f"{recipe}:{sample}": contract_report(recipe, sample)
-                    for recipe in RECIPES
-                    for sample in (False, True)
-                },
+    if args.record_dflash2:
+        reference = json.loads(REFERENCE_PATH.read_text())
+        reference["dflash2_revision"] = DFLASH2_REFERENCE_REVISION
+        reference["dflash2_torch"] = torch.__version__
+        for sample in (False, True):
+            reference["recipes"][f"dflash2:{sample}"] = contract_report(
+                "dflash2", sample, selector_miss_policy="strict"
+            )
+    else:
+        reference = {
+            "revision": REFERENCE_REVISION,
+            "torch": torch.__version__,
+            "recipes": {
+                f"{recipe}:{sample}": contract_report(
+                    recipe, sample, record_legacy=True
+                )
+                for recipe in RECIPES
+                if recipe != "dflash2"
+                for sample in (False, True)
             },
-            indent=2,
-        )
-        + "\n"
-    )
+        }
+    REFERENCE_PATH.write_text(json.dumps(reference, indent=2) + "\n")

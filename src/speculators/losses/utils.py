@@ -249,9 +249,7 @@ class CompoundLossOutput:
     """``compound_loss`` results plus what the same logits pass can provide."""
 
     loss: torch.Tensor
-    """Weighted total loss (scalar)."""
-    term_losses: dict[str, torch.Tensor]
-    """Per-term scalar losses ``"{name}_loss"`` (empty for a single term)."""
+    """Differentiable weighted sum of eligible token losses."""
     pred_ids: torch.Tensor
     """``[1, T]`` ``argmax(logits, -1)``, first index on ties; empty unless
     the fused pass provided it or ``with_ids`` was set."""
@@ -260,6 +258,11 @@ class CompoundLossOutput:
     metric_terms: dict[str, torch.Tensor]
     """Requested per-position ``[1, T]`` primitive terms, detached: from the
     fused pass, or the eager functions on a non-fused config."""
+
+    term_loss_sums: dict[str, torch.Tensor]
+    """Detached unweighted sums keyed by term name with a _loss suffix."""
+    token_count: torch.Tensor
+    """Exact eligible-token count shared by all terms."""
 
 
 @torch.no_grad()
@@ -314,8 +317,7 @@ def compound_loss(
     """Compute a weighted sum of loss terms.
 
     Each entry in *loss_config* maps a name to ``(loss_fn, weight)``; the
-    result is ``sum(weight * loss_function(logits, targets, ..., loss_fn))``
-    over all entries.
+    result sums the masked, weighted token losses over all entries.
 
     When every term is a fused loss, all terms come from one kernel call
     (``fused_compound_losses``): the draft/target softmax statistics are
@@ -327,7 +329,7 @@ def compound_loss(
     functions and share a traversal of up to ``chunk_rows`` token rows at a time
     with the optional argmaxes.
 
-    ``term_losses`` holds the per-term (unweighted) scalar losses keyed as
+    ``term_loss_sums`` holds the per-term unweighted loss sums keyed as
     ``"{name}_loss"``. When the config contains a single term it is empty
     (the overall loss already captures it).
     """
@@ -346,10 +348,18 @@ def compound_loss(
         metrics, pred_ids, target_ids = _eager_metrics(
             logits, targets, metric_terms, with_ids, chunk_rows
         )
-    total, term_losses = _weighted_sum(
+    token_count = loss_mask.count_nonzero()
+    loss_sum, term_loss_sums = _weighted_sum(
         loss_config, elementwise, loss_mask, pos_idx, decay_fn
     )
-    return CompoundLossOutput(total, term_losses, pred_ids, target_ids, metrics)
+    return CompoundLossOutput(
+        loss_sum,
+        pred_ids,
+        target_ids,
+        metrics,
+        term_loss_sums,
+        token_count,
+    )
 
 
 def compound_loss_from_hidden(
@@ -362,12 +372,17 @@ def compound_loss_from_hidden(
     decay_fn: Callable[..., torch.Tensor] | None = None,
     metric_terms: Sequence[str] = (),
     chunk_rows: int | None = None,
+    target_weight: torch.Tensor | None = None,
+    grad_mode: str = "auto",
 ) -> CompoundLossOutput:
     """``compound_loss`` from hidden states and the ``lm_head``
     weight, without materializing the ``[1, T, V]`` draft logits.
 
     The logits are produced chunk by chunk inside ``fused_linear_compound``;
-    every term of ``loss_config`` must be a fused loss.
+    every term of ``loss_config`` must be a fused loss. With
+    ``target_weight`` (the verifier ``lm_head``), ``targets`` holds the
+    post-norm verifier hidden states and the target logits are recomputed
+    per chunk too. ``grad_mode`` is passed to ``fused_linear_compound``.
     """
     names: list[str] = []
     for fn, _ in loss_config.values():
@@ -383,30 +398,43 @@ def compound_loss_from_hidden(
     except ImportError as error:
         raise RuntimeError("Fused linear losses require Triton.") from error
     out = fused_linear.fused_linear_compound(
-        hidden, weight, targets, names, metric_terms, chunk_rows=chunk_rows
+        hidden,
+        weight,
+        targets,
+        names,
+        metric_terms,
+        chunk_rows=chunk_rows,
+        target_weight=target_weight,
+        grad_mode=grad_mode,
     )
     elementwise = [out.losses[name] for name in names]
-    total, term_losses = _weighted_sum(
+    token_count = loss_mask.count_nonzero()
+    loss_sum, term_loss_sums = _weighted_sum(
         loss_config, elementwise, loss_mask, pos_idx, decay_fn
     )
     return CompoundLossOutput(
-        total, term_losses, out.pred_ids, out.target_ids, out.metrics
+        loss_sum,
+        out.pred_ids,
+        out.target_ids,
+        out.metrics,
+        term_loss_sums,
+        token_count,
     )
 
 
 def _weighted_sum(loss_config, elementwise, loss_mask, pos_idx, decay_fn):
-    """Reduce each term's per-position loss and sum them with their weights."""
-    total = torch.zeros((), device=loss_mask.device, dtype=torch.float32)
-    term_losses: dict[str, torch.Tensor] = {}
+    """Combine weighted term sums."""
+    loss_sum = torch.zeros((), device=loss_mask.device, dtype=torch.float32)
+    term_loss_sums: dict[str, torch.Tensor] = {}
     multi = len(loss_config) > 1
     for (name, (_, weight)), term_elementwise in zip(
         loss_config.items(), elementwise, strict=True
     ):
-        term = _reduce_elementwise_loss(term_elementwise, loss_mask, pos_idx, decay_fn)
+        term_sum = _sum_elementwise_loss(term_elementwise, loss_mask, pos_idx, decay_fn)
         if multi:
-            term_losses[f"{name}_loss"] = term.detach()
-        total = total + weight * term
-    return total, term_losses
+            term_loss_sums[f"{name}_loss"] = term_sum.detach()
+        loss_sum = loss_sum + weight * term_sum
+    return loss_sum, term_loss_sums
 
 
 def loss_function(
@@ -428,22 +456,22 @@ def loss_function(
         decay_fn: Optional position-dependent decay weighting function.
 
     Returns:
-        Scalar mean loss across the batch.
+        Scalar mean loss over eligible tokens in the packed input.
     """
-    return _reduce_elementwise_loss(
+    loss_sum = _sum_elementwise_loss(
         loss_fn(logits, targets), loss_mask, pos_idx, decay_fn
     )
+    denominator = loss_mask.count_nonzero().to(loss_sum.dtype) + _LOSS_REDUCTION_EPS
+    return loss_sum / denominator
 
 
-def _reduce_elementwise_loss(
+def _sum_elementwise_loss(
     elementwise_loss: torch.Tensor,  # shape: [1, seq_len]
     loss_mask: torch.Tensor,  # shape: [1, seq_len]
     pos_idx: torch.Tensor,  # shape: [1, seq_len]
     decay_fn: Callable[..., torch.Tensor] | None,
 ) -> torch.Tensor:
-    """Mask, optionally decay, and average a per-position loss (see
-    ``loss_function``).
-    """
+    """Sum the masked, optionally position-weighted token losses."""
     loss_mask = loss_mask.to(elementwise_loss.dtype)
     elementwise_loss = elementwise_loss * loss_mask
 
@@ -453,7 +481,4 @@ def _reduce_elementwise_loss(
         )
         elementwise_loss = elementwise_loss * decay_mult
 
-    denominator = loss_mask.sum(dim=1) + _LOSS_REDUCTION_EPS
-
-    batch_loss = torch.sum(elementwise_loss, dim=1) / denominator  # shape: [1]
-    return batch_loss.mean()  # shape: []
+    return elementwise_loss.sum()
