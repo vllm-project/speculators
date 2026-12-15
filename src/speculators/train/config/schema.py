@@ -95,10 +95,11 @@ class DraftArgs(_Group):
         description="Number of draft decoder layers to synthesize. "
         "(default: 5 for dflash/dspark/dflash2, 1 otherwise).",
     )
-    draft_arch: Literal["llama", "qwen3"] | None = Field(
+    draft_arch: Literal["llama", "qwen3", "dense_mla"] | None = Field(
         default=None,
         description="Architecture for draft decoder layers "
-        "(default: 'llama' for eagle3, 'qwen3' otherwise).",
+        "(default: 'llama' for eagle3, 'qwen3' otherwise). "
+        "'dense_mla' selects Dense MLA layers for DFlash/DSpark (GLM-5.x).",
     )
     draft_hidden_act: str = Field(
         default="silu",
@@ -191,6 +192,19 @@ class DraftArgs(_Group):
         default="simple_flex_attention",
         description="Attention implementation for draft layers. Use 'sdpa' or 'eager' "
         "for hardware that doesn't support flex attention.",
+    )
+    q_lora_rank: int | None = Field(
+        default=None,
+        ge=0,
+        description="Override dense_mla draft Q LoRA rank (default: copy verifier "
+        "q_lora_rank). Set 0 to use a full q_proj instead of q_a/q_b. "
+        "Negative values are rejected.",
+    )
+    kv_lora_rank: int | None = Field(
+        default=None,
+        ge=1,
+        description="Override dense_mla draft KV LoRA rank (default: copy verifier "
+        "kv_lora_rank).",
     )
 
 
@@ -383,6 +397,13 @@ class OptimizerArgs(_Group):
         default="match_rms_adamw",
         description="Muon LR adjustment. 'match_rms_adamw' matches AdamW's update RMS.",
     )
+    muon_fsdp_whole_matrix: bool = Field(
+        default=False,
+        description="With FSDP sharding, gather each Muon matrix on one GPU, run "
+        "Newton-Schulz on it there and scatter the result back, instead of running "
+        "Newton-Schulz on the shards: the update Muon computes on whole matrices, as "
+        "with DDP. No effect unless fsdp_shard is set.",
+    )
 
 
 class SchedulerArgs(_Group):
@@ -502,8 +523,7 @@ class DFlashArgs(_Group):
     )
     block_size: int | None = Field(
         default=None,
-        description="Block size for DFlash model (default: 16 for dflash, 8 "
-        "otherwise).",
+        description="Block size for DFlash-family models (default: 8).",
     )
     sample_from_anchor: bool | None = Field(
         default=None,
@@ -547,7 +567,7 @@ class DFlash2Args(_Group):
         description="DFlash2: weight of the candidate-selector K-way CE term.",
     )
     selector_miss_policy: Literal["replace", "strict"] = Field(
-        default="replace",
+        default="strict",
         description=(
             "DFlash2 selector target-miss policy. 'replace' inserts the gold token "
             "into the training candidates; 'strict' leaves top-K unchanged and "
@@ -688,15 +708,14 @@ _GROUPS: dict[str, type[_Group]] = {
 }
 
 
-# Unset ``--loss-fn`` / ``--block-size`` resolve per algorithm. XPress's entries are
-# the validated recipe and match the model's own fallback loss; everything absent
-# falls back to the generic default below.
+# Unset ``--loss-fn`` resolves per algorithm. XPress's entry is the validated recipe
+# and matches the model's own fallback loss; everything absent falls back to the
+# generic default below.
 _DEFAULT_LOSS_FN: dict[str, str] = {
     "dflash": "ce",
     "lilicorr": "ce",
     "xpress": '{"ce": 0.1, "tv": 0.9}',
 }
-_DEFAULT_BLOCK_SIZE: dict[str, int] = {"dflash": 16, "xpress": 16}
 
 # Default block size of torch flex attention block masks. Kept here rather than
 # imported, so this module does not import torch.
@@ -823,18 +842,17 @@ class TrainConfig(BaseSettings):
         ``per_position_loss_weight`` -> ``dpace`` for dflash else
         ``fixed-exp-decay``; unset ``loss_fn`` -> ``ce`` for dflash,
         ``{"ce": 0.1, "tv": 0.9}`` for xpress, else ``kl_div``; unset
-        ``block_size`` -> ``16`` for dflash and xpress else ``8``.
+        ``block_size`` -> ``8`` for every algorithm.
 
-        The dflash-conditional defaults reflect the recipe from
+        The dflash-conditional defaults for draft depth, per-position weighting,
+        and loss function follow the recipe from
         https://github.com/vllm-project/speculators/issues/979: this combination
-        (5 layers, D-PACE, cross-entropy, block_size=16) consistently
-        outperformed the prior defaults (1 layer, fixed-exp-decay, kl_div,
-        block_size=8) across every DFlash configuration tested, and is now the
-        out-of-the-box behavior for ``--speculator-type dflash`` rather than
-        something users need to separately discover and opt into. DSpark
-        (which shares the ``dflash`` group) keeps ``block_size=8``, since that
-        combination was never tested there. DFlash2 shares the ``dflash`` group
-        and uses five layers, while keeping ``block_size=8``, fixed exponential
+        (5 layers, D-PACE, cross-entropy) consistently outperformed the prior
+        defaults (1 layer, fixed-exp-decay, kl_div) across every DFlash
+        configuration tested, and is now the out-of-the-box behavior for
+        ``--speculator-type dflash`` rather than something users need to separately
+        discover and opt into. Block size defaults to 8 for every algorithm.
+        DFlash2 shares the ``dflash`` group and uses five layers, fixed exponential
         position weights, and KL loss for direct comparison with DSpark.
         ``--muon-lr`` / ``--lr`` are
         deliberately left as-is: the right learning rate depends on effective
@@ -872,7 +890,32 @@ class TrainConfig(BaseSettings):
         if self.loss.loss_fn is None:
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
         if self.dflash.block_size is None:
-            self.dflash.block_size = _DEFAULT_BLOCK_SIZE.get(self.speculator_type, 8)
+            self.dflash.block_size = 8
+        return self
+
+    @model_validator(mode="after")
+    def _validate_dense_mla_draft(self) -> "TrainConfig":
+        """Dense MLA is supported by DFlash and DSpark."""
+        if self.draft.draft_arch == "dense_mla" and self.speculator_type not in (
+            "dflash",
+            "dspark",
+        ):
+            raise ValueError(
+                "--draft-arch dense_mla is only supported for --speculator-type dflash "
+                "or dspark."
+            )
+        lora_set = (
+            self.draft.q_lora_rank is not None or self.draft.kv_lora_rank is not None
+        )
+        if (
+            lora_set
+            and self.draft.draft_arch != "dense_mla"
+            and not self.draft.draft_config
+        ):
+            raise ValueError(
+                "--q-lora-rank / --kv-lora-rank require --draft-arch dense_mla "
+                "(or a dense deepseek_v3 --draft-config)."
+            )
         return self
 
     @model_validator(mode="after")
