@@ -647,6 +647,21 @@ class XPressArgs(_Group):
     )
 
 
+class LiLiCorrArgs(_Group):
+    """LiLiCorr selector-loss weights."""
+
+    lilicorr_w_ce: float = Field(
+        default=0.25,
+        ge=0.0,
+        description="LiLiCorr: weight of the candidate-lattice cross-entropy term.",
+    )
+    lilicorr_w_pen: float = Field(
+        default=0.25,
+        ge=0.0,
+        description="LiLiCorr: weight of the target-weighted distractor penalty.",
+    )
+
+
 class PEagleArgs(_Group):
     num_depths: int = Field(
         default=8,
@@ -687,6 +702,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
     "xpress": XPressArgs,
+    "lilicorr": LiLiCorrArgs,
     "peagle": PEagleArgs,
     "mtp": MTPArgs,
 }
@@ -697,6 +713,7 @@ _GROUPS: dict[str, type[_Group]] = {
 # generic default below.
 _DEFAULT_LOSS_FN: dict[str, str] = {
     "dflash": "ce",
+    "lilicorr": "ce",
     "xpress": '{"ce": 0.1, "tv": 0.9}',
 }
 
@@ -783,7 +800,7 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, xpress, lilicorr, peagle, mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -811,6 +828,7 @@ class TrainConfig(BaseSettings):
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
+    lilicorr: LiLiCorrArgs = Field(default_factory=LiLiCorrArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
     mtp: MTPArgs = Field(default_factory=MTPArgs)
 
@@ -851,6 +869,7 @@ class TrainConfig(BaseSettings):
             "dspark",
             "dflash2",
             "xpress",
+            "lilicorr",
         }
         if self.draft.draft_arch is None:
             self.draft.draft_arch = "llama" if is_eagle3 else "qwen3"
