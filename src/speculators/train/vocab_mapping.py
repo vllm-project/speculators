@@ -2,7 +2,9 @@
 
 import logging
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import torch
 from datasets import Dataset as HFDataset
@@ -14,6 +16,7 @@ logger = logging.getLogger("speculators")
 __all__ = [
     "build_vocab_mappings_from_distribution",
     "combine_token_frequency_distributions",
+    "get_reserved_token_ids",
     "get_target_vocab_size",
     "save_token_frequency_distribution",
 ]
@@ -74,27 +77,111 @@ def combine_token_frequency_distributions(
     torch.save(combined_token_freq_dict, output_path)
 
 
+def _chat_template_text(tokenizer: Any) -> str:
+    template = getattr(tokenizer, "chat_template", None)
+    if isinstance(template, str):
+        return template
+    if isinstance(template, dict):
+        return "\n".join(v for v in template.values() if isinstance(v, str))
+    if isinstance(template, list):
+        parts = [
+            item["template"]
+            for item in template
+            if isinstance(item, dict) and isinstance(item.get("template"), str)
+        ]
+        return "\n".join(parts)
+    return ""
+
+
+def get_reserved_token_ids(
+    tokenizer: Any,
+    target_vocab_size: int,
+) -> list[int]:
+    """Return sorted special and chat-template added token IDs within target vocab.
+
+    Covers both ``all_special_ids`` and added tokens referenced in
+    ``chat_template`` (such as ``<tool_call>`` or ``<think>`` on tokenizers
+    that register them with ``special=False``) without pinning unused reserved
+    placeholder slots.
+    """
+    reserved: set[int] = set()
+
+    for tid in getattr(tokenizer, "all_special_ids", None) or ():
+        if (
+            isinstance(tid, int)
+            and not isinstance(tid, bool)
+            and 0 <= tid < target_vocab_size
+        ):
+            reserved.add(tid)
+
+    template_text = _chat_template_text(tokenizer)
+    added = getattr(tokenizer, "added_tokens_decoder", None)
+    if template_text and isinstance(added, dict):
+        for tid, token in added.items():
+            if not (
+                isinstance(tid, int)
+                and not isinstance(tid, bool)
+                and 0 <= tid < target_vocab_size
+            ):
+                continue
+            content = (
+                token if isinstance(token, str) else getattr(token, "content", None)
+            )
+            if (
+                isinstance(content, str)
+                and len(content) > 1
+                and not content.isspace()
+                and content in template_text
+            ):
+                reserved.add(tid)
+
+    return sorted(reserved)
+
+
 def build_vocab_mappings_from_distribution(
     token_freq_dict: dict[int, int],
     draft_vocab_size: int,
     target_vocab_size: int,
+    reserved_token_ids: Iterable[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build vocabulary mappings for draft model from token frequency distribution."""
+    """Build vocabulary mappings for draft model from token frequency distribution.
+
+    When ``reserved_token_ids`` is given, those target token IDs are always kept
+    in the draft vocabulary before filling the remaining slots by frequency.
+    """
+    reserved: set[int] = set()
+    if reserved_token_ids is not None:
+        for tid in reserved_token_ids:
+            if (
+                isinstance(tid, bool)
+                or not isinstance(tid, int)
+                or not (0 <= tid < target_vocab_size)
+            ):
+                raise ValueError(
+                    f"Reserved token ID {tid!r} is outside [0, {target_vocab_size})"
+                )
+            reserved.add(tid)
+        if len(reserved) > draft_vocab_size:
+            raise ValueError(
+                f"Number of unique reserved tokens ({len(reserved)}) exceeds "
+                f"draft_vocab_size ({draft_vocab_size})"
+            )
 
     sorted_tokens = sorted(
-        token_freq_dict, key=lambda tid: (-token_freq_dict[tid], tid)
+        (tid for tid in token_freq_dict if tid not in reserved),
+        key=lambda tid: (-token_freq_dict[tid], tid),
     )
 
-    num_tokens_to_select = min(draft_vocab_size, len(sorted_tokens))
-    selected_token_ids = sorted_tokens[:num_tokens_to_select]
+    remaining = draft_vocab_size - len(reserved)
+    selected_token_ids = sorted(reserved) + sorted_tokens[:remaining]
 
     if len(selected_token_ids) < draft_vocab_size:
         current_ids = set(selected_token_ids)
-        for tid in range(draft_vocab_size):
+        for tid in range(target_vocab_size):
             if tid not in current_ids:
                 selected_token_ids.append(tid)
-            if len(selected_token_ids) >= draft_vocab_size:
-                break
+                if len(selected_token_ids) >= draft_vocab_size:
+                    break
 
     selected_token_ids.sort()
 

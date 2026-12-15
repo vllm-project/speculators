@@ -151,6 +151,9 @@ def test_parse_vocab_mappings_caches_generated_files_by_size(
 ):
     torch.save({0: 3, 1: 2, 2: 1}, tmp_path / "token_freq.pt")
     monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli, "_get_reserved_token_ids", lambda *_args, **_kwargs: []
+    )
 
     d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(_args(tmp_path, 4))
 
@@ -163,11 +166,48 @@ def test_parse_vocab_mappings_caches_generated_files_by_size(
     assert not (tmp_path / "t2d.npy").exists()
 
 
+def test_parse_vocab_mappings_preserves_verifier_reserved_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    torch.save({0: 100, 1: 80, 2: 60, 3: 40}, tmp_path / "token_freq.pt")
+    monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli, "_get_reserved_token_ids", lambda *_args, **_kwargs: [6, 7]
+    )
+
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(_args(tmp_path, 4))
+
+    assert draft_vocab_size == 4
+    assert (torch.arange(4, dtype=torch.long) + d2t).tolist() == [0, 1, 6, 7]
+    assert t2d[6].item() is True
+    assert t2d[7].item() is True
+
+
+def test_get_reserved_token_ids_loads_verifier_tokenizer(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fake_tokenizer = SimpleNamespace(
+        all_special_ids=[1],
+        chat_template="<tool_call>{}</tool_call>",
+        added_tokens_decoder={
+            6: SimpleNamespace(content="<tool_call>", special=False),
+            7: SimpleNamespace(content="</tool_call>", special=False),
+        },
+    )
+    monkeypatch.setattr(train_cli, "load_processor", lambda *_a, **_kw: fake_tokenizer)
+    monkeypatch.setattr(train_cli, "get_tokenizer", lambda proc: proc)
+
+    assert train_cli._get_reserved_token_ids("dummy-verifier", 8) == [1, 6, 7]
+
+
 def test_parse_vocab_mappings_rank_zero_writes_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     torch.save({0: 3, 1: 2, 2: 1}, tmp_path / "token_freq.pt")
     monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli, "_get_reserved_token_ids", lambda *_args, **_kwargs: []
+    )
     monkeypatch.setattr(train_cli, "get_rank", lambda: 0)
     monkeypatch.setattr(train_cli, "is_distributed", lambda: True)
     broadcast = Mock()

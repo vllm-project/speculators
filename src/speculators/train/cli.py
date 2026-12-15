@@ -17,6 +17,7 @@ from transformers import DeepseekV3Config, LlamaConfig, PretrainedConfig, Qwen3C
 from transformers.models.auto.configuration_auto import AutoConfig
 
 from hs_connectors import HiddenStatesBackend
+from speculators.data_generation.preprocessing import get_tokenizer, load_processor
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
@@ -43,6 +44,7 @@ from speculators.train.trainer import Trainer, TrainerConfig
 from speculators.train.utils import resolve_mask_token_id
 from speculators.train.vocab_mapping import (
     build_vocab_mappings_from_distribution,
+    get_reserved_token_ids,
     get_target_vocab_size,
 )
 from speculators.utils.loading import is_config_only_dir
@@ -421,6 +423,20 @@ def _load_mappings(d2t_path, t2d_path, expected_draft_vocab_size: int | None):
     return d2t, t2d, draft_vocab_size
 
 
+def _get_reserved_token_ids(
+    verifier_name_or_path: str,
+    target_vocab_size: int,
+    *,
+    trust_remote_code: bool = False,
+) -> list[int]:
+    processor = load_processor(
+        verifier_name_or_path,
+        trust_remote_code=trust_remote_code,
+    )
+    tokenizer = get_tokenizer(processor)
+    return get_reserved_token_ids(tokenizer, target_vocab_size)
+
+
 def _generate_vocab_mappings(args: argparse.Namespace, data_path: Path):
     token_freq_path = args.token_freq_path or data_path / "token_freq.pt"
     token_freq_path = Path(token_freq_path)
@@ -435,11 +451,17 @@ def _generate_vocab_mappings(args: argparse.Namespace, data_path: Path):
         args.verifier_name_or_path,
         trust_remote_code=args.trust_remote_code,
     )
+    reserved_token_ids = _get_reserved_token_ids(
+        args.verifier_name_or_path,
+        target_vocab_size,
+        trust_remote_code=args.trust_remote_code,
+    )
 
     d2t, t2d = build_vocab_mappings_from_distribution(
         token_freq_dict=token_freq_dict,
         draft_vocab_size=args.draft_vocab_size,
         target_vocab_size=target_vocab_size,
+        reserved_token_ids=reserved_token_ids,
     )
     draft_vocab_size = d2t.shape[0]
     if args.draft_vocab_size != draft_vocab_size:
