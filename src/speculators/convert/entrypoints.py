@@ -20,8 +20,7 @@ from typing import Literal
 from loguru import logger
 from transformers import PretrainedConfig
 
-from speculators.convert.dflash.converter import DFlashConverter
-from speculators.convert.dflash2.converter import DFlash2Converter
+from speculators.convert.dflash.converter import DFlash2Converter, DFlashConverter
 from speculators.convert.eagle.eagle3_converter import Eagle3Converter
 from speculators.convert.mtp.converter import MTPConverter
 
@@ -157,16 +156,12 @@ def maybe_convert_external_checkpoint(
         return str(model)
 
     architectures = config_dict.get("architectures") or []
-    dflash_config = config_dict.get("dflash_config") or {}
-    is_dflash2 = "conv_kernel_size" in dflash_config or any(
-        "DFlash2" in a for a in architectures
+    algorithm: Literal["dflash", "dflash2"] = (
+        "dflash2" if any("DFlash2" in a for a in architectures) else "dflash"
     )
-    algorithm: Literal["dflash", "dflash2"]
-    if is_dflash2:
-        algorithm = "dflash2"
-    elif "dflash_config" in config_dict or any("DFlash" in a for a in architectures):
-        algorithm = "dflash"
-    else:
+    if not (
+        "dflash_config" in config_dict or any("DFlash" in a for a in architectures)
+    ):
         raise NotImplementedError(
             f"Cannot auto-convert checkpoint '{model}': unrecognized external "
             "format. Supported auto-conversion: DFlash, DFlash2."

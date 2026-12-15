@@ -11,7 +11,7 @@ before saving.
 """
 
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import torch
 from loguru import logger
@@ -24,9 +24,10 @@ from speculators.convert.utils import (
     load_checkpoint_weights,
 )
 from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
+from speculators.models.dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 
-__all__ = ["DFlashConverter"]
+__all__ = ["DFlash2Converter", "DFlashConverter"]
 
 # config.json keys that are not part of the draft transformer (Qwen3) config
 _NON_TRANSFORMER_KEYS = frozenset(
@@ -57,6 +58,7 @@ class DFlashConverter:
     algorithm: ClassVar[str] = "dflash"
     config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig
     model_class: ClassVar[type[DFlashDraftModel]] = DFlashDraftModel
+    dflash_config_fields: ClassVar[tuple[str, ...]] = ()
 
     def convert(
         self,
@@ -155,12 +157,8 @@ class DFlashConverter:
             aux_hidden_state_layer_ids=aux_hidden_state_layer_ids,
             mask_token_id=dflash.get("mask_token_id"),
             speculators_config=speculators_config,
-            **self._algorithm_fields(dflash),
+            **{field: dflash[field] for field in self.dflash_config_fields},
         )
-
-    def _algorithm_fields(self, dflash_config: dict) -> dict[str, Any]:  # noqa: ARG002
-        """Return config fields that only a DFlash variant defines."""
-        return {}
 
     def _remap_weights(
         self,
@@ -265,3 +263,21 @@ class DFlashConverter:
             if torch.isnan(model.state_dict()[name]).any():
                 raise ValueError(f"Converted checkpoint has NaN in {name}")
         logger.success("Validation succeeded")
+
+
+class DFlash2Converter(DFlashConverter):
+    """Convert an external DFlash2 checkpoint (e.g. ``incoai/*-DFlash2``).
+
+    Same format as DFlash plus the convolution and candidate selector settings in
+    ``dflash_config``.
+    """
+
+    algorithm: ClassVar[str] = "dflash2"
+    config_class: ClassVar[type[DFlash2SpeculatorConfig]] = DFlash2SpeculatorConfig
+    model_class: ClassVar[type[DFlash2DraftModel]] = DFlash2DraftModel
+    dflash_config_fields: ClassVar[tuple[str, ...]] = (
+        "conv_kernel_size",
+        "conv_group_size",
+        "selector_rank",
+        "selector_top_k",
+    )

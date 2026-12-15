@@ -8,8 +8,9 @@ import torch
 from transformers import Qwen3Config
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
-from speculators.convert.dflash.converter import DFlashConverter
+from speculators.convert.dflash.converter import DFlash2Converter, DFlashConverter
 from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
+from speculators.models.dflash2 import DFlash2SpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 _HIDDEN = 16
@@ -292,3 +293,46 @@ class TestMultimodalVerifier:
         )
         with pytest.raises(ValueError, match="Architecture mismatch"):
             DFlashConverter()._build_config(_source_config(), "some/model", None)
+
+
+class TestDFlash2BuildConfig:
+    _DFLASH2_FIELDS = {
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+    }
+
+    def _source(self, **dflash2_fields):
+        return _source_config(
+            architectures=["DFlash2DraftModel"],
+            dflash_config={
+                "mask_token_id": 151669,
+                "target_layer_ids": [1, 9, 17, 25, 33],
+                **dflash2_fields,
+            },
+        )
+
+    @patch("speculators.convert.dflash.converter.PretrainedConfig.get_config_dict")
+    def test_copies_dflash2_fields(self, mock_get_config):
+        mock_get_config.return_value = (
+            {"hidden_size": 4096, "num_hidden_layers": 36},
+            None,
+        )
+        config = DFlash2Converter()._build_config(
+            self._source(**self._DFLASH2_FIELDS), "Qwen/Qwen3-8B", None
+        )
+        assert isinstance(config, DFlash2SpeculatorConfig)
+        assert config.speculators_config.algorithm == "dflash2"
+        assert config.aux_hidden_state_layer_ids == [2, 10, 18, 26, 34]
+        for field, value in self._DFLASH2_FIELDS.items():
+            assert getattr(config, field) == value
+
+    @patch("speculators.convert.dflash.converter.PretrainedConfig.get_config_dict")
+    def test_missing_dflash2_field_raises(self, mock_get_config):
+        mock_get_config.return_value = (
+            {"hidden_size": 4096, "num_hidden_layers": 36},
+            None,
+        )
+        with pytest.raises(KeyError, match="conv_kernel_size"):
+            DFlash2Converter()._build_config(self._source(), "Qwen/Qwen3-8B", None)
