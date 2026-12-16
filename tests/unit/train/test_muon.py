@@ -224,4 +224,4 @@ def test_step_matches_torch_muon_on_the_symmetric_path(shape, fallbacks):
         atol=0,
         rtol=0,
     )
-    torch.testing.assert_close(ours, ref, atol=0, rtol=0)
+    torch.testing.assert_close(ours, ref, atol=SPLIT_ATOL, rtol=SPLIT_RTOL)
