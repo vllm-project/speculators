@@ -1,6 +1,7 @@
 """Unit tests for the DataLoader that packs into pinned shared-memory slots."""
 
 import gc
+import time
 import weakref
 from collections.abc import Callable
 from itertools import islice
@@ -77,13 +78,26 @@ def test_batches_carry_only_the_buffers_written(tmp_path: Path):
     assert "verifier_last_hidden_states" not in batch
 
 
+def test_stopping_does_not_wait_for_a_worker_waiting_for_a_slot(tmp_path: Path):
+    loader = _slot_loader(tmp_path, num_records=4, num_slots=1)
+    it = iter(loader)
+    next(it)  # holds the only slot, so the worker waits for it with the next batch
+    time.sleep(1)
+    start = time.monotonic()
+    loader._iterator._shutdown_workers()  # type: ignore[union-attr]
+    assert time.monotonic() - start < 3  # torch waits 5 s for a worker that hangs
+
+
 def _slot_loader(
-    tmp_path: Path, num_records: int, preprocess: Callable | None = None
+    tmp_path: Path,
+    num_records: int,
+    preprocess: Callable | None = None,
+    num_slots: int = 2,
 ) -> SlotDataLoader:
     """Loader with 1 worker that has up to 2 batches in flight, and 2 slots."""
     max_len, hidden_size = SOME_SHAPE
     pool = new_slot_pool(
-        num_slots=2,
+        num_slots=num_slots,
         num_workers=1,
         max_len=max_len,
         hidden_size=hidden_size,

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.utils.data import DataLoader
+from torch.utils.data.dataloader import _MultiProcessingDataLoaderIter
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -33,6 +34,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SLOT_KEY = "slot_index"
+# How often a worker waiting for a slot checks whether the pool was closed.
+ACQUIRE_POLL_S = 0.2
+
+
+class SlotPoolClosedError(Exception):
+    """The loader stops its workers, so no slot will become free."""
 
 
 class SlotPool:
@@ -55,12 +62,20 @@ class SlotPool:
         tensors = [t for buffers in self.buffers_by_slot for t in buffers.values()]
         pinned = [t.data_ptr() for t in tensors if t.is_pinned()]
         weakref.finalize(self, _unpin, pinned).atexit = False
-        self.free: mp.Queue = mp.get_context("spawn").Queue()
+        ctx = mp.get_context("spawn")
+        self.free: mp.Queue = ctx.Queue()
         for slot in range(num_slots):
             self.free.put(slot)
+        # Set while the loader stops its workers, so none keeps waiting for a slot.
+        self.closed = ctx.Event()
 
     def acquire(self) -> int:
-        return self.free.get()
+        while True:
+            try:
+                return self.free.get(timeout=ACQUIRE_POLL_S)
+            except queue.Empty:
+                if self.closed.is_set():
+                    raise SlotPoolClosedError from None
 
     def release(self, slot: int) -> None:
         self.free.put(slot)
@@ -111,6 +126,12 @@ class SlotDataLoader(DataLoader):
                 # recorded now completes once the slot is no longer read.
                 self._copied.put((_record_event(), slot))
 
+    def _get_iterator(self) -> Any:
+        if self.num_workers == 0:
+            return super()._get_iterator()
+        self.pool.closed.clear()
+        return _SlotLoaderIter(self)
+
     def _release_in_flight(self) -> None:
         """Release the slots of the batches the previous epoch left in flight.
 
@@ -127,6 +148,20 @@ class SlotDataLoader(DataLoader):
             it._tasks_outstanding -= 1  # noqa: SLF001
             if isinstance(batch, dict) and SLOT_KEY in batch:
                 self.pool.release(batch[SLOT_KEY][0])
+
+
+class _SlotLoaderIter(_MultiProcessingDataLoaderIter):
+    """Closes the pool before stopping the workers. Otherwise a worker waiting for
+    a slot ignores the stop, and torch waits 5 s for each one before killing it."""
+
+    def __init__(self, loader: SlotDataLoader):
+        self._slot_pool = loader.pool
+        super().__init__(loader)
+
+    def _shutdown_workers(self) -> None:
+        if not self._shutdown:
+            self._slot_pool.closed.set()
+        super()._shutdown_workers()
 
 
 def _release_copied(copied: queue.Queue, pool: SlotPool) -> None:
