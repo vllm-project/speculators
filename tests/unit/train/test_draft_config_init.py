@@ -1067,6 +1067,10 @@ def test_build_draft_model_forwards_draft_num_key_value_heads(monkeypatch, reque
         mask_token_id=None,
         trust_remote_code=False,
         draft_mrope_full_head_hack=True,
+        # production args come from TrainConfig.flatten(), which always
+        # carries the dense_mla LoRA-rank overrides (None when unset).
+        q_lora_rank=None,
+        kv_lora_rank=None,
     )
     build_draft_model(args, _FakeModel, None, None, 128)  # type: ignore[arg-type]
 
