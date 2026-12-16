@@ -5,6 +5,7 @@ import torch
 from transformers import PretrainedConfig
 
 from speculators.model import SpeculatorModel
+from speculators.models.components import BackboneOutput
 from speculators.models.dflash.config import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dneo.backbone import DNeoBackbone
@@ -186,7 +187,14 @@ class DNeoDraftModel(DFlashDraftModel):
         )
 
     def apply_training_correction(
-        self, hidden, logits, _targets, layout, input_ids, _document_ids, **_kwargs
+        self,
+        output: BackboneOutput,
+        logits,
+        _targets,
+        layout,
+        input_ids,
+        _document_ids,
+        **_kwargs,
     ):
         """The causal head's corrected logits, teacher-forced on the block's
         ground-truth previous tokens."""
@@ -195,7 +203,7 @@ class DNeoDraftModel(DFlashDraftModel):
         num_blocks = layout.anchor_positions.numel()
         return self.causal_head(
             layout.predecessor_ids(input_ids),
-            hidden.view(num_blocks, self.block_size, -1),
+            output.hidden.view(num_blocks, self.block_size, -1),
             logits.view(num_blocks, self.block_size, -1),
         ).view_as(logits)
 
