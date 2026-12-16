@@ -58,7 +58,7 @@ _VERIFIER_FILLED_KEYS = frozenset(
         "lm_head.weight",
         "verifier_lm_head.weight",
         "verifier_norm.weight",
-        "fc.input_norm_weight",
+        "backbone.fc.input_norm_weight",
         "t2d",
         "d2t",
     }
@@ -204,7 +204,9 @@ class DNeoConverter:
         output_path: str | Path,
     ) -> Path:
         model = DNeoDraftModel(config=config)
-        missing, unexpected = model.load_state_dict(weights, strict=False)
+        missing, unexpected = model.load_state_dict(
+            model.remap_checkpoint_keys_for_load(weights), strict=False
+        )
         if unexpected:
             raise ValueError(f"Unexpected keys for DNeoDraftModel: {unexpected}")
         critical_missing = [k for k in missing if k not in _VERIFIER_FILLED_KEYS]

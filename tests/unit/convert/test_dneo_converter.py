@@ -4,7 +4,7 @@ import json
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from speculators.convert import convert_model
@@ -125,7 +125,8 @@ def test_converts_release(tmp_path, verifier):
         validate_device="cpu",
     )
     model = DNeoDraftModel.from_pretrained(str(tmp_path / "out"))
-    state = model.state_dict()
+    # the checkpoint's flat names, as vLLM loads them
+    state = load_file(tmp_path / "out" / "model.safetensors")
 
     config = model.config
     assert config.aux_hidden_state_layer_ids == _LAYER_IDS
