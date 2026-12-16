@@ -39,7 +39,7 @@ Looking for a ready-to-use speculator? Browse trained models and their evaluatio
 
 - **[LiLiCorr](https://github.com/vllm-project/speculators/pull/1391)** adds a reranker to DFlash that scores combinations of token candidates across draft positions.
 - **[DFlash2](./docs/user_guide/algorithms/dflash2.md)** lets neighboring draft positions share information while predicting tokens in parallel. Its selector scores each candidate in the context of the preceding token.
-- **[Whole-matrix Muon](https://github.com/vllm-project/speculators/pull/1556)** reduces communication during FSDP2 training. Use `--muon-fsdp-whole-matrix` with `--fsdp-shard` to run each Muon update on a full weight matrix.
+- **Training Performance Optimizations** — Faster online training, memory-efficient fused losses, improved numerical accuracy, and optimized Muon updates for distributed training. These improvements deliver up to 3× faster DSpark online training steps and 70% lower DFlash loss-head memory usage in benchmarks. [#1453](https://github.com/vllm-project/speculators/pull/1453) [#1390](https://github.com/vllm-project/speculators/pull/1390) [#1424](https://github.com/vllm-project/speculators/pull/1424) [#1556](https://github.com/vllm-project/speculators/pull/1556)
 
 See the [Speculators documentation](https://docs.vllm.ai/projects/speculators/en/latest/) for training and deployment guides.
 
