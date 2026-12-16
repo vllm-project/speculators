@@ -119,20 +119,40 @@ class DraftVocabMixin(nn.Module):
                 f" draft_vocab_size ({self.draft_vocab_size})."
             )
 
-        old_t2d = self.t2d.bool()  # type: ignore[union-attr]
-        if old_t2d.any() and not torch.equal(old_t2d, t2d.to(old_t2d.device).bool()):
-            # Row i of lm_head belongs to the i-th token selected by t2d, so the
-            # checkpoint rows no longer line up with the new mapping. NaN marks
-            # the head as unset and load_verifier_weights() rebuilds it.
-            warnings.warn(
-                "The supplied t2d/d2t mapping differs from the checkpoint. "
-                "lm_head is reloaded from the verifier and the checkpoint "
-                "lm_head values are discarded.",
-                stacklevel=2,
-            )
-            self.lm_head.weight.data.fill_(torch.nan)
-
+        self._reset_stale_lm_head(t2d)
         self.load_state_dict({"t2d": t2d, "d2t": d2t}, strict=False)
+
+    def _reset_stale_lm_head(self, new_t2d: torch.Tensor) -> None:
+        """Mark lm_head as unset if its rows do not match ``new_t2d``.
+
+        Row i of lm_head belongs to the i-th token selected by t2d, so checkpoint
+        rows are only valid for the checkpoint's own mapping. NaN marks the head as
+        unset, and load_verifier_weights() rebuilds it.
+        """
+        old_t2d = self.t2d.bool()  # type: ignore[union-attr]
+        if self.lm_head.weight.isnan().any() or torch.equal(
+            old_t2d, new_t2d.to(old_t2d.device).bool()
+        ):
+            return
+
+        speculators_config = getattr(self.config, "speculators_config", None)
+        if speculators_config is None or not speculators_config.verifier.name_or_path:
+            if not old_t2d.any():
+                # The checkpoint has no mapping, so its head may already match.
+                return
+            raise ValueError(
+                "The supplied t2d/d2t mapping differs from the checkpoint, but "
+                "lm_head cannot be rebuilt because the config has no verifier "
+                "name_or_path."
+            )
+
+        warnings.warn(
+            "The supplied t2d/d2t mapping differs from the checkpoint. "
+            "lm_head is reloaded from the verifier and the checkpoint "
+            "lm_head values are discarded.",
+            stacklevel=3,
+        )
+        self.lm_head.weight.data.fill_(torch.nan)
 
     def load_verifier_weights(self) -> None:
         """Load verifier-owned weights without replacing checkpoint values."""
