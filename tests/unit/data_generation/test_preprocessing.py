@@ -76,7 +76,7 @@ def test_malformed_sampling_params_shape_warns_once(caplog, monkeypatch):
     """A malformed metadata shape warns once and degrades to defaults."""
     import logging
 
-    preprocessing._render_param_warns.clear()
+    preprocessing._render_params_warned = False
     with caplog.at_level(logging.WARNING, logger="speculators"):
         for _ in range(3):
             result, calls = _run(
