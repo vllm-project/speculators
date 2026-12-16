@@ -84,8 +84,25 @@ class _StepTimer:
         self._memory: dict[str, float] = {}
         self._microbatch_ms: dict[str, float] = {}
         self._num_tokens = 0
+        # Timestamp of the immediately preceding profiled step's ``opt`` mark.
+        # Carrying it across consecutive profiled steps makes ``step_ms`` cover
+        # the full step-to-step wall time (including work between ``opt`` and
+        # the next ``start``, such as logging, callbacks, or loop-header
+        # prefetching) instead of leaving an unmeasured inter-step gap.
+        self._prev_opt: float | None = None
+
+    def clear_previous_step(self) -> None:
+        """Drop the carried ``opt`` boundary (e.g. after a mid-epoch checkpoint)."""
+        self._prev_opt = None
+        self._marks.pop("opt", None)
 
     def reset(self, enabled: bool) -> None:
+        # Only bridge ``prev_opt`` across immediately consecutive profiled
+        # steps; an unprofiled step (``log_freq > 1``) breaks continuity.
+        if enabled and self.enabled and "opt" in self._marks:
+            self._prev_opt = self._marks["opt"]
+        else:
+            self._prev_opt = None
         self.enabled = enabled
         self._marks.clear()
         self._memory.clear()
@@ -166,9 +183,12 @@ class _StepTimer:
             self.add_microbatch()
         if num_tokens is None:
             num_tokens = self._num_tokens
-        step_ms = (m["opt"] - m["start"]) * 1000
+        step_origin = self._prev_opt if self._prev_opt is not None else m["start"]
+        inter_step_ms = max(0.0, (m["start"] - step_origin) * 1000)
+        step_ms = (m["opt"] - step_origin) * 1000
         result: dict = {
             **self._microbatch_ms,
+            "inter_step_ms": inter_step_ms,
             "clip_ms": (m["bwd"] - m["pre_clip"]) * 1000,
             "opt_ms": (m["opt"] - m["bwd"]) * 1000,
             "step_ms": step_ms,
@@ -622,16 +642,16 @@ class Trainer:
         local_step: int,
         opt_steps_per_epoch: int,
         step_interval: int | None,
-    ) -> None:
+    ) -> bool:
         """Save a mid-epoch checkpoint at the configured optimizer-step cadence.
 
         Cadence is measured in optimizer steps so it aligns with accumulation-window
         boundaries; saves too close to the end of the epoch are skipped. ``local_step``
         (a microbatch index on a window boundary) is what gets persisted, so resume
-        lands on a fresh window start.
+        lands on a fresh window start. Returns True when a checkpoint was saved.
         """
         if step_interval is None or self.config.save_best:
-            return
+            return False
         opt_step = local_step // self.config.gradient_accumulation_steps
         if (
             opt_step % step_interval == 0
@@ -639,6 +659,8 @@ class Trainer:
             # Avoid saving back to back at the end of each epoch
         ):
             self.maybe_save_checkpoint(epoch, local_step=local_step)
+            return True
+        return False
 
     def _optimizers_zero_grad(self):
         for opt in self.optimizers:
@@ -843,12 +865,13 @@ class Trainer:
             ):
                 break
 
-            self._maybe_save_step_checkpoint(
+            if self._maybe_save_step_checkpoint(
                 epoch,
                 local_step,
                 opt_steps_per_epoch,
                 step_interval,
-            )
+            ):
+                timer.clear_previous_step()
 
         progress.close()
 

@@ -49,6 +49,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from html import escape as html_escape
 from pathlib import Path
@@ -75,7 +76,14 @@ from speculators.train.distributed import (
 from speculators.train.logger import setup_root_logger
 from speculators.train.trainer import Trainer, TrainerConfig
 
-BENCHMARK_VERSION = "1.4"
+BENCHMARK_VERSION = "1.5"
+
+# Guard against work accidentally running outside ``_StepTimer`` marks (for
+# example, a loop-header prefetcher pulling the next batch before ``start``).
+# ``validate_step_timing_consistency`` fails when reported ``step_ms`` diverges
+# from independent wall-clock step arrival times by more than both bounds.
+MAX_WALL_TIME_RELATIVE_GAP = 0.10
+MIN_WALL_TIME_ABSOLUTE_GAP_MS = 5.0
 
 # Rows shown in the --profile kernel breakdown tables and the compare diff.
 KERNEL_TOP_N = 20
@@ -136,16 +144,18 @@ def _wrap_kernel_name(name: str, width: int = 60) -> str:
 
 
 class _MetricCapture(logging.Handler):
-    """Captures profile dicts emitted by the Trainer via metric_logger."""
+    """Captures profile dicts and wall-clock arrival times emitted by the Trainer."""
 
     def __init__(self):
         super().__init__()
         self.profiles: list[dict] = []
+        self.timestamps: list[float] = []
 
     def emit(self, record):
         msg = record.msg
         if isinstance(msg, dict) and "profile" in msg and msg["profile"] is not None:
             self.profiles.append(msg["profile"])
+            self.timestamps.append(time.perf_counter())
 
 
 # ---------------------------------------------------------------------------
@@ -307,7 +317,83 @@ def select_measured_profiles(all_profiles: list[dict], window: range) -> list[di
     return list(all_profiles[window.start : window.stop])
 
 
-def compute_aggregate_throughput(profiles: list[dict]) -> dict[str, float]:
+def select_measured_wall_times(
+    timestamps: list[float],
+    window: range,
+    run_start: float | None = None,
+) -> list[float]:
+    """Compute independent per-step wall-clock durations (ms) over ``window``.
+
+    Uses consecutive metric-arrival timestamps recorded outside ``_StepTimer``,
+    so work executed between steps (loop headers, prefetchers, callbacks, or
+    dropped timer marks) cannot escape measurement.
+    """
+    if len(timestamps) < window.stop:
+        raise RuntimeError(
+            "Benchmark wall-clock timestamps exhausted before the requested "
+            f"number of steps: got {len(timestamps)}, requested {window.stop}."
+        )
+    wall_ms: list[float] = []
+    for step_idx in window:
+        if step_idx > 0:
+            prev_ts = timestamps[step_idx - 1]
+        else:
+            if run_start is None:
+                raise ValueError(
+                    "run_start is required when measuring from step 0 (warmup_steps=0)"
+                )
+            prev_ts = run_start
+        wall_ms.append(max(0.0, (timestamps[step_idx] - prev_ts) * 1000.0))
+    return wall_ms
+
+
+def validate_step_timing_consistency(
+    measured_profiles: list[dict],
+    wall_step_ms: list[float],
+    *,
+    skip_first_step: bool = False,
+    max_relative_gap: float = MAX_WALL_TIME_RELATIVE_GAP,
+    min_absolute_gap_ms: float = MIN_WALL_TIME_ABSOLUTE_GAP_MS,
+) -> None:
+    """Fail if reported ``step_ms`` diverges from independent wall-clock time.
+
+    When ``skip_first_step`` is True (``warmup_steps == 0``), step 0 is omitted
+    from the check because its wall span includes one-time epoch/DataLoader
+    iterator startup before ``timer.mark("start")``.
+    """
+    if len(measured_profiles) != len(wall_step_ms):
+        raise RuntimeError(
+            f"Profile count ({len(measured_profiles)}) does not match "
+            f"wall-clock step count ({len(wall_step_ms)})."
+        )
+    start_idx = 1 if skip_first_step else 0
+    profiles = measured_profiles[start_idx:]
+    walls = wall_step_ms[start_idx:]
+    if not profiles:
+        return
+
+    reported_mean_ms = statistics.mean(p["step_ms"] for p in profiles)
+    wall_mean_ms = statistics.mean(walls)
+    gap_ms = abs(wall_mean_ms - reported_mean_ms)
+    allowed_ms = max(min_absolute_gap_ms, wall_mean_ms * max_relative_gap)
+    if gap_ms > allowed_ms:
+        rel_pct = (gap_ms / wall_mean_ms * 100.0) if wall_mean_ms > 0 else float("inf")
+        direction = (
+            "under-reports" if reported_mean_ms < wall_mean_ms else "over-reports"
+        )
+        raise RuntimeError(
+            f"Step timing mismatch: reported profile/step_ms mean "
+            f"({reported_mean_ms:.2f} ms) {direction} independent wall-clock "
+            f"mean ({wall_mean_ms:.2f} ms) by {gap_ms:.2f} ms ({rel_pct:.1f}%). "
+            "Check for work running outside _StepTimer marks (e.g. loop-header "
+            "prefetching or missing inter-step accounting)."
+        )
+
+
+def compute_aggregate_throughput(
+    profiles: list[dict],
+    wall_step_ms: list[float] | None = None,
+) -> dict[str, float]:
     """Compute time-weighted throughput for the measured window.
 
     ``mean(tokens_per_s)`` overweights short, fast steps. Reconstructing each
@@ -318,11 +404,18 @@ def compute_aggregate_throughput(profiles: list[dict]) -> dict[str, float]:
     rank0_tokens = sum(
         profile["tokens_per_s"] * profile["step_ms"] / 1000 for profile in profiles
     )
-    return {
+    result = {
         "measured_time_s": elapsed_s,
         "rank0_tokens": rank0_tokens,
         "effective_rank0_tokens_per_s": rank0_tokens / elapsed_s,
     }
+    if wall_step_ms is not None:
+        wall_time_s = sum(wall_step_ms) / 1000
+        result["wall_time_s"] = wall_time_s
+        result["effective_wall_tokens_per_s"] = (
+            rank0_tokens / wall_time_s if wall_time_s > 0 else 0.0
+        )
+    return result
 
 
 def shutdown_dataloader_workers(loader) -> None:
@@ -653,13 +746,22 @@ def run_benchmark(bench_args, train_args) -> dict:
     window = measured_step_window(bench_args.warmup_steps, bench_args.measured_steps)
 
     # --- Run the real training loop ---
+    run_start = time.perf_counter()
     kernel_breakdown = _run_training(bench_args, trainer, rank, window)
 
     # --- Remove capture handler ---
     metric_logger.removeHandler(capture)
 
-    # --- Split warmup / measured profiles ---
+    # --- Split warmup / measured profiles & validate against external wall clock ---
     measured_profiles = select_measured_profiles(capture.profiles, window)
+    measured_wall_ms = select_measured_wall_times(
+        capture.timestamps, window, run_start=run_start
+    )
+    validate_step_timing_consistency(
+        measured_profiles,
+        measured_wall_ms,
+        skip_first_step=window.start == 0,
+    )
 
     # --- Collect memory: every rank reports its own device ---
     own_memory = {
@@ -675,7 +777,10 @@ def run_benchmark(bench_args, train_args) -> dict:
 
     # --- Aggregate ---
     timing_agg = _aggregate_timing(measured_profiles)
-    aggregate = compute_aggregate_throughput(measured_profiles)
+    timing_agg["wall_step_ms"] = compute_statistics(measured_wall_ms)
+    aggregate = compute_aggregate_throughput(
+        measured_profiles, wall_step_ms=measured_wall_ms
+    )
     phase_peaks = _phase_peaks(measured_profiles)
 
     num_gpus_used = dist.get_world_size() if dist.is_initialized() else 1
@@ -715,7 +820,10 @@ def run_benchmark(bench_args, train_args) -> dict:
 
     if not bench_args.no_per_step:
         results["per_step"] = [
-            {"step": i, **p} for i, p in enumerate(measured_profiles)
+            {"step": i, **p, "wall_step_ms": wall_ms}
+            for i, (p, wall_ms) in enumerate(
+                zip(measured_profiles, measured_wall_ms, strict=True)
+            )
         ]
 
     if kernel_breakdown:
@@ -761,10 +869,16 @@ def _print_summary(results: dict) -> None:
         )
 
     aggregate = results["aggregate"]
+    wall_suffix = (
+        f" (wall: {aggregate['effective_wall_tokens_per_s']:.2f} tokens/s "
+        f"over {aggregate['wall_time_s']:.2f} s)"
+        if "wall_time_s" in aggregate
+        else ""
+    )
     print(
         "\nEffective rank-0 throughput: "
         f"{aggregate['effective_rank0_tokens_per_s']:.2f} tokens/s "
-        f"over {aggregate['measured_time_s']:.2f} s"
+        f"over {aggregate['measured_time_s']:.2f} s{wall_suffix}"
     )
     print("\nPeak memory (per rank):")
     for r in memory["per_rank"]:
@@ -1037,6 +1151,7 @@ def _print_memory_comparison(baseline, candidate):
 # would double-count the wait. Backward and gradient clipping are measured
 # separately and can be stacked directly.
 _PHASE_COLORS = {
+    "inter_step_ms": "#19D3F3",
     "queue_ms": "#636EFA",
     "h2d_ms": "#AB63FA",
     "fwd_ms": "#00CC96",
@@ -1047,6 +1162,7 @@ _PHASE_COLORS = {
 }
 
 _PHASE_LABELS = {
+    "inter_step_ms": "Inter-step",
     "queue_ms": "DataLoader wait",
     "h2d_ms": "H2D transfer",
     "fwd_ms": "Forward",
@@ -1079,7 +1195,8 @@ def _phase_series(per_step) -> list[tuple[str, str, list[float]]]:
                 max(
                     s["step_ms"]
                     - (
-                        s["queue_ms"]
+                        s.get("inter_step_ms", 0.0)
+                        + s["queue_ms"]
                         + s["h2d_ms"]
                         + s["fwd_ms"]
                         + s["bwd_ms"]
@@ -1090,6 +1207,8 @@ def _phase_series(per_step) -> list[tuple[str, str, list[float]]]:
                 )
                 for s in per_step
             ]
+        elif key == "inter_step_ms":
+            values = [s.get("inter_step_ms", 0.0) for s in per_step]
         else:
             values = [s[key] for s in per_step]
         series.append((key, label, values))
@@ -1369,9 +1488,15 @@ def _write_markdown_summary(results: dict, md_path: Path) -> None:
 
     eff = aggregate["effective_rank0_tokens_per_s"]
     dur = aggregate["measured_time_s"]
+    wall_md = (
+        f" (wall: {aggregate['effective_wall_tokens_per_s']:.0f} tokens/s"
+        f" over {aggregate['wall_time_s']:.1f}s)"
+        if "wall_time_s" in aggregate
+        else ""
+    )
     lines += [
         "",
-        f"**Effective throughput**: {eff:.0f} tokens/s over {dur:.1f}s",
+        f"**Effective throughput**: {eff:.0f} tokens/s over {dur:.1f}s{wall_md}",
         "",
         "## Memory",
         "",
