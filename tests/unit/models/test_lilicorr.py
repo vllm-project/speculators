@@ -12,6 +12,7 @@ from speculators.models.lilicorr import LiLiCorrDraftModel, LiLiCorrSpeculatorCo
 from speculators.models.lilicorr.metrics import compute_metrics
 from speculators.models.lilicorr.model_definitions import LatticeScores
 from speculators.proposals.greedy import GreedyTokenProposalConfig
+from speculators.train.optimizers import split_named_params_for_muon
 from speculators.train.utils import normalize_counted_metrics
 
 VOCAB = 64
@@ -157,6 +158,23 @@ def test_rejects_unservable_configs():
         _tiny_model(draft_vocab_size=VOCAB // 2)
     with pytest.raises(ValueError, match="divisible"):
         _tiny_model(lilicorr_hidden_size=7)
+
+
+def test_lilicorr_parameters_use_adamw_under_muon_optimizer():
+    model = _tiny_model()
+
+    muon, adamw = split_named_params_for_muon(model)
+    muon_names = {name for name, _ in muon}
+    adamw_names = {name for name, _ in adamw}
+    lilicorr_names = {
+        name
+        for name, parameter in model.named_parameters()
+        if name.startswith("lilicorr.") and parameter.requires_grad
+    }
+
+    assert lilicorr_names
+    assert lilicorr_names.isdisjoint(muon_names)
+    assert lilicorr_names <= adamw_names
 
 
 def test_checkpoint_round_trip_preserves_head_and_backbone(tmp_path):
