@@ -118,7 +118,7 @@ def _normalize_conversation(
     """
     normalized = []
     for turn in conv:
-        role = turn.get("from", turn.get("role", ""))
+        role = turn.get("from") or turn.get("role") or ""
         content = turn.get("value") or turn.get("content") or ""
 
         # Map various role names to standard user/assistant
@@ -580,6 +580,25 @@ def _preprocess_batch(
     return results
 
 
+def _unify_conversation_column(ds: HFDataset) -> HFDataset:
+    """Unifying ``messages`` and ``conversations`` from dataset, right after loading.
+
+    A dataset with only ``messages`` is renamed to ``conversations``. When
+    both columns exist, each row picks the ``messages`` value when
+    non-empty and falls back to its ``conversations`` value. Datasets
+    without a ``messages`` column (pretokenized rows, presets) pass
+    through untouched. On-disk mixes of the two formats are not supported,
+    so pass each source as a separate ``--data`` argument instead.
+    """
+    cols = set(ds.column_names)
+    if "messages" not in cols:
+        return ds
+    if "conversations" not in cols:
+        return ds.rename_column("messages", "conversations")
+    ds = ds.map(lambda row: {"conversations": row["messages"] or row["conversations"]})
+    return ds.remove_columns("messages")
+
+
 def build_speculator_training_dataset(
     dataset: HFDataset,
     processor: ProcessorLike,
@@ -608,6 +627,9 @@ def build_speculator_training_dataset(
             is already in speculator format.
         minimum_valid_tokens: Minimum supervised tokens for a row to be kept.
     """
+    # Unify the conversation and message column right after dataset loading
+    dataset = _unify_conversation_column(dataset)
+
     original_cols = dataset.column_names
     # These rows carry their supervision mask, so _preprocess_batch passes them
     # through without rendering or boundary derivation.
@@ -680,7 +702,8 @@ def _load_hf_dataset(spec: str) -> tuple[HFDataset, None]:
 
     Returns:
         Tuple of (raw_dataset, None). No normalize_fn is applied: the dataset
-        must already be in conversations format.
+        must already be in conversations or messages format (unified to
+        ``conversations`` right after loading).
 
     Raises:
         ValueError: If the spec is malformed or the loaded dataset has no
@@ -710,11 +733,14 @@ def _load_hf_dataset(spec: str) -> tuple[HFDataset, None]:
     raw_dataset = load_dataset(hf_id, name=subset, split=split)
 
     columns = set(raw_dataset.column_names)
-    if "conversations" not in columns and not {"input_ids", "loss_mask"} <= columns:
+    if (
+        not columns & {"conversations", "messages"}
+        and not {"input_ids", "loss_mask"} <= columns
+    ):
         raise ValueError(
             f"HuggingFace dataset '{hf_id}' (split '{split}') is not in "
             "a supported format: expected a conversations format with a "
-            "'conversations' column or a pre-tokenized format with both "
+            "'conversations' or 'messages' column or a pre-tokenized format "
             f"'input_ids' and 'loss_mask', but found {raw_dataset.column_names}. "
             "Pass a dataset in one of those formats."
         )
