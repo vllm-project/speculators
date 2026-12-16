@@ -3,6 +3,7 @@
 import argparse
 import gc
 import logging
+import os
 import random
 import warnings
 from copy import deepcopy
@@ -437,7 +438,51 @@ def _get_reserved_token_ids(
     return get_reserved_token_ids(tokenizer, target_vocab_size)
 
 
-def _generate_vocab_mappings(args: argparse.Namespace, data_path: Path):
+def _save_npy_atomic(path: Path, array: np.ndarray) -> None:
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        # Pass an open file handle so np.save does not append a second ".npy".
+        with tmp_path.open("wb") as handle:
+            np.save(handle, array)
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _cached_mappings_valid(
+    d2t: torch.Tensor,
+    t2d: torch.Tensor,
+    draft_vocab_size: int,
+    target_vocab_size: int,
+    reserved_token_ids: list[int],
+) -> bool:
+    if (
+        d2t.ndim != 1
+        or t2d.ndim != 1
+        or d2t.shape[0] != draft_vocab_size
+        or t2d.shape[0] != target_vocab_size
+        or t2d.dtype != torch.bool
+    ):
+        return False
+    selected = t2d.nonzero(as_tuple=False).flatten()
+    if selected.shape[0] != draft_vocab_size:
+        return False
+    if not torch.equal(
+        torch.arange(draft_vocab_size, dtype=torch.long) + d2t.to(torch.long),
+        selected,
+    ):
+        return False
+    return all(bool(t2d[tid]) for tid in reserved_token_ids)
+
+
+def _generate_vocab_mappings(
+    args: argparse.Namespace,
+    data_path: Path,
+    *,
+    target_vocab_size: int | None = None,
+    reserved_token_ids: list[int] | None = None,
+):
     token_freq_path = args.token_freq_path or data_path / "token_freq.pt"
     token_freq_path = Path(token_freq_path)
     if not token_freq_path.exists():
@@ -446,16 +491,18 @@ def _generate_vocab_mappings(args: argparse.Namespace, data_path: Path):
     logger.info("No vocab mappings provided. Regenerating from token frequencies")
     token_freq_dict = torch.load(token_freq_path, weights_only=True)
 
-    target_vocab_size = get_target_vocab_size(
-        None,
-        args.verifier_name_or_path,
-        trust_remote_code=args.trust_remote_code,
-    )
-    reserved_token_ids = _get_reserved_token_ids(
-        args.verifier_name_or_path,
-        target_vocab_size,
-        trust_remote_code=args.trust_remote_code,
-    )
+    if target_vocab_size is None:
+        target_vocab_size = get_target_vocab_size(
+            None,
+            args.verifier_name_or_path,
+            trust_remote_code=args.trust_remote_code,
+        )
+    if reserved_token_ids is None:
+        reserved_token_ids = _get_reserved_token_ids(
+            args.verifier_name_or_path,
+            target_vocab_size,
+            trust_remote_code=args.trust_remote_code,
+        )
 
     d2t, t2d = build_vocab_mappings_from_distribution(
         token_freq_dict=token_freq_dict,
@@ -475,10 +522,68 @@ def _generate_vocab_mappings(args: argparse.Namespace, data_path: Path):
     logger.info(
         f"Caching vocab mapping files to '{d2t_cache_path}' and '{t2d_cache_path}'"
     )
-    np.save(d2t_cache_path, d2t.cpu().numpy())
-    np.save(t2d_cache_path, t2d.cpu().numpy())
+    try:
+        _save_npy_atomic(d2t_cache_path, d2t.cpu().numpy())
+        _save_npy_atomic(t2d_cache_path, t2d.cpu().numpy())
+    except OSError as exc:
+        logger.warning(
+            "Failed to persist cached vocab mappings to '%s': %s. "
+            "Continuing with in-memory mappings.",
+            data_path,
+            exc,
+        )
 
     return d2t, t2d, draft_vocab_size
+
+
+def _load_or_refresh_cached_mappings(
+    args: argparse.Namespace,
+    data_path: Path,
+    default_d2t_path: Path,
+    default_t2d_path: Path,
+    token_freq_path: Path,
+):
+    d2t, t2d, draft_vocab_size = _load_mappings(
+        default_d2t_path, default_t2d_path, args.draft_vocab_size
+    )
+    if not token_freq_path.exists():
+        logger.warning(
+            "Loaded cached vocab mappings '%s' and '%s' without '%s'; "
+            "skipping reserved-token validation and regeneration.",
+            default_d2t_path,
+            default_t2d_path,
+            token_freq_path,
+        )
+        return d2t, t2d, draft_vocab_size
+
+    target_vocab_size = get_target_vocab_size(
+        None,
+        args.verifier_name_or_path,
+        trust_remote_code=args.trust_remote_code,
+    )
+    reserved_token_ids = _get_reserved_token_ids(
+        args.verifier_name_or_path,
+        target_vocab_size,
+        trust_remote_code=args.trust_remote_code,
+    )
+    if _cached_mappings_valid(
+        d2t, t2d, draft_vocab_size, target_vocab_size, reserved_token_ids
+    ):
+        return d2t, t2d, draft_vocab_size
+
+    logger.warning(
+        "Cached vocab mappings '%s' / '%s' are stale or missing verifier "
+        "reserved tokens; regenerating from '%s'.",
+        default_d2t_path,
+        default_t2d_path,
+        token_freq_path,
+    )
+    return _generate_vocab_mappings(
+        args,
+        data_path,
+        target_vocab_size=target_vocab_size,
+        reserved_token_ids=reserved_token_ids,
+    )
 
 
 def _resolve_vocab_mappings(args: argparse.Namespace):
@@ -494,19 +599,18 @@ def _resolve_vocab_mappings(args: argparse.Namespace):
     if args.draft_vocab_size is not None:
         default_t2d_path = data_path / f"t2d-{args.draft_vocab_size}.npy"
         default_d2t_path = data_path / f"d2t-{args.draft_vocab_size}.npy"
+        token_freq_path = Path(args.token_freq_path or data_path / "token_freq.pt")
         if default_t2d_path.exists() and default_d2t_path.exists():
-            result = _load_mappings(
-                default_d2t_path, default_t2d_path, args.draft_vocab_size
+            result = _load_or_refresh_cached_mappings(
+                args, data_path, default_d2t_path, default_t2d_path, token_freq_path
             )
-            return result, None
-
-        result = _generate_vocab_mappings(args, data_path)
+        else:
+            result = _generate_vocab_mappings(args, data_path)
         if result is not None:
             return result, None
 
         # Falling back to the full vocab here would silently train a different
         # model than the one asked for.
-        token_freq_path = args.token_freq_path or data_path / "token_freq.pt"
         return None, (
             f"--draft-vocab-size {args.draft_vocab_size} needs a vocab mapping, "
             f"but neither '{default_d2t_path}' / '{default_t2d_path}' nor the "
@@ -536,7 +640,13 @@ def parse_vocab_mappings(args: argparse.Namespace):
 
     result, error = None, None
     if not is_distributed() or get_rank() == 0:
-        result, error = _resolve_vocab_mappings(args)
+        try:
+            result, error = _resolve_vocab_mappings(args)
+        except Exception as exc:
+            if not is_distributed():
+                raise
+            logger.exception("Failed to resolve vocabulary mappings on rank 0")
+            result, error = None, f"{type(exc).__name__}: {exc}"
 
     # Only rank 0 resolves the mapping, so its error is broadcast and raised on
     # every rank; raising on rank 0 alone would leave the others blocked here.

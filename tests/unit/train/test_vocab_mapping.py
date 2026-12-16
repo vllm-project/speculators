@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -217,3 +218,36 @@ def test_get_reserved_token_ids_handles_dict_and_list_chat_templates():
     assert get_reserved_token_ids(dict_tok, target_vocab_size=16) == [1, 5, 6]
     assert get_reserved_token_ids(list_tok, target_vocab_size=16) == [8, 9]
     assert get_reserved_token_ids(minimal_tok, target_vocab_size=16) == []
+
+
+def test_reserved_token_ids_accepts_numpy_integrals_and_excludes_booleans():
+    tokenizer = SimpleNamespace(
+        all_special_ids=np.array([1, 5], dtype=np.int64),
+        chat_template="<tool_call>",
+        added_tokens_decoder={
+            np.int64(7): SimpleNamespace(content="<tool_call>", special=False),
+            True: SimpleNamespace(content="<tool_call>", special=False),
+        },
+    )
+
+    reserved = get_reserved_token_ids(tokenizer, target_vocab_size=10)
+    assert reserved == [1, 5, 7]
+    assert all(type(tid) is int for tid in reserved)
+
+    d2t, t2d = build_vocab_mappings_from_distribution(
+        {0: 50, 2: 40, 3: 30},
+        draft_vocab_size=4,
+        target_vocab_size=10,
+        reserved_token_ids=[np.int64(1), np.int64(7)],
+    )
+    selected = (torch.arange(4, dtype=torch.long) + d2t).tolist()
+    assert selected == [0, 1, 2, 7]
+    assert t2d[7].item() is True
+
+    with pytest.raises(ValueError, match="outside"):
+        build_vocab_mappings_from_distribution(
+            {0: 10},
+            draft_vocab_size=2,
+            target_vocab_size=10,
+            reserved_token_ids=[np.bool_(True)],  # type: ignore[list-item]
+        )

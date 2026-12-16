@@ -200,6 +200,134 @@ def test_get_reserved_token_ids_loads_verifier_tokenizer(
     assert train_cli._get_reserved_token_ids("dummy-verifier", 8) == [1, 6, 7]
 
 
+def test_parse_vocab_mappings_regenerates_stale_cache_missing_reserved_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Pre-existing legacy cache covers [0, 1, 2, 3] and omits reserved IDs [6, 7].
+    np.save(tmp_path / "d2t-4.npy", np.zeros(4, dtype=np.int64))
+    stale_t2d = np.array([True, True, True, True, False, False, False, False])
+    np.save(tmp_path / "t2d-4.npy", stale_t2d)
+    torch.save({0: 100, 1: 80, 2: 60, 3: 40}, tmp_path / "token_freq.pt")
+    monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli, "_get_reserved_token_ids", lambda *_args, **_kwargs: [6, 7]
+    )
+
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(_args(tmp_path, 4))
+
+    assert draft_vocab_size == 4
+    assert (torch.arange(4, dtype=torch.long) + d2t).tolist() == [0, 1, 6, 7]
+    assert t2d[6].item() is True
+    assert t2d[7].item() is True
+    reloaded_d2t = torch.from_numpy(np.load(tmp_path / "d2t-4.npy"))
+    reloaded_t2d = torch.from_numpy(np.load(tmp_path / "t2d-4.npy"))
+    assert torch.equal(reloaded_d2t, d2t)
+    assert torch.equal(reloaded_t2d, t2d)
+
+
+def test_parse_vocab_mappings_reuses_valid_cache_without_regenerating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    np.save(tmp_path / "d2t-4.npy", np.array([0, 0, 4, 4], dtype=np.int64))
+    valid_t2d = np.array([True, True, False, False, False, False, True, True])
+    np.save(tmp_path / "t2d-4.npy", valid_t2d)
+    torch.save({0: 100, 1: 80, 2: 60, 3: 40}, tmp_path / "token_freq.pt")
+    monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli, "_get_reserved_token_ids", lambda *_args, **_kwargs: [6, 7]
+    )
+    regen = Mock(side_effect=AssertionError("valid cache should not regenerate"))
+    monkeypatch.setattr(train_cli, "_generate_vocab_mappings", regen)
+
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(_args(tmp_path, 4))
+
+    assert draft_vocab_size == 4
+    assert (torch.arange(4, dtype=torch.long) + d2t).tolist() == [0, 1, 6, 7]
+    assert t2d[6].item() is True
+    regen.assert_not_called()
+
+
+def test_parse_vocab_mappings_regenerates_cache_with_smaller_target_vocab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    np.save(tmp_path / "d2t-4.npy", np.zeros(4, dtype=np.int64))
+    np.save(tmp_path / "t2d-4.npy", np.array([True, True, True, True, False, False]))
+    torch.save({0: 100, 1: 80, 2: 60, 3: 40}, tmp_path / "token_freq.pt")
+    monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli, "_get_reserved_token_ids", lambda *_args, **_kwargs: [7]
+    )
+
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(_args(tmp_path, 4))
+
+    assert draft_vocab_size == 4
+    assert t2d.shape == (8,)
+    assert (torch.arange(4, dtype=torch.long) + d2t).tolist() == [0, 1, 2, 7]
+
+
+def test_parse_vocab_mappings_regenerates_mismatched_cache_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # t2d has reserved ID 7, but d2t points to [0, 1, 2, 3] instead of [0, 1, 2, 7].
+    np.save(tmp_path / "d2t-4.npy", np.zeros(4, dtype=np.int64))
+    np.save(
+        tmp_path / "t2d-4.npy",
+        np.array([True, True, True, False, False, False, False, True]),
+    )
+    torch.save({0: 100, 1: 80, 2: 60, 3: 40}, tmp_path / "token_freq.pt")
+    monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli, "_get_reserved_token_ids", lambda *_args, **_kwargs: [7]
+    )
+
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(_args(tmp_path, 4))
+
+    assert draft_vocab_size == 4
+    assert (torch.arange(4, dtype=torch.long) + d2t).tolist() == [0, 1, 2, 7]
+    assert t2d[7].item() is True
+
+
+def test_parse_vocab_mappings_warns_and_reuses_cache_without_token_freq(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    _write_mappings(tmp_path, "-4", 4)
+    reserved_mock = Mock(side_effect=AssertionError("should not load tokenizer"))
+    monkeypatch.setattr(train_cli, "_get_reserved_token_ids", reserved_mock)
+
+    with caplog.at_level("WARNING"):
+        d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(_args(tmp_path, 4))
+
+    assert draft_vocab_size == 4
+    assert d2t.shape == (4,)
+    assert t2d.shape == (16,)
+    reserved_mock.assert_not_called()
+    assert "skipping reserved-token validation" in caplog.text
+
+
+def test_parse_vocab_mappings_rank_zero_broadcasts_tokenizer_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    torch.save({0: 3, 1: 2, 2: 1}, tmp_path / "token_freq.pt")
+    monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli,
+        "_get_reserved_token_ids",
+        Mock(side_effect=OSError("missing tokenizer")),
+    )
+    monkeypatch.setattr(train_cli, "get_rank", lambda: 0)
+    monkeypatch.setattr(train_cli, "is_distributed", lambda: True)
+    broadcast = Mock()
+    monkeypatch.setattr(train_cli.dist, "broadcast_object_list", broadcast)
+
+    with pytest.raises(ValueError, match=r"OSError: missing tokenizer"):
+        train_cli.parse_vocab_mappings(_args(tmp_path, 4))
+
+    broadcast.assert_called_once()
+    result, error = broadcast.call_args.args[0]
+    assert result is None
+    assert "OSError: missing tokenizer" in error
+
+
 def test_parse_vocab_mappings_rank_zero_writes_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

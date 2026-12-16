@@ -3,8 +3,9 @@
 import logging
 from collections import Counter
 from collections.abc import Iterable
+from numbers import Integral
 from pathlib import Path
-from typing import Any
+from typing import Any, SupportsIndex
 
 import torch
 from datasets import Dataset as HFDataset
@@ -93,6 +94,13 @@ def _chat_template_text(tokenizer: Any) -> str:
     return ""
 
 
+def _as_valid_token_id(tid: Any, target_vocab_size: int) -> int | None:
+    if isinstance(tid, bool) or not isinstance(tid, Integral):
+        return None
+    value = int(tid)
+    return value if 0 <= value < target_vocab_size else None
+
+
 def get_reserved_token_ids(
     tokenizer: Any,
     target_vocab_size: int,
@@ -106,23 +114,19 @@ def get_reserved_token_ids(
     """
     reserved: set[int] = set()
 
-    for tid in getattr(tokenizer, "all_special_ids", None) or ():
-        if (
-            isinstance(tid, int)
-            and not isinstance(tid, bool)
-            and 0 <= tid < target_vocab_size
-        ):
-            reserved.add(tid)
+    raw_special_ids = getattr(tokenizer, "all_special_ids", None)
+    if raw_special_ids is not None:
+        for tid in raw_special_ids:
+            valid_id = _as_valid_token_id(tid, target_vocab_size)
+            if valid_id is not None:
+                reserved.add(valid_id)
 
     template_text = _chat_template_text(tokenizer)
     added = getattr(tokenizer, "added_tokens_decoder", None)
     if template_text and isinstance(added, dict):
         for tid, token in added.items():
-            if not (
-                isinstance(tid, int)
-                and not isinstance(tid, bool)
-                and 0 <= tid < target_vocab_size
-            ):
+            valid_id = _as_valid_token_id(tid, target_vocab_size)
+            if valid_id is None:
                 continue
             content = (
                 token if isinstance(token, str) else getattr(token, "content", None)
@@ -133,7 +137,7 @@ def get_reserved_token_ids(
                 and not content.isspace()
                 and content in template_text
             ):
-                reserved.add(tid)
+                reserved.add(valid_id)
 
     return sorted(reserved)
 
@@ -142,7 +146,7 @@ def build_vocab_mappings_from_distribution(
     token_freq_dict: dict[int, int],
     draft_vocab_size: int,
     target_vocab_size: int,
-    reserved_token_ids: Iterable[int] | None = None,
+    reserved_token_ids: Iterable[SupportsIndex] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build vocabulary mappings for draft model from token frequency distribution.
 
@@ -152,15 +156,12 @@ def build_vocab_mappings_from_distribution(
     reserved: set[int] = set()
     if reserved_token_ids is not None:
         for tid in reserved_token_ids:
-            if (
-                isinstance(tid, bool)
-                or not isinstance(tid, int)
-                or not (0 <= tid < target_vocab_size)
-            ):
+            valid_id = _as_valid_token_id(tid, target_vocab_size)
+            if valid_id is None:
                 raise ValueError(
                     f"Reserved token ID {tid!r} is outside [0, {target_vocab_size})"
                 )
-            reserved.add(tid)
+            reserved.add(valid_id)
         if len(reserved) > draft_vocab_size:
             raise ValueError(
                 f"Number of unique reserved tokens ({len(reserved)}) exceeds "
@@ -177,9 +178,9 @@ def build_vocab_mappings_from_distribution(
 
     if len(selected_token_ids) < draft_vocab_size:
         current_ids = set(selected_token_ids)
-        for tid in range(target_vocab_size):
-            if tid not in current_ids:
-                selected_token_ids.append(tid)
+        for pad_id in range(target_vocab_size):
+            if pad_id not in current_ids:
+                selected_token_ids.append(pad_id)
                 if len(selected_token_ids) >= draft_vocab_size:
                     break
 
