@@ -20,9 +20,9 @@ from tests.unit.models.test_dflash_fused_linear import (
     VOCAB,
 )
 from tests.unit.models.test_dflash_fused_linear import _inputs as _dflash_inputs
-from tests.unit.models.test_fused_losses import DEVICE, requires_accelerator
+from tests.unit.models.test_fused_losses import DEVICE, requires_cuda
 
-pytestmark = [requires_accelerator, pytest.mark.usefixtures("narrowest_tile")]
+pytestmark = [requires_cuda, pytest.mark.usefixtures("narrowest_tile")]
 
 BASE = HeadConfig(
     model="dspark",
