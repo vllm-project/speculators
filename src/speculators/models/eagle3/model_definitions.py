@@ -5,8 +5,6 @@ from transformers import Cache, LlamaConfig, PretrainedConfig
 from transformers.models.llama.modeling_llama import LlamaDecoderLayer, LlamaRMSNorm
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3RMSNorm
-from transformers.processing_utils import Unpack
-from transformers.utils.generic import TransformersKwargs
 
 from speculators.models import base_components
 
@@ -60,7 +58,7 @@ class Eagle3FirstLayerMixin:
         use_cache: bool | None = False,
         cache_position: torch.LongTensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        **kwargs: Unpack[TransformersKwargs],  # type: ignore[valid-type]
+        **kwargs: Any,
     ) -> torch.Tensor:
         # Previously in the parent DecoderLayer:
         #   residual = hidden_states

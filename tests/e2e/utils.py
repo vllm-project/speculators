@@ -132,7 +132,7 @@ def wait_for_server(
                 "before becoming ready"
             )
         try:
-            with urllib.request.urlopen(url, timeout=5) as resp:  # noqa: S310
+            with urllib.request.urlopen(url, timeout=5) as resp:
                 healthy = resp.status == 200
         except (urllib.error.URLError, ConnectionError, OSError):
             healthy = False

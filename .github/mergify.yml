@@ -13,6 +13,67 @@ pull_request_rules:
         add:
           - documentation
 
+  - name: label-training
+    description: Automatically apply training label
+    conditions:
+      - label != stale
+      - -closed
+      - files~=^src/speculators/train/
+    actions:
+      label:
+        add:
+          - training
+
+  - name: label-data-generation
+    description: Automatically apply data-generation label
+    conditions:
+      - label != stale
+      - -closed
+      - files~=^src/speculators/data_generation/
+    actions:
+      label:
+        add:
+          - data-generation
+
+  - name: label-eagle3
+    description: Automatically apply eagle3 label
+    conditions:
+      - label != stale
+      - -closed
+      - or:
+          - files~=^src/speculators/models/eagle3/
+          - files~=^src/speculators/convert/eagle/
+    actions:
+      label:
+        add:
+          - eagle3
+
+  - name: label-dflash
+    description: Automatically apply dflash label
+    conditions:
+      - label != stale
+      - -closed
+      - or:
+          - files~=^src/speculators/models/dflash/
+          - files~=^src/speculators/convert/dflash/
+    actions:
+      label:
+        add:
+          - dflash
+
+  - name: label-mtp
+    description: Automatically apply mtp label
+    conditions:
+      - label != stale
+      - -closed
+      - or:
+          - files~=^src/speculators/models/mtp/
+          - files~=^src/speculators/convert/mtp/
+    actions:
+      label:
+        add:
+          - mtp
+
   - name: close PRs without the human-review checkbox after a week of inactivity
     description: >-
       Close non-draft PRs whose "I (a human) have written or reviewed the code"

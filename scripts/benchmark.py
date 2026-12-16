@@ -623,11 +623,13 @@ def run_benchmark(bench_args, train_args) -> dict:
         muon_weight_decay=train_args.muon_weight_decay,
         muon_ns_steps=train_args.muon_ns_steps,
         muon_adjust_lr_fn=train_args.muon_adjust_lr_fn,
+        muon_fsdp_whole_matrix=train_args.muon_fsdp_whole_matrix,
         scheduler_type="none",
         hidden_states_dtype=hidden_states_dtype,
         log_freq=1,
         fsdp_shard=train_args.fsdp_shard,
         max_steps=total_steps,
+        total_seq_len=train_args.total_seq_len,
     )
 
     # --- Construct Trainer (handles GPU placement, DDP, optimizer) ---

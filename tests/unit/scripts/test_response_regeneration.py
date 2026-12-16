@@ -1,18 +1,20 @@
 """Real, dependency-light tests for the response-regeneration script.
 
-No network and no mocked HTTP: the script's seams are exercised directly against
-the real downstream ``_preprocess_batch``, and ``worker`` is driven end to end
-over a fake endpoint.
+No live model or external service: the script's seams are exercised against
+the real downstream ``_preprocess_batch`` and local fake endpoints.
 """
 
 import asyncio
 import copy
 import json
 import time
+from importlib import import_module
 from typing import Any
 
 import pytest
 import typer
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from speculators.cli.regenerate_responses import (
     _post_chat,
@@ -27,6 +29,7 @@ from speculators.cli.regenerate_responses import (
     load_seen,
     prepare_row,
     regenerate_conversation,
+    regenerate_responses,
 )
 from speculators.data_generation import vllm_client
 from speculators.data_generation.configs import DATASET_CONFIGS, DatasetConfig
@@ -623,6 +626,43 @@ def _detok(token_ids):
     return " ".join(str(t) for t in token_ids)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_path", ["/v1", "/v1/", "/v1/chat/completions"])
+async def test_regenerate_responses_accepts_api_base_url(
+    tmp_path, monkeypatch, endpoint_path
+):
+    async def list_models(_request):
+        return web.json_response({"data": [{"id": "test-model"}]})
+
+    async def complete(request):
+        payload = await request.json()
+        assert payload["model"] == "test-model"
+        return web.json_response(
+            _response(prompt_token_ids=[1, 2], token_ids=[3], content="answer")
+        )
+
+    module = import_module(regenerate_responses.__module__)
+    monkeypatch.setattr(module, "build_detokenizer", lambda _: _detok)
+    dataset = tmp_path / "prompts.jsonl"
+    await asyncio.to_thread(
+        dataset.write_text, '{"prompt": "Hello"}\n', encoding="utf-8"
+    )
+    output = tmp_path / "responses.jsonl"
+    app = web.Application()
+    app.router.add_get("/proxy/v1/models", list_models)
+    app.router.add_post("/proxy/v1/chat/completions", complete)
+    async with TestServer(app) as server:
+        await asyncio.to_thread(
+            regenerate_responses,
+            endpoint=str(server.make_url(f"/proxy{endpoint_path}")),
+            dataset=str(dataset),
+            outfile=str(output),
+            max_retries=0,
+        )
+    contents = await asyncio.to_thread(output.read_text, encoding="utf-8")
+    assert json.loads(contents)["input_ids"] == [1, 2, 3]
+
+
 def _fake_post(responses):
     """A post_fn returning canned responses in order and recording sent payloads."""
     sent = []
@@ -744,6 +784,63 @@ def test_extract_conversation_pairs_hermes_results_with_tool_names():
 
 
 # --- per-response validation guards (the empty-content-is-a-tool-call bug fix) ---
+
+
+def test_sample_from_response_keeps_reasoning_cutoff_length_truncation():
+    """Thinking-only output cut by max_tokens is kept, flagged reasoning_cutoff."""
+
+    resp = {
+        "choices": [
+            {
+                "message": {"content": None, "reasoning": "let me think..."},
+                "finish_reason": "length",
+                "token_ids": [7, 8],
+            }
+        ],
+        "prompt_token_ids": [1, 2, 3],
+        "usage": {"completion_tokens": 2},
+    }
+    sample, assistant_msg, tool_calls = _sample_from_response(
+        resp,
+        detokenize=_detok,
+        conv_id="c",
+        sample_index=0,
+        idx=0,
+        endpoint="ep",
+        sampling_params={},
+    )
+
+    assert sample["metadata"]["reasoning_cutoff"] is True
+    assert sample["loss_mask"] == [0, 0, 0, 1, 1]
+    # The reasoning text keeps the multi-turn prefix coherent.
+    assert assistant_msg == {"role": "assistant", "content": "let me think..."}
+    assert tool_calls is None
+
+
+def test_sample_from_response_still_rejects_reasoning_without_truncation():
+    """Empty content with finish=stop stays an error (nothing usable)."""
+
+    resp = {
+        "choices": [
+            {
+                "message": {"content": None, "reasoning": "partial thought"},
+                "finish_reason": "stop",
+                "token_ids": [7, 8],
+            }
+        ],
+        "prompt_token_ids": [1, 2, 3],
+        "usage": {"completion_tokens": 2},
+    }
+    with pytest.raises(ValueError, match="empty assistant generation"):
+        _sample_from_response(
+            resp,
+            detokenize=_detok,
+            conv_id="c",
+            sample_index=0,
+            idx=0,
+            endpoint="ep",
+            sampling_params={},
+        )
 
 
 def test_sample_from_response_rejects_empty_and_missing_token_ids():
