@@ -72,11 +72,7 @@ def render_conversation(
     ``truncate_prompt_tokens`` and ``truncation_side`` are optional so callers
     that need the complete render can omit them. Preprocessing uses right-side
     truncation to keep the rendered prefix and assistant boundary in-window.
-    ``render_params`` carries the row's prompt-affecting settings to replay:
-    whitelisted keys (``reasoning_effort`` today) go into the request as
-    top-level fields so the server maps them exactly as a generation request
-    would, and a ``chat_template_kwargs`` entry is forwarded verbatim for
-    templates with custom per-request variables.
+    ``render_params`` carries the row's prompt-affecting settings to replay.
     """
     url = f"{endpoint.rstrip('/')}/v1/chat/completions/render"
 
@@ -87,12 +83,7 @@ def render_conversation(
     if tools is not None:
         body["tools"] = tools
     if render_params:
-        template_kwargs = render_params.get("chat_template_kwargs")
-        if template_kwargs:
-            body["chat_template_kwargs"] = template_kwargs
-        for key, value in render_params.items():
-            if key != "chat_template_kwargs":
-                body[key] = value
+        body.update(render_params)
     if truncate_prompt_tokens is not None:
         body["truncate_prompt_tokens"] = truncate_prompt_tokens
     if truncation_side is not None:

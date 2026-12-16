@@ -131,17 +131,16 @@ def test_generate_hidden_states_replays_render_params(monkeypatch, render_params
         item["render_params"] = render_params
     vllm_client.generate_hidden_states(client, "m", item)
 
+    extra_body = calls[0]["extra_body"]
     if render_params is None:
-        assert "reasoning_effort" not in calls[0]
-        assert "chat_template_kwargs" not in calls[0]["extra_body"]
+        assert "reasoning_effort" not in extra_body
+        assert "chat_template_kwargs" not in extra_body
     elif "reasoning_effort" in render_params:
-        assert calls[0]["reasoning_effort"] == "high"
-        assert "chat_template_kwargs" not in calls[0]["extra_body"]
+        assert extra_body["reasoning_effort"] == "high"
+        assert "chat_template_kwargs" not in extra_body
     else:
-        assert "reasoning_effort" not in calls[0]
-        assert calls[0]["extra_body"]["chat_template_kwargs"] == {
-            "enable_thinking": True
-        }
+        assert "reasoning_effort" not in extra_body
+        assert extra_body["chat_template_kwargs"] == {"enable_thinking": True}
 
 
 @pytest.mark.parametrize(
@@ -176,14 +175,13 @@ async def test_generate_hidden_states_async_replays_render_params(
         item["render_params"] = render_params
     await vllm_client.generate_hidden_states_async(client, "m", item)
 
+    extra_body = calls[0]["extra_body"]
     if render_params is None:
-        assert "reasoning_effort" not in calls[0]
-        assert "chat_template_kwargs" not in calls[0]["extra_body"]
+        assert "reasoning_effort" not in extra_body
+        assert "chat_template_kwargs" not in extra_body
     elif "reasoning_effort" in render_params:
-        assert calls[0]["reasoning_effort"] == "high"
-        assert "chat_template_kwargs" not in calls[0]["extra_body"]
+        assert extra_body["reasoning_effort"] == "high"
+        assert "chat_template_kwargs" not in extra_body
     else:
-        assert "reasoning_effort" not in calls[0]
-        assert calls[0]["extra_body"]["chat_template_kwargs"] == {
-            "enable_thinking": True
-        }
+        assert "reasoning_effort" not in extra_body
+        assert extra_body["chat_template_kwargs"] == {"enable_thinking": True}
