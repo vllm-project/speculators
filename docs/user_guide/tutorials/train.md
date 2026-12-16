@@ -1,6 +1,6 @@
 # Train a Speculator
 
-This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, and **MTP**, in both online and offline training modes.
+This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **LiLiCorr**, and **MTP**, in both online and offline training modes.
 
 > ⚠️ **Warning: P-EAGLE is deprecated**
 >
@@ -12,7 +12,7 @@ Pick an algorithm and a training mode below; the rest of the walkthrough is the 
 
 ### 1. Pick an algorithm
 
-All six are lossless: they produce output from the same distribution as the target model. See the [Decision Guide](../algorithms/decision_guide.md) if you're unsure.
+All are lossless: they produce output from the same distribution as the target model. See the [Decision Guide](../algorithms/decision_guide.md) if you're unsure.
 
 /// tab | Eagle-3
 
@@ -41,6 +41,12 @@ DFlash plus local dynamic convolutions and a candidate selector. The public trai
 /// tab | DSpark
 
 DFlash plus a Markov logit-bias head and a per-position confidence head. ([details](../algorithms/dspark.md))
+
+///
+
+/// tab | LiLiCorr
+
+DFlash plus a candidate-lattice reranker that rescores per-slot top-k candidates jointly. ([details](../algorithms/lilicorr.md))
 
 ///
 
@@ -402,6 +408,26 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
 
 ///
 
+/// tab | LiLiCorr
+
+```bash
+# in speculators venv
+CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
+  -m speculators.train \
+  --verifier-name-or-path Qwen/Qwen3-8B \
+  --data-path ./output \
+  --save-path ./output/checkpoints \
+  --epochs 5 \
+  --total-seq-len 8192 \
+  --speculator-type lilicorr \
+  --num-layers 5 \
+  --lr 3e-4 \
+  --vllm-endpoint http://localhost:8000/v1 \
+  --on-missing generate
+```
+
+///
+
 /// tab | MTP
 
 ```bash
@@ -548,6 +574,26 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
 
 ///
 
+/// tab | LiLiCorr
+
+```bash
+# in speculators venv
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
+  -m speculators.train \
+  --verifier-name-or-path Qwen/Qwen3-8B \
+  --data-path ./output \
+  --save-path ./output/checkpoints \
+  --epochs 5 \
+  --total-seq-len 8192 \
+  --speculator-type lilicorr \
+  --num-layers 5 \
+  --lr 3e-4 \
+  --hidden-states-path ./output/hidden_states \
+  --on-missing raise
+```
+
+///
+
 /// tab | MTP
 
 ```bash
@@ -585,7 +631,7 @@ speculators stitch-mtp \
 
 **Shared parameters:**
 
-- `--draft-vocab-size 32000` - Reduced vocabulary size. MTP omits it and uses the full verifier vocabulary.
+- `--draft-vocab-size 32000` - Reduced vocabulary size. DFlash2, LiLiCorr, and MTP omit it and use the full verifier vocabulary.
 - `--epochs` - Number of training epochs (the default is 20)
 - `--total-seq-len 8192` - Maximum sequence length for training
 
