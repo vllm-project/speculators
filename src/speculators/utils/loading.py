@@ -16,24 +16,46 @@ _WEIGHT_ALIASES: dict[str, list[str]] = {
     ],
     "lm_head.weight": ["output.weight", "llm.unembed.weight"],
     "model.norm.weight": [
+        "language_model.norm.weight",
         "llm.norm.weight",
         # HF Mamba-backbone final norm (NemotronH, Mamba, ...); before bare
         # norm.weight so it beats per-layer backbone.layers.N.norm.weight.
         "backbone.norm_f.weight",
+        # RecurrentGemma / Inkling final norm (`self.final_norm`).
+        "final_norm.weight",
         "norm.weight",
     ],
 }
 
 
+def _is_auxiliary_norm(key: str) -> bool:
+    """Exclude per-layer, multimodal and MTP norms from final norm lookup."""
+    for part in key.split("."):
+        if part in {"blocks", "layers", "mm_projector", "multi_modal_projector"}:
+            return True
+        if part.partition("_")[0] in {"audio", "mtp", "vision", "visual"}:
+            return True
+    return False
+
+
 def _resolve_key(name: str, weight_map: dict[str, str]) -> str | None:
-    """Try exact match, then suffix match, then known aliases.
+    """Try exact match, then dot-bounded suffix match, then known aliases.
 
     When multiple keys share a suffix, the shortest key wins (most specific).
+    For ``model.norm.weight``, suffix matches inside auxiliary towers,
+    per-layer blocks, or MTP modules are ignored so they cannot hijack a
+    missing or longer-prefixed language-model final norm.
     """
     for candidate in [name, *_WEIGHT_ALIASES.get(name, [])]:
         if candidate in weight_map:
             return candidate
-        matches = [k for k in weight_map if k.endswith(candidate)]
+        suffix = f".{candidate}"
+        matches = [
+            k
+            for k in weight_map
+            if k.endswith(suffix)
+            and (name != "model.norm.weight" or not _is_auxiliary_norm(k))
+        ]
         if matches:
             return min(matches, key=len)
     return None

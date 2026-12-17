@@ -1,13 +1,23 @@
+import json
 import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+import transformers
 
 from scripts.launch_vllm import (
     DEFAULT_RENDERER_NUM_WORKERS,
+    _build_train_cmd,
     _preprocessing_workers,
     _set_render_thread_defaults,
     _with_render_defaults,
+    parse_args,
     render_throughput_defaults,
 )
+from speculators import VerifierConfig
 from speculators.data_generation.preprocessing import default_preprocessing_workers
+from speculators.models.utils import QWEN4_MODEL_TYPES
 
 
 def test_render_defaults_are_added():
@@ -75,3 +85,20 @@ def test_sizing_uses_one_combined_budget():
     assert preprocessing_workers == 30
     assert api_servers == 7
     assert preprocessing_workers * 3 + api_servers * 4 <= int(160 * 0.75)
+
+
+@pytest.mark.parametrize("model_type", [*QWEN4_MODEL_TYPES, "qwen4_text_text", "llama"])
+def test_extraction_matches_verifier_config(monkeypatch, tmp_path, model_type):
+    config = {"model_type": model_type, "num_hidden_layers": 28}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(sys, "argv", ["launch_vllm.py", "train", str(tmp_path)])
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        lambda *a, **kw: SimpleNamespace(**config),
+    )
+    cmd = _build_train_cmd(*parse_args())
+    spec = json.loads(cmd[cmd.index("--speculative_config") + 1])
+    hf = spec["draft_model_config"]["hf_config"]
+    verifier = VerifierConfig.from_pretrained(str(tmp_path))
+    assert hf.get("aux_hidden_state") == verifier.aux_hidden_state
