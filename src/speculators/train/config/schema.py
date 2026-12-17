@@ -447,6 +447,12 @@ class TrainerArgs(_Group):
         default=False,
         description="Also point a checkpoint at the lowest validation loss.",
     )
+    best_metric: Literal["loss", "eal", "accept_len"] = Field(
+        default="loss",
+        description="Validation metric that picks checkpoint_best: 'loss' (lowest) "
+        "or 'eal' / 'accept_len' (highest teacher-forced accepted length; only for "
+        "speculator types that report it).",
+    )
     no_resume_from_checkpoint: bool = Field(
         default=False, description="Do not resume training from an existing checkpoint."
     )

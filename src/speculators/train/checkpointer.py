@@ -175,7 +175,8 @@ class BaseCheckpointer:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(val_metrics))
 
-    def load_best_val_loss(self) -> float | None:
+    def load_best_val_loss(self, key: str = "loss_epoch") -> float | None:
+        """Return metric ``key`` from the val_metrics.json of `checkpoint_best`."""
         best_epoch = self.read_best_epoch()
         if best_epoch is None:
             return None
@@ -184,7 +185,7 @@ class BaseCheckpointer:
             return None
         try:
             data = json.loads(p.read_text())
-            return float(data["loss_epoch"])
+            return float(data[key])
         except (json.JSONDecodeError, KeyError, ValueError, TypeError):
             return None
 
