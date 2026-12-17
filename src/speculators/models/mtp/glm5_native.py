@@ -24,6 +24,7 @@ from .glm5_context_parallel import (
     heads_to_sequence,
     sequence_to_heads,
 )
+from .glm5_expert_parallel import dispatch_experts, expert_partition
 from .glm5_prefix_attention import StatsPrefixAttention
 from .glm5_prefix_grad import PrefixAttention
 
@@ -375,7 +376,17 @@ class NativeExpertGroup(nn.Module):
             }
         )
 
-    def forward(self, flat, weights, selected):
+    def forward(self, flat, weights=None, selected=None, *, expert_counts=None):
+        if expert_counts is not None:
+            return torch.cat(
+                [
+                    expert(section)
+                    for expert, section in zip(
+                        self.experts.values(), flat.split(expert_counts), strict=True
+                    )
+                ],
+                dim=0,
+            )
         output = torch.zeros_like(flat)
         for name, expert in self.experts.items():
             expert_id = int(name)
@@ -388,18 +399,38 @@ class NativeExpertGroup(nn.Module):
 
 
 class NativeMoE(nn.Module):
-    def __init__(self, config, recompute, expert_group_size):
+    def __init__(
+        self,
+        config,
+        recompute,
+        expert_group_size,
+        expert_parallel_size,
+        expert_parallel_rank,
+    ):
         super().__init__()
         self.recompute = recompute
+        self.expert_parallel_size = expert_parallel_size
+        self.expert_process_group = None
+        self.num_experts = config.n_routed_experts
+        start_expert, stop_expert = (
+            expert_partition(
+                self.num_experts,
+                expert_parallel_size,
+                expert_parallel_rank,
+                expert_group_size,
+            )
+            if expert_parallel_size > 1
+            else (0, self.num_experts)
+        )
         self.gate = Glm5NextTextTopkRouter(config)
         self.groups = nn.ModuleDict(
             {
                 str(start // expert_group_size): NativeExpertGroup(
                     config,
                     start,
-                    min(start + expert_group_size, config.n_routed_experts),
+                    min(start + expert_group_size, stop_expert),
                 )
-                for start in range(0, config.n_routed_experts, expert_group_size)
+                for start in range(start_expert, stop_expert, expert_group_size)
             }
         )
         self.shared_experts = Glm5NextTextMLP(
@@ -414,6 +445,21 @@ class NativeMoE(nn.Module):
             output = checkpoint(self.shared_experts, flat, use_reentrant=False)
         else:
             output = self.shared_experts(flat)
+        if self.expert_parallel_size > 1:
+            if self.expert_process_group is None:
+                raise RuntimeError(
+                    "The expert parallel process group is not configured"
+                )
+            routed = dispatch_experts(
+                flat,
+                weights,
+                selected,
+                self.groups.values(),
+                self.num_experts,
+                self.expert_process_group,
+                self.recompute and self.training,
+            )
+            return (output + routed).view(original_shape)
         for group in self.groups.values():
             if self.recompute and self.training and torch.is_grad_enabled():
                 contribution = checkpoint(
@@ -441,6 +487,8 @@ class Glm5NativeMTP(nn.Module):
         expert_group_size=12,
         attention_chunk_size=256,
         indexer_chunk_size=128,
+        expert_parallel_size=1,
+        expert_parallel_rank=0,
     ):
         super().__init__()
         if config.qk_rope_head_dim != 0 or config.num_nextn_predict_layers != 1:
@@ -471,7 +519,13 @@ class Glm5NativeMTP(nn.Module):
         self.self_attn = NativeAttention(
             config, 0, attention_chunk_size, indexer_chunk_size
         )
-        self.mlp = NativeMoE(config, recompute, expert_group_size)
+        self.mlp = NativeMoE(
+            config,
+            recompute,
+            expert_group_size,
+            expert_parallel_size,
+            expert_parallel_rank,
+        )
         self.shared_head = SharedHead(config)
         self.embed_tokens.requires_grad_(False)
         self.shared_head.head.requires_grad_(False)
@@ -691,7 +745,9 @@ class Glm5NativeMTP(nn.Module):
             )
         return total_loss, torch.stack(metrics)
 
-    def configure_fsdp(self, mesh, cpu_offload=False):
+    def configure_fsdp(
+        self, mesh, cpu_offload=False, *, expert_process_group=None, shared_mesh=None
+    ):
         policy = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16, reduce_dtype=torch.float32
         )
@@ -700,6 +756,11 @@ class Glm5NativeMTP(nn.Module):
             if cpu_offload
             else {}
         )
+        use_ep = self.mlp.expert_parallel_size > 1
+        if use_ep and (expert_process_group is None or shared_mesh is None):
+            raise ValueError(
+                "Expert parallelism requires an EP group and a shared FSDP mesh"
+            )
         for group in self.mlp.groups.values():
             fully_shard(
                 group,
@@ -708,6 +769,33 @@ class Glm5NativeMTP(nn.Module):
                 reshard_after_forward=True,
                 **options,
             )
+        if use_ep:
+            self.mlp.expert_process_group = expert_process_group
+            device = shared_mesh.device_type
+            if device != "cpu":
+                device = torch.device(device, torch.accelerator.current_device_index())
+            # The frozen lookup tables are excluded from the EP FSDP wrappers.
+            self.embed_tokens.to(device)
+            self.shared_head.head.to(device)
+            for module in (
+                self.enorm,
+                self.hnorm,
+                self.eh_proj,
+                self.input_layernorm,
+                self.post_attention_layernorm,
+                self.self_attn,
+                self.mlp.gate,
+                self.mlp.shared_experts,
+                self.shared_head.norm,
+            ):
+                fully_shard(
+                    module,
+                    mesh=shared_mesh,
+                    mp_policy=policy,
+                    reshard_after_forward=True,
+                    **options,
+                )
+            return
         for module in [self.self_attn, self.mlp]:
             fully_shard(
                 module,

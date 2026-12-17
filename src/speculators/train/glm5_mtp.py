@@ -21,12 +21,13 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch import distributed
 from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from transformers import AutoConfig
 
 import speculators.models.mtp.glm5_native as implementation
 from speculators.models.mtp import glm5_prefix_attention
 from speculators.models.mtp.glm5_context_parallel import context_shard_sizes
+from speculators.models.mtp.glm5_expert_parallel import normalize_expert_gradients_
 from speculators.models.mtp.glm5_native import Glm5NativeMTP
 from speculators.models.mtp.glm5_precision import (
     clip_dtensor_grad_norm_,
@@ -505,7 +506,13 @@ def prune_epoch_checkpoints(output, step, steps_per_epoch, cursor=None):
             root_logger.warning("Could not clean up checkpoint %s: %s", path, exc)
 
 
-def restore_checkpoint(model, optimizer, path):
+def restore_checkpoint(model, optimizer, path, *, expert_parallel_size=1):
+    trainer = json.loads((path / "trainer.json").read_text())
+    saved_ep = trainer.get("args", {}).get("expert_parallel_size", 1)
+    if saved_ep != expert_parallel_size:
+        raise ValueError(
+            f"Checkpoint EP={saved_ep} differs from run EP={expert_parallel_size}"
+        )
     model_state, optimizer_state = get_state_dict(model, optimizer)
     state = {"model": model_state, "optimizer": optimizer_state}
     distributed_checkpoint.load(state, checkpoint_id=str(path))
@@ -515,25 +522,33 @@ def restore_checkpoint(model, optimizer, path):
         model_state_dict=state["model"],
         optim_state_dict=state["optimizer"],
     )
-    return json.loads((path / "trainer.json").read_text())["step"]
+    return trainer["step"]
 
 
-def export_native(model, output):
+def export_native(model, output):  # noqa: C901
     rank = distributed.get_rank()
+    owners = model.mlp.expert_parallel_size
+    manifest = output / "quant_model_weights.safetensors.index.json"
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
     distributed.barrier()
+    if manifest.exists():
+        raise FileExistsError(f"Native export already exists: {manifest}")
+
     prefix = f"model.language_model.layers.{model.config.num_hidden_layers}."
+    # The first EP group owns exactly one replica of every expert. All ranks
+    # still participate in their respective FSDP gathers.
+    writer = rank < owners
+    shard_prefix = "mtp" if owners == 1 else f"mtp-owner-{rank:04d}"
+    device = torch.device("npu", torch.npu.current_device())
     weight_map = {}
     shard = {}
     shard_bytes = 0
     shard_id = 0
     total_size = 0
     for name, tensor in model.state_dict().items():
-        full = gather_for_export(
-            tensor, torch.device("npu", torch.npu.current_device())
-        )
-        if rank == 0:
+        full = gather_for_export(tensor, device)
+        if writer and (rank == 0 or name.startswith("mlp.groups.")):
             cpu = full.detach().cpu()
             cpu = (
                 cpu.float()
@@ -546,22 +561,56 @@ def export_native(model, output):
             tensor_bytes = cpu.numel() * cpu.element_size()
             shard_bytes += tensor_bytes
             total_size += tensor_bytes
-            weight_map[key] = f"mtp-{shard_id:05d}.safetensors"
+            weight_map[key] = f"{shard_prefix}-{shard_id:05d}.safetensors"
             if shard_bytes >= 1024**3:
-                save_file(shard, output / f"mtp-{shard_id:05d}.safetensors")
+                save_file(shard, output / f"{shard_prefix}-{shard_id:05d}.safetensors")
                 shard, shard_bytes = {}, 0
                 shard_id += 1
         del full
+    if shard:
+        save_file(shard, output / f"{shard_prefix}-{shard_id:05d}.safetensors")
+    if owners > 1 and writer:
+        (output / f".owner-{rank:04d}.json").write_text(
+            json.dumps({"total_size": total_size, "weight_map": weight_map})
+        )
+    distributed.barrier()
     if rank == 0:
-        if shard:
-            save_file(shard, output / f"mtp-{shard_id:05d}.safetensors")
-        (output / "quant_model_weights.safetensors.index.json").write_text(
+        if owners > 1:
+            weight_map = {}
+            total_size = 0
+            for owner in range(owners):
+                owner_path = output / f".owner-{owner:04d}.json"
+                item = json.loads(owner_path.read_text())
+                keys = item["weight_map"]
+                if weight_map.keys() & keys.keys():
+                    raise RuntimeError(
+                        f"Overlapping native export keys from owner {owner}"
+                    )
+                if not any(key.startswith(prefix + "mlp.experts.") for key in keys):
+                    raise RuntimeError(
+                        f"Native export has no experts from owner {owner}"
+                    )
+                weight_map.update(keys)
+                total_size += item["total_size"]
+            exported_experts = {
+                int(key.removeprefix(prefix + "mlp.experts.").split(".", 1)[0])
+                for key in weight_map
+                if key.startswith(prefix + "mlp.experts.")
+            }
+            if exported_experts != set(range(model.config.n_routed_experts)):
+                raise RuntimeError("Native export is missing one or more expert IDs")
+        model.config.save_pretrained(output)
+        temporary = manifest.with_suffix(".tmp")
+        temporary.write_text(
             json.dumps(
                 {"metadata": {"total_size": total_size}, "weight_map": weight_map},
                 indent=2,
             )
         )
-        model.config.save_pretrained(output)
+        temporary.replace(manifest)
+        if owners > 1:
+            for owner in range(owners):
+                (output / f".owner-{owner:04d}.json").unlink()
     distributed.barrier()
 
 
@@ -685,6 +734,12 @@ def parse_args():
     )
     parser.add_argument("--indexer-chunk-size", type=int, default=32)
     parser.add_argument("--expert-group-size", type=int, default=4)
+    parser.add_argument(
+        "--expert-parallel-size",
+        type=int,
+        default=1,
+        help="Number of expert owners per replica. EP > 1 requires CP = 1.",
+    )
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-every", type=int, default=100)
@@ -731,6 +786,10 @@ def parse_args():
 
 
 def prepare_data(args):  # noqa: C901
+    if args.expert_parallel_size < 1:
+        raise ValueError("Expert parallel size must be positive")
+    if args.context_parallel_size > 1 and args.expert_parallel_size > 1:
+        raise ValueError("Combined context and expert parallelism is not supported")
     if args.bf16_params:
         raise ValueError("BF16-only AdamW loses small updates. Use FP32 parameters.")
     if args.repeat_first_pack and args.epochs is not None:
@@ -852,12 +911,16 @@ def update_parameters(model, optimizer, batch, args, rank, step, loss_scale=1.0)
         loss, metrics = model(
             **batch,
             num_steps=args.mtp_steps,
+            global_token_loss=args.expert_parallel_size > 1,
             recompute_mtp_step=args.cp_recompute_mtp_step,
         )
     record_phase("forward")
     if not torch.isfinite(loss):
         raise FloatingPointError(f"Nonfinite loss on rank {rank}, step {step}")
     (loss * loss_scale).backward()
+    normalize_expert_gradients_(
+        model.mlp.groups.parameters(), args.expert_parallel_size
+    )
     record_phase("backward")
     norm = clip_dtensor_grad_norm_(model.parameters(), 1.0, loss.device)
     if not torch.isfinite(norm):
@@ -956,6 +1019,8 @@ def run_training(args):  # noqa: C901
         args.cp_share_dir.mkdir(parents=True, exist_ok=True)
     if world % cp:
         raise ValueError("Context parallelism requires a world size divisible by CP")
+    if world % args.expert_parallel_size:
+        raise ValueError("Expert parallel size must divide the training world size")
     if cp > 1 and any(
         count < args.mtp_steps + 1 + cp for plan in plans for _, _, count in plan
     ):
@@ -1028,7 +1093,18 @@ def run_training(args):  # noqa: C901
     ).get_text_config()
     if config.num_attention_heads % cp:
         raise ValueError("The number of attention heads must be divisible by CP")
-    data_mesh = init_device_mesh("npu", (world,))
+    ep = args.expert_parallel_size
+    if ep > 1:
+        mesh = init_device_mesh(
+            "npu", (world // ep, ep), mesh_dim_names=("replica", "expert")
+        )
+        data_mesh = mesh["replica"]
+        expert_group = mesh["expert"].get_group()
+        expert_rank = distributed.get_rank(expert_group)
+        shared_mesh = DeviceMesh("npu", list(range(world)), mesh_dim_names=("world",))
+    else:
+        data_mesh = init_device_mesh("npu", (world,))
+        expert_group, shared_mesh, expert_rank = None, None, 0
     with torch.device("meta"):
         model = Glm5NativeMTP(
             config,
@@ -1037,6 +1113,8 @@ def run_training(args):  # noqa: C901
             expert_group_size=args.expert_group_size,
             attention_chunk_size=args.attention_chunk_size,
             indexer_chunk_size=args.indexer_chunk_size,
+            expert_parallel_size=ep,
+            expert_parallel_rank=expert_rank,
         )
     model.self_attn.context_group = context_group
     model.attention_stats_steps = tuple(args.attention_stats_steps)
@@ -1058,13 +1136,19 @@ def run_training(args):  # noqa: C901
     model.configure_fsdp(
         data_mesh,
         cpu_offload=args.cpu_offload,
+        expert_process_group=expert_group,
+        shared_mesh=shared_mesh,
     )
     optimizer = torch.optim.AdamW(
         [parameter for parameter in model.parameters() if parameter.requires_grad],
         lr=args.learning_rate,
         foreach=False,
     )
-    start_step = restore_checkpoint(model, optimizer, args.resume) if args.resume else 0
+    start_step = (
+        restore_checkpoint(model, optimizer, args.resume, expert_parallel_size=ep)
+        if args.resume
+        else 0
+    )
     validate_optimizer_precision(optimizer)
     if cursor and start_step != cursor.anchor_step:
         raise ValueError("Restored optimizer step differs from the data cursor anchor")
@@ -1123,6 +1207,9 @@ def run_training(args):  # noqa: C901
                     prefetcher.submit(future_pack if future_pack is not None else 0)
             if pack_index is None:
                 batch["loss_mask"].zero_()
+            if ep > 1:
+                # The model normalizes by the global number of valid labels.
+                loss_scale = 1.0
             if cp > 1:
                 batch = dict(batch)
                 if not batch.get("hidden_is_local"):
@@ -1185,7 +1272,7 @@ def run_training(args):  # noqa: C901
                     record["peak_allocated_gib"],
                     record["grad_norm"],
                 )
-                if cp > 1:
+                if cp > 1 or ep > 1:
                     beta = 0.6
                     weights = [beta**i for i in range(args.mtp_steps)]
                     summary["train"]["loss"] = sum(
@@ -1194,6 +1281,7 @@ def run_training(args):  # noqa: C901
                     ) / sum(weights)
                     summary["profile"]["active_ranks"] //= cp
                     summary["profile"]["context_parallel_size"] = cp
+                    summary["profile"]["expert_parallel_size"] = ep
                 summary.update(
                     global_step=step + 1,
                     epoch=record["epoch"],
