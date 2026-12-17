@@ -251,7 +251,8 @@ class DFlashConverter:
         except (OSError, ValueError, RuntimeError) as exc:
             logger.error(f"Validation failed: {exc}")
             raise
-        for name in ("fc.weight", "lm_head.weight", "embed_tokens.weight"):
-            if torch.isnan(model.state_dict()[name]).any():
+        state_dict = model.state_dict()
+        for name in ("backbone.fc.weight", "lm_head.weight", "embed_tokens.weight"):
+            if torch.isnan(state_dict[name]).any():
                 raise ValueError(f"Converted checkpoint has NaN in {name}")
         logger.success("Validation succeeded")

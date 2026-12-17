@@ -292,3 +292,26 @@ class TestMultimodalVerifier:
         )
         with pytest.raises(ValueError, match="Architecture mismatch"):
             DFlashConverter()._build_config(_source_config(), "some/model", None)
+
+
+class TestValidate:
+    def _model(self):
+        model = DFlashDraftModel(config=_tiny_dflash_config())
+        for param in model.parameters():
+            torch.nn.init.zeros_(param)
+        return model
+
+    def test_passes_for_finite_weights(self, tmp_path):
+        with patch.object(
+            DFlashDraftModel, "from_pretrained", return_value=self._model()
+        ):
+            DFlashConverter()._validate(tmp_path)
+
+    def test_nan_weights_raise(self, tmp_path):
+        model = self._model()
+        torch.nn.init.constant_(model.backbone.fc.weight, float("nan"))
+        with (
+            patch.object(DFlashDraftModel, "from_pretrained", return_value=model),
+            pytest.raises(ValueError, match="NaN in backbone.fc.weight"),
+        ):
+            DFlashConverter()._validate(tmp_path)
