@@ -7,29 +7,61 @@ research repositories:
 - EAGLE3
 - MTP
 - DFlash
+- DFlash2
 
 Functions:
     convert_model: Converts a model checkpoint to the Speculators format.
 """
 
 import os
+import shutil
 import tempfile
 from typing import Literal
 
 from loguru import logger
 from transformers import PretrainedConfig
 
-from speculators.convert.dflash.converter import DFlashConverter
+from speculators.convert.dflash.converter import DFlash2Converter, DFlashConverter
 from speculators.convert.eagle.eagle3_converter import Eagle3Converter
 from speculators.convert.mtp.converter import MTPConverter
 
 __all__ = ["convert_model", "maybe_convert_external_checkpoint"]
 
 
+def _is_non_bool_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _detect_external_algorithm(
+    config_dict: dict,
+) -> Literal["dflash", "dflash2"] | None:
+    """Detect the converter algorithm for a non-speculators checkpoint config."""
+    raw_architectures = config_dict.get("architectures")
+    architectures = raw_architectures if isinstance(raw_architectures, list) else []
+    dflash_config = config_dict.get("dflash_config")
+
+    if any(isinstance(a, str) and "dflash2" in a.lower() for a in architectures) or (
+        isinstance(dflash_config, dict)
+        and any(
+            _is_non_bool_int(dflash_config.get(key))
+            or _is_non_bool_int(config_dict.get(key))
+            for key in DFlash2Converter.CONFIG_KEYS
+        )
+    ):
+        return "dflash2"
+
+    if isinstance(dflash_config, dict) or any(
+        isinstance(a, str) and "dflash" in a.lower() for a in architectures
+    ):
+        return "dflash"
+
+    return None
+
+
 def convert_model(
     model: str,
     verifier: str,
-    algorithm: Literal["eagle3", "mtp", "dflash"],
+    algorithm: Literal["eagle3", "mtp", "dflash", "dflash2"],
     output_path: str = "converted",
     validate_device: str | None = None,
     **kwargs,
@@ -75,17 +107,27 @@ def convert_model(
             algorithm="dflash",
         )
 
+    algorithm=="dflash2":
+        DFlash2: DFlash with local dynamic convolutions and a candidate selector
+        ::
+        convert_model(
+            model="RadixArk/Qwen4-35B-A3B-Dflash2",
+            verifier="Qwen/Qwen4-35B-A3B",
+            algorithm="dflash2",
+        )
+
     :param model: Path to the input model checkpoint or Hugging Face model ID.
     :param verifier: Verifier model checkpoint or Hugging Face model ID
         to attach as the verification/base model for speculative decoding
     :param algorithm: The conversion algorithm to use:
-        "eagle3", "mtp", or "dflash".
+        "eagle3", "mtp", "dflash", or "dflash2".
     :param output_path: Directory path where the converted model will be saved.
     :param kwargs: Additional keyword arguments for the conversion algorithm.
         Options for Eagle3: {"norm_before_residual": true,
         "eagle_aux_hidden_state_layer_ids": [1,23,44]}.
         Options for MTP: {"num_speculative_steps": 3}.
-        Options for DFlash: {"aux_hidden_state_layer_ids": [2,10,18,26,34]}.
+        Options for DFlash / DFlash2:
+        {"aux_hidden_state_layer_ids": [2,10,18,26,34]}.
     """
 
     if algorithm == "eagle3":
@@ -106,6 +148,14 @@ def convert_model(
         )
     elif algorithm == "dflash":
         DFlashConverter().convert(
+            model,
+            output_path,
+            verifier,
+            validate=validate_device is not None,
+            **kwargs,
+        )
+    elif algorithm == "dflash2":
+        DFlash2Converter().convert(
             model,
             output_path,
             verifier,
@@ -136,14 +186,11 @@ def maybe_convert_external_checkpoint(
     if "speculators_model_type" in config_dict:
         return str(model)
 
-    architectures = config_dict.get("architectures") or []
-    algorithm: Literal["dflash"] = "dflash"
-    if not (
-        "dflash_config" in config_dict or any("DFlash" in a for a in architectures)
-    ):
+    algorithm = _detect_external_algorithm(config_dict)
+    if algorithm is None:
         raise NotImplementedError(
             f"Cannot auto-convert checkpoint '{model}': unrecognized external "
-            "format. Supported auto-conversion: DFlash."
+            "format. Supported auto-conversion: DFlash, DFlash2."
         )
 
     if verifier is None:
@@ -152,13 +199,19 @@ def maybe_convert_external_checkpoint(
             "Pass `verifier=<model id or path>`."
         )
 
+    created_temp_dir = output_path is None
     output_path = output_path or tempfile.mkdtemp(prefix="speculators_converted_")
     logger.info(f"Auto-converting external {algorithm} checkpoint to {output_path}")
-    convert_model(
-        model=str(model),
-        verifier=verifier,
-        algorithm=algorithm,
-        output_path=output_path,
-        cache_dir=cache_dir,
-    )
+    try:
+        convert_model(
+            model=str(model),
+            verifier=verifier,
+            algorithm=algorithm,
+            output_path=output_path,
+            cache_dir=cache_dir,
+        )
+    except Exception:
+        if created_temp_dir:
+            shutil.rmtree(output_path, ignore_errors=True)
+        raise
     return output_path
