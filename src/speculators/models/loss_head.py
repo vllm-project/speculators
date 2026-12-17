@@ -124,8 +124,8 @@ def loss_head(cfg: HeadConfig, inputs: HeadInputs) -> tuple[torch.Tensor, dict]:
     """Run the loss head with the model's own ``compute_metrics``.
 
     ``fused`` and ``eager`` project the draft logits with ``lm_head`` first;
-    ``fused_linear`` (DFlash only) never materialises the draft or target
-    logits: both are projected per chunk from the hidden states.
+    ``fused_linear`` never materialises the draft or target logits: both are
+    projected per chunk from the hidden states.
 
     Eager, without ``torch.autocast`` or ``torch.compile``: inputs are created
     in ``cfg.dtype``, as the trainer precasts the frozen heads. DSpark runs
@@ -151,8 +151,22 @@ def loss_head(cfg: HeadConfig, inputs: HeadInputs) -> tuple[torch.Tensor, dict]:
         "sample_from_anchor": SAMPLE_FROM_ANCHOR["dflash"],
     }
     if fused_linear:
-        if cfg.model != "dflash":
-            raise ValueError("fused_linear is only supported for dflash")
+        if cfg.model == "dspark":
+            # markov_w2(u) is added inside the loss's GEMMs (dspark/core.py)
+            return dspark_metrics.compute_metrics_from_hidden(
+                inputs.hidden.unsqueeze(0),
+                inputs.weight,
+                targets,
+                inputs.verifier_weight,
+                inputs.markov_input.unsqueeze(0),  # type: ignore[union-attr]
+                inputs.markov_weight,  # type: ignore[arg-type]
+                None,
+                inputs.loss_mask,
+                cfg.block_size,
+                loss_config,
+                per_position_loss_weight=cfg.weighting,
+                sample_from_anchor=SAMPLE_FROM_ANCHOR["dspark"],
+            )
         return dflash_metrics.compute_metrics_from_hidden(
             inputs.hidden.unsqueeze(0),
             inputs.weight,
