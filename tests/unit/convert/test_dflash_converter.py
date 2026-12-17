@@ -254,6 +254,44 @@ class TestSave:
             DFlashConverter()._save(_tiny_dflash_config(), {}, tmp_path)
 
 
+class TestValidate:
+    @staticmethod
+    def _mock_verifier_weights() -> dict[str, torch.Tensor]:
+        return {
+            "embed_tokens.weight": torch.ones(32, _HIDDEN),
+            "lm_head.weight": torch.ones(32, _HIDDEN),
+            "model.norm.weight": torch.ones(_HIDDEN),
+        }
+
+    def test_valid_checkpoint_passes(self, tmp_path):
+        model = DFlashDraftModel(config=_tiny_dflash_config())
+        model.save_pretrained(str(tmp_path))
+
+        with patch(
+            "speculators.utils.loading.load_model_layers",
+            return_value=self._mock_verifier_weights(),
+        ):
+            DFlashConverter()._validate(tmp_path)
+
+    def test_nan_backbone_fc_raises(self, tmp_path):
+        model = DFlashDraftModel(config=_tiny_dflash_config())
+        with torch.no_grad():
+            model.backbone.fc.weight.fill_(float("nan"))
+        model.save_pretrained(str(tmp_path))
+
+        with (
+            patch(
+                "speculators.utils.loading.load_model_layers",
+                return_value=self._mock_verifier_weights(),
+            ),
+            pytest.raises(
+                ValueError,
+                match=r"Converted checkpoint has NaN in backbone\.fc\.weight",
+            ),
+        ):
+            DFlashConverter()._validate(tmp_path)
+
+
 class TestMultimodalVerifier:
     @patch("speculators.convert.dflash.converter.PretrainedConfig.get_config_dict")
     def test_reads_text_config(self, mock_get_config):
