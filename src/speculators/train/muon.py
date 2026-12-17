@@ -8,6 +8,8 @@ reference path.
 
 # ruff: noqa: N803
 
+from typing import Any
+
 import torch
 from torch import Tensor
 from torch.distributed.tensor import DTensor
@@ -161,51 +163,37 @@ def zeropower_via_newtonschulz(
     return ortho_grad
 
 
-def _muon_update(
+def _step_group(
+    group: dict[str, Any],
     params: list[Tensor],
     grads: list[Tensor],
-    muon_momentum_bufs: list[Tensor],
-    *,
-    lr: float,
-    weight_decay: float,
-    momentum: float,
-    nesterov: bool,
-    ns_coefficients: tuple[float, float, float],
-    ns_steps: int,
-    eps: float,
-    adjust_lr_fn: str | None,
-    has_complex: bool,
+    momentum_bufs: list[Tensor],
 ) -> None:
-    """Upstream's ``_single_tensor_muon`` over :func:`zeropower_via_newtonschulz`."""
-    lr = _to_scalar(lr)
-    if has_complex:
-        raise ValueError("Complex parameters are not supported")
-
-    for i, param in enumerate(params):
-        grad = grads[i]
+    """Upstream ``_single_tensor_muon`` over :func:`zeropower_via_newtonschulz`."""
+    lr = _to_scalar(group["lr"])
+    momentum = group["momentum"]
+    for param, grad, buf in zip(params, grads, momentum_bufs, strict=True):
         if grad.ndim != _MATRIX_NDIM:
             raise ValueError("Param gradient must be a 2D matrix")
-
-        buf = muon_momentum_bufs[i]
         buf.lerp_(grad, 1 - momentum)
-        update = grad.lerp(buf, momentum) if nesterov else buf
-
-        update = zeropower_via_newtonschulz(update, ns_coefficients, ns_steps, eps)
-
-        adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
-
-        param.mul_(1 - lr * weight_decay)
-        param.add_(update, alpha=-adjusted_lr)
+        update = grad.lerp(buf, momentum) if group["nesterov"] else buf
+        update = zeropower_via_newtonschulz(
+            update, group["ns_coefficients"], group["ns_steps"], group["eps"]
+        )
+        param.mul_(1 - lr * group["weight_decay"])
+        param.add_(update, alpha=-_adjust_lr(lr, group["adjust_lr_fn"], param.shape))
 
 
 class Muon(torch.optim.Muon):
     """``torch.optim.Muon`` using :func:`zeropower_via_newtonschulz`.
 
-    State layout and update rule are upstream's.
+    State layout and update rule are adapted from PyTorch's ``_muon.py``:
+    https://github.com/pytorch/pytorch/blob/v2.15.0/torch/optim/_muon.py
     """
 
     @torch.no_grad()
     def step(self, closure=None):
+        """Performs a single optimization step."""
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -215,20 +203,7 @@ class Muon(torch.optim.Muon):
             params: list[Tensor] = []
             grads: list[Tensor] = []
             momentum_bufs: list[Tensor] = []
-            has_complex = self._init_group(group, params, grads, momentum_bufs)
-
-            _muon_update(
-                params,
-                grads,
-                momentum_bufs,
-                lr=group["lr"],
-                weight_decay=group["weight_decay"],
-                momentum=group["momentum"],
-                nesterov=group["nesterov"],
-                ns_coefficients=group["ns_coefficients"],
-                ns_steps=group["ns_steps"],
-                eps=group["eps"],
-                adjust_lr_fn=group["adjust_lr_fn"],
-                has_complex=has_complex,
-            )
+            if self._init_group(group, params, grads, momentum_bufs):
+                raise ValueError("Complex parameters are not supported")
+            _step_group(group, params, grads, momentum_bufs)
         return loss
