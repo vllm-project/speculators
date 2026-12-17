@@ -145,6 +145,9 @@ class ClientItem(TypedDict):
     """If provided, pass `messages` to Chat Completions API
     instead of passing `token_ids` to Completions API."""
 
+    render_params: NotRequired[dict]
+    """Prompt-affecting settings to replay on the re-render."""
+
 
 def has_multimodal_content(messages: list[dict]) -> bool:
     """True when any turn carries non-text content (images, video, audio).
@@ -287,16 +290,20 @@ async def generate_hidden_states_async(
             timeout=timeout,
         )
     else:
+        # The re-render must replay the row's prompt-affecting settings so
+        # its token stream matches the stored input_ids.
+        render_params = client_item.get("render_params") or {}
+        extra_body = {
+            "add_generation_prompt": False,
+            "continue_final_message": _continue_final_message_for(model),
+            "return_token_ids": True,
+            **render_params,
+        }
         coro = client.chat.completions.create(
             model=model,
             messages=messages,
             max_tokens=1,
-            extra_body={
-                "add_generation_prompt": False,
-                # Re-render to match the stored ``input_ids`` (model-dependent).
-                "continue_final_message": _continue_final_message_for(model),
-                "return_token_ids": True,
-            },
+            extra_body=extra_body,
             timeout=timeout,
         )
 
@@ -335,16 +342,20 @@ def generate_hidden_states(
             timeout=timeout,
         )
     else:
+        # The re-render must replay the row's prompt-affecting settings so
+        # its token stream matches the stored input_ids.
+        render_params = client_item.get("render_params") or {}
+        extra_body = {
+            "add_generation_prompt": False,
+            "continue_final_message": _continue_final_message_for(model),
+            "return_token_ids": True,
+            **render_params,
+        }
         res = client.chat.completions.create(
             model=model,
             messages=messages,
             max_tokens=1,
-            extra_body={
-                "add_generation_prompt": False,
-                # Re-render to match the stored ``input_ids`` (model-dependent).
-                "continue_final_message": _continue_final_message_for(model),
-                "return_token_ids": True,
-            },
+            extra_body=extra_body,
             timeout=timeout,
         )
 

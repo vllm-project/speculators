@@ -225,6 +225,7 @@ def _encode_render(
     add_generation_prompt: bool,
     max_length: int,
     tools: list[dict] | None = None,
+    render_params: dict | None = None,
 ) -> list[int]:
     """Render a conversation prefix via vLLM, bounded to the training window."""
     messages = _adapt_conv_for_vllm(conv_prefix)
@@ -233,6 +234,7 @@ def _encode_render(
         messages,
         add_generation_prompt=add_generation_prompt,
         tools=tools,
+        render_params=render_params,
         truncate_prompt_tokens=max_length,
         truncation_side="right",
     )
@@ -253,6 +255,7 @@ def _render_boundary_rows(
     max_length: int,
     *,
     tools: list[dict] | None = None,
+    render_params: dict | None = None,
 ) -> list[BoundaryRow]:
     """Build one training row per assistant turn, masked at its render boundary.
 
@@ -284,6 +287,7 @@ def _render_boundary_rows(
             add_generation_prompt=True,
             max_length=max_length,
             tools=tools,
+            render_params=render_params,
         )
         if len(prompt_ids) >= max_length:
             # Not a break: templates that strip history reasoning (Qwen3,
@@ -296,6 +300,7 @@ def _render_boundary_rows(
             add_generation_prompt=False,
             max_length=max_length,
             tools=tools,
+            render_params=render_params,
         )
         if full_ids[: len(prompt_ids)] == prompt_ids:
             boundary = len(prompt_ids)
@@ -309,6 +314,7 @@ def _render_boundary_rows(
                 add_generation_prompt=False,
                 max_length=max_length,
                 tools=tools,
+                render_params=render_params,
             )
             if full_ids[: len(hist_ids)] != hist_ids or boundary < len(hist_ids):
                 raise BoundaryUnstableError(
@@ -356,6 +362,8 @@ def _render_conversation_rows(
     idx: int,
     render_endpoint: str,
     max_length: int,
+    *,
+    render_params: dict | None = None,
 ) -> list[BoundaryRow] | None:
     """Render one valid conversation; return ``None`` when it is unusable."""
     if not conv or not isinstance(conv, list):
@@ -372,6 +380,7 @@ def _render_conversation_rows(
             render_endpoint,
             max_length,
             tools=parsed_tools,
+            render_params=render_params,
         )
     except RenderRouteError:
         raise
@@ -413,6 +422,7 @@ def _append_boundary_rows(
     rows: list[BoundaryRow],
     max_length: int,
     minimum_valid_tokens: int | None,
+    render_params: dict | None = None,
 ) -> tuple[int, int, int]:
     """Append rendered rows and return kept, unsupervised, and
     maybe-truncated counts.
@@ -441,6 +451,11 @@ def _append_boundary_rows(
                 messages = _adapt_conv_for_vllm(row["conv"])
                 results["messages"].append(messages)
                 results["is_multimodal"].append(has_multimodal_content(messages))
+                # Serialize to a JSON string column to support mixed type of
+                # None and dict.
+                results["render_params"].append(
+                    json.dumps(render_params) if render_params else ""
+                )
 
     return num_kept, num_unsupervised, num_maybe_truncated
 
@@ -493,6 +508,46 @@ def _passthrough_pretokenized(
     return results
 
 
+_render_params_warned = False
+
+
+def _warn_render_param(detail: str) -> None:
+    """Warn once for malformed metadata; later rows stay quiet."""
+    global _render_params_warned
+    if not _render_params_warned:
+        _render_params_warned = True
+        log.warning(f"{detail}; rendering with the template default")
+
+
+def _row_render_params(metadata: object) -> dict:
+    """Collect the prompt-affecting settings to replay on renders.
+
+    Whitelisted top-level fields (``reasoning_effort``) are replayed as
+    top-level request fields; ``chat_template_kwargs`` is passed through
+    verbatim. A malformed ``metadata.sampling_params`` shape warns once
+    and degrades to the template default; absent metadata is legitimate
+    and stays silent.
+    """
+    if not isinstance(metadata, dict):
+        return {}
+    params: dict = {}
+    sp = metadata.get("sampling_params")
+    if sp is None:
+        return params
+    if not isinstance(sp, dict):
+        _warn_render_param(
+            f"metadata.sampling_params is not a dict ({type(sp).__name__})"
+        )
+        return params
+    v = sp.get("reasoning_effort")
+    if isinstance(v, str) and v:
+        params["reasoning_effort"] = v
+    ctk = sp.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and ctk:
+        params["chat_template_kwargs"] = dict(ctk)
+    return params
+
+
 def _preprocess_batch(
     examples: dict,
     is_multimodal: bool,
@@ -521,6 +576,7 @@ def _preprocess_batch(
     if is_multimodal:
         results["messages"] = []
         results["is_multimodal"] = []
+        results["render_params"] = []
 
     if not conversations:
         log.warning(f"No conversations key found. Keys: {list(examples.keys())}")
@@ -534,6 +590,8 @@ def _preprocess_batch(
         )
         tools_col = None
 
+    metadata_col = examples.get("metadata")
+
     num_unsupervised = 0
     num_maybe_truncated = 0
     num_convs_in = 0
@@ -541,12 +599,18 @@ def _preprocess_batch(
 
     for idx, conv in enumerate(conversations):
         conv_tools = tools_col[idx] if tools_col is not None else None
+        render_params = (
+            _row_render_params(metadata_col[idx])
+            if metadata_col is not None and idx < len(metadata_col)
+            else None
+        ) or None
         rows = _render_conversation_rows(
             conv,
             conv_tools,
             idx,
             render_endpoint,
             max_length,
+            render_params=render_params,
         )
         if rows is None:
             continue
@@ -557,6 +621,7 @@ def _preprocess_batch(
             rows,
             max_length,
             minimum_valid_tokens,
+            render_params=render_params,
         )
         num_unsupervised += row_unsupervised
         num_maybe_truncated += row_maybe_truncated
@@ -688,7 +753,9 @@ def _drop_unused_messages(dataset: HFDataset) -> HFDataset:
     drop = ["is_multimodal"]
     if not any(dataset["is_multimodal"]):
         log.info("No multimodal rows: not storing the messages column")
-        drop.append("messages")
+        drop.extend(
+            col for col in ("messages", "render_params") if col in dataset.column_names
+        )
     return dataset.remove_columns(drop)
 
 
