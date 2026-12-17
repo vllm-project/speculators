@@ -18,6 +18,8 @@ from typing import cast
 
 import pytest
 import torch
+from safetensors.torch import save_file
+from torch import nn
 from transformers import LlamaConfig
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
@@ -208,8 +210,10 @@ def test_gemma3_rmsnorm_matches_folded_qwen3_rmsnorm():
         ("qwen3_5", Gemma3RMSNorm),
         ("gemma3_text", Gemma3RMSNorm),
         ("llama", Qwen3RMSNorm),
+        ("qwen4_exp", nn.Identity),
+        ("recurrent_gemma", Gemma3RMSNorm),
     ],
-    ids=["qwen3_5", "gemma3", "llama"],
+    ids=["qwen3_5", "gemma3", "llama", "qwen4_exp", "recurrent_gemma"],
 )
 def test_eagle3_resolves_verifier_norm_class(
     tmp_path,
@@ -287,3 +291,30 @@ def test_custom_code_verifier_resolves_without_trust_remote_code(
     monkeypatch.setattr("speculators.models.utils.AutoConfig.from_pretrained", _refuse)
 
     assert _verifier_model_type(str(verifier_dir)) == "gemma3"
+
+
+def test_qwen4_targets_and_checkpoint(tmp_path):
+    """The last mixed state goes straight to the LM head, even after reload."""
+    base = _make_model(DFlashDraftModel, draft_vocab_size=64)
+    _point_at_fake_verifier(base, tmp_path, "qwen4_moe", "qwen4_moe_text")
+    verifier = base.config.speculators_config.verifier.name_or_path
+    assert verifier is not None
+    weights = _fake_verifier()
+    del weights["model.norm.weight"]
+    save_file(weights, f"{verifier}/model.safetensors")
+
+    config = cast("DFlashSpeculatorConfig", base.config)
+    config.speculators_config.verifier = VerifierConfig.from_pretrained(verifier)
+    draft = tmp_path / "draft"
+    DFlashDraftModel(config).save_pretrained(draft)
+    saved = json.loads((draft / "config.json").read_text())
+    assert saved["transformer_layer_config"]["aux_hidden_state"] == "hc_mix"
+
+    model = cast("DFlashDraftModel", DFlashDraftModel.from_pretrained(draft))
+    assert isinstance(model.verifier_norm, nn.Identity)
+    hidden = torch.randn(1, 8, 16)
+    pos = torch.arange(4)
+    torch.testing.assert_close(
+        model._build_targets(hidden, pos),
+        torch.nn.functional.linear(hidden[:, pos], weights["lm_head.weight"]),
+    )
