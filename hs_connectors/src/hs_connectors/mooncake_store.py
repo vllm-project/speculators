@@ -336,15 +336,23 @@ class MooncakeHiddenStatesStore:
         handle = transfer_manifest["handle"]
         tensor_specs = transfer_manifest["tensors"]
         expected_payload_size = transfer_manifest["metadata"]["total_aligned_bytes"]
-        staging_tensor = self._read_from_store(handle, expected_payload_size)
+        staging_tensor, lease = self._read_from_store(handle, expected_payload_size)
 
-        return {
-            name: self._extract_tensor(handle, name, staging_tensor, spec)
-            for name, spec in tensor_specs.items()
-        }
+        try:
+            return {
+                name: self._extract_tensor(
+                    handle, name, staging_tensor, spec, device=device
+                )
+                for name, spec in tensor_specs.items()
+            }
+        finally:
+            lease.release()
 
     def _read_from_store(self, key, expected_payload_size: int = 0):
-        """Read one raw Mooncake object into the registered get buffer."""
+        """Read one raw Mooncake object into a staging lease via ``get_into``.
+
+        Returns ``(tensor, lease)``; the view is invalid after ``lease.release()``.
+        """
         store = self._require_store()
         size = store.get_size(key)
         if not isinstance(size, int) or size < 0:
@@ -357,21 +365,63 @@ class MooncakeHiddenStatesStore:
                 f"size {expected_payload_size}"
             )
 
-        staging = self._staging_buffer("get", size)
-        received = store.get_into(key, staging.data_ptr(), size)
-        if received != size:
-            raise MooncakeIntegrityError(
-                f"Mooncake get_into for key={key} returned {received}, "
-                f"expected {size} bytes"
-            )
+        # Zero-copy lease (2026-11-17, reg4 probe verification): get_buffer returns an object handle in the engine
+        # pre-registered memory; zero heap allocation throughout; register_buffer consistently returns -600 for
+        # foreign memory, so this is the only zero-copy path. The handle is only a descriptor and needs no
+        # lifetime retention; fall back to the BufferPool staging path when it is None or size mismatches.
+        if os.environ.get("MOONCAKE_ZERO_COPY_GET", "0") == "1":
+            get_buffer = getattr(store, "get_buffer", None)
+            if get_buffer is not None:
+                try:
+                    handle = get_buffer(key)
+                except Exception:
+                    handle = None
+                if handle is not None:
+                    _ptr = handle.ptr() if callable(handle.ptr) else handle.ptr
+                    _n = handle.size() if callable(handle.size) else handle.size
+                    if isinstance(_ptr, int) and _ptr != 0 and _n == size:
+                        _dbg = os.environ.get("TRAIN_PHASE_RSS_LOG") == "1"
+                        if _dbg:
+                            logger.info(
+                                "[PHASE] mooncake_get_zero key=%s len=%d ptr=%#x rss=%.2fG pid=%d tid=%d",
+                                key, _n, _ptr, _host_rss_gib(), os.getpid(), threading.get_ident(),
+                            )
+                        view = torch.frombuffer(
+                            (ctypes.c_ubyte * _n).from_address(_ptr),
+                            dtype=torch.uint8,
+                        )
 
-        return staging[:size]
+                        class _NoopLease:
+                            """The engine buffer lifetime is managed by the key; no explicit release needed."""
+
+                            ptr = _ptr
+
+                            def release(self) -> None:
+                                pass
+
+                        return view, _NoopLease()
+
+        lease = self._staging_pool().acquire(size)
+        try:
+            received = store.get_into(key, lease.ptr, size)
+            if received != size:
+                raise MooncakeIntegrityError(
+                    f"Mooncake get_into for key={key} returned {received}, "
+                    f"expected {size} bytes"
+                )
+            return _lease_tensor(lease, size), lease
+        except BaseException:
+            lease.release()
+            raise
 
     def _process_error(self, error_handle, transfer_manifest: dict[str, Any]):
         """Read a producer error marker and raise it as an integrity error."""
-        obj = self._read_from_store(error_handle)
+        obj, lease = self._read_from_store(error_handle)
+        try:
+            raw = obj.numpy().tobytes()
+        finally:
+            lease.release()
 
-        raw = obj.numpy().tobytes()
         try:
             error_dict = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -412,7 +462,54 @@ class MooncakeHiddenStatesStore:
                 f"offset={offset}, nbytes={nbytes}, expected_nbytes={expected}, "
                 f"object={obj.numel()} bytes"
             )
-        return obj[offset : offset + nbytes].view(dtype).view(shape).clone()
+        view = obj[offset : offset + nbytes].view(dtype).view(shape)
+
+        # Direct H2D (2026-11-19): large tensors are DMA'd from engine-registered memory straight to the NPU,
+        # with zero CPU heap allocation. Synchronous H2D ensures the engine buffer is fully consumed before
+        # the next get. Note: do not use .to(device) - the frombuffer view points into Mooncake registered
+        # memory, and .to() makes the NPU allocator try to free a pointer it did not allocate (invalid device
+        # pointer crash, NPUCachingAllocator.cpp:3401). Use empty+copy_ instead.
+        if device is not None and nbytes >= 256 * 1024 * 1024:
+            npu_t = torch.empty(shape, dtype=dtype, device=device)
+            npu_t.copy_(view)
+            return npu_t
+
+        # A2: large tensors (>=256MB) are written into pre-allocated slots; small tensors still use clone
+        if (
+            os.environ.get("MOONCAKE_TENSOR_POOL", "0") == "1"
+            and nbytes >= 256 * 1024 * 1024
+        ):
+            # Lazy self-healing: constructors such as pickle/__new__ bypass __init__ (learned from an
+            # AttributeError in the torch loader restore path on 2026-11-20)
+            if not hasattr(self, "_tensor_pool"):
+                self._tensor_pool = {}
+            if not hasattr(self, "_pool_cursor"):
+                self._pool_cursor = {}
+            if not hasattr(self, "_pool_lock"):
+                self._pool_lock = threading.Lock()
+            n_slots = int(os.environ.get("MOONCAKE_POOL_SLOTS", "4"))
+            with self._pool_lock:
+                slots = self._tensor_pool.setdefault(name, [])
+                cur = self._pool_cursor.get(name, 0)
+                self._pool_cursor[name] = cur + 1
+                idx = cur % n_slots
+                prealloc = (
+                    os.environ.get("MOONCAKE_POOL_PREALLOC", "0") == "1"
+                )
+                max_bytes = int(
+                    os.environ.get("MOONCAKE_POOL_MAX_BYTES", str(8 << 30))
+                )
+                while len(slots) <= idx:
+                    slots.append(torch.empty(0, dtype=torch.uint8))
+                slot = slots[idx]
+                if slot.numel() < nbytes:
+                    alloc_size = max(max_bytes, nbytes) if prealloc else nbytes
+                    slot = torch.empty(alloc_size, dtype=torch.uint8)
+                    slots[idx] = slot
+                out = slot[:nbytes].view(dtype).view(shape)
+            out.copy_(view)
+            return out
+        return view.clone()
 
     def _wait_for(
         self,

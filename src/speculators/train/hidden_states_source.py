@@ -11,6 +11,7 @@ import openai
 import torch
 
 from hs_connectors import HiddenStatesTransfer
+from hs_connectors.device import ensure_thread_context
 from speculators.data_generation.offline import check_hidden_states
 from speculators.data_generation.vllm_client import (
     DEFAULT_MAX_RETRIES,
@@ -150,19 +151,58 @@ class VllmHiddenStatesSource:
         if self._runner is None:
             self._runner = asyncio.Runner()
         if self._transfer_executor is None:
+            _device_index = None
+            try:
+                if torch.accelerator.is_available():
+                    _device_index = torch.accelerator.current_device_index()
+            except Exception:
+                pass
             self._transfer_executor = ThreadPoolExecutor(
                 max_workers=self.max_transfer_workers,
                 thread_name_prefix="speculators-hidden-state-transfer",
+                initializer=lambda: ensure_thread_context(_device_index),
             )
         self._is_setup = True
 
-    def _load_generated(
+    def setup(self) -> None:
+        """Public setup so non-DataLoader consumers can prime the client."""
+        self._setup()
+
+    async def generate(
+        self,
+        record: DatasetRecord,
+        extra_headers: dict[str, str] | None = None,
+    ) -> GenerationReceipt:
+        """Send one request and return its receipt without fetching the payload.
+
+        Used by the streaming loader, which decouples request submission from
+        batch assembly; ``load_generated`` completes the round trip.
+        """
+        self._setup()
+        assert self.client is not None
+        handle, transfer_params = await generate_hidden_states_async(
+            self.client,
+            self.model,
+            build_client_item(record),
+            timeout=self.request_timeout,
+            max_retries=self.max_retries,
+            extra_headers=extra_headers,
+        )
+        return GenerationReceipt(handle, transfer_params)
+
+    def load_generated(
         self,
         record: DatasetRecord,
         receipt: GenerationReceipt,
     ) -> dict[str, torch.Tensor]:
         try:
-            loaded_hs = self.transfer.get_generated(receipt.transfer_params)
+            # Direct H2D (2026-11-19): with MOONCAKE_H2D_DIRECT=1, large tensors are DMA'd directly to the NPU
+            # from engine-registered memory, with zero CPU heap allocation.
+            _h2d = os.environ.get("MOONCAKE_H2D_DIRECT", "0") == "1"
+            _device = f"npu:{os.environ.get('LOCAL_RANK', '0')}" if _h2d else None
+            loaded_hs = self.transfer.get_generated(
+                receipt.transfer_params, device=_device
+            )
             if loaded_hs is None:
                 raise ValueError(
                     f"Failed to load hidden states for handle {receipt.handle}"
