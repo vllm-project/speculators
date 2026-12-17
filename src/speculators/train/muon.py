@@ -1,11 +1,11 @@
 """``torch.optim.Muon`` whose Newton-Schulz Gram products skip the mirrored half.
 
 ``A = X @ X.T`` and ``B = b * A + c * A @ A`` are symmetric, so only the upper
-block-triangle is computed and mirrored, and the momentum blend and the weight
-update each run as one Triton kernel rather than several full-tensor passes. Both
-stay bitwise equal to ``torch.optim.Muon``. Matrices too small or unaligned for
-the split, DTensors, and CUDA builds without Triton take ``torch.optim._muon``'s
-reference path.
+block-triangle is computed and mirrored. On CUDA, the momentum blend and weight
+update each run as one Triton kernel rather than several full-tensor passes,
+staying bitwise equal to ``torch.optim.Muon`` for ``momentum > 0.5``. Matrices
+too small or unaligned, DTensors, and CUDA builds without Triton fall back to
+``torch.optim._muon``'s reference path.
 """
 
 # ruff: noqa: N803
@@ -44,6 +44,9 @@ _APPLY_TILE = 64
 # Below this many elements a step is launch-bound: Triton's host-side launcher
 # costs more than the four ATen kernels it replaces, so fusing loses time.
 _MIN_FUSED_NUMEL = 4 * 1024 * 1024
+# PyTorch's lerp switches direction at weight == 0.5; the fused momentum kernel
+# implements the ``1 - momentum < 0.5`` branch, so gate on ``momentum > 0.5``.
+_MIN_FUSED_MOMENTUM = 0.5
 
 # Row blocks per Gram product. Four is the measured optimum on H100 for a
 # [4096, 12288] update; eight loses to the narrower trailing GEMMs.
@@ -231,11 +234,13 @@ if HAS_TRITON:
         )
 
 
-def _fusable(param: Tensor, grad: Tensor, buf: Tensor) -> bool:
+def _fusable(param: Tensor, grad: Tensor, buf: Tensor, momentum: float) -> bool:
+    """Whether the tensors and momentum qualify for the fused Triton passes."""
     return (
         HAS_TRITON
         and param.is_cuda
-        and param.numel() >= _MIN_FUSED_NUMEL
+        and momentum > _MIN_FUSED_MOMENTUM
+        and param.numel() >= max(1, _MIN_FUSED_NUMEL)
         and not isinstance(param, DTensor)
         and param.dtype == grad.dtype == buf.dtype == torch.float32
         and param.is_contiguous()
@@ -267,6 +272,7 @@ def _momentum_update(
 def _apply_update(
     param: Tensor, update: Tensor, decay: float, step_size: float
 ) -> None:
+    """Apply decoupled weight decay and update in one 2D-tiled pass."""
     rows, cols = param.shape
     grid = (triton.cdiv(rows, _APPLY_TILE), triton.cdiv(cols, _APPLY_TILE))
     _apply_update_kernel[grid](
@@ -299,7 +305,7 @@ def _step_group(
     for param, grad, buf in zip(params, grads, momentum_bufs, strict=True):
         if grad.ndim != _MATRIX_NDIM:
             raise ValueError("Param gradient must be a 2D matrix")
-        fused = _fusable(param, grad, buf)
+        fused = _fusable(param, grad, buf, momentum)
         if fused:
             update = _momentum_update(grad, buf, momentum, nesterov)
         else:
