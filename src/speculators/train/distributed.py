@@ -128,6 +128,15 @@ def _init_sp_process_groups(rank: int, world_size: int, sp_size: int) -> None:
     _dp_rank = rank // sp_size
 
 
+def init_sequence_parallel_groups(sp_size: int) -> tuple[ProcessGroup | None, int, int]:
+    """Reuse the SP/DP layout after a backend-specific process group is initialized."""
+    rank, world_size = dist.get_rank(), dist.get_world_size()
+    if sp_size == 1:
+        return None, rank, world_size
+    _init_sp_process_groups(rank, world_size, sp_size)
+    return _sp_group, _dp_rank, _dp_size
+
+
 def maybe_setup_distributed(sp_size: int = 1) -> None:
     """Set up distributed training if launched with ``torchrun``.
 
