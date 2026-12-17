@@ -26,7 +26,7 @@ The first speedup number from a new implementation belongs here as a smoke test.
 
 ## What we have learned
 
-No entries yet.
+- [SoloSpec-style top-k carry for DFlash](dflash-solospec-carry-from-scratch-tomasruizt.md): Qwen3-4B b16 drafters trained from scratch with the verifier's top-8 carry beat a control trained without it by +0.015 to +0.057 AL (0.5 to 1.9%) in all 8 comparisons (2 seeds, 2 checkpoints, thinking on and off), not yet confirmed by a fixed-stream replay. With a CE plus TV loss the gain disappears. Fine-tuning the published z-lab drafter with carry gave no gain. The carry must come from simulated rejected rounds, since a teacher-forced carry leaks the loss targets.
 
 ## Keep "runs", "correct" and "fast" apart
 
