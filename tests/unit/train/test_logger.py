@@ -262,5 +262,212 @@ def test_profiler_measures_complete_accumulation_windows(monkeypatch):
         assert profile["bwd_ms"] == pytest.approx(12_000)
         assert profile["clip_ms"] == pytest.approx(4_000)
         assert profile["opt_ms"] == pytest.approx(5_000)
+        assert profile["inter_step_ms"] == pytest.approx(0.0)
         assert profile["step_ms"] == pytest.approx(33_000)
         assert profile["tokens_per_s"] == pytest.approx(tokens / 33)
+
+
+def test_step_timer_includes_inter_step_work_in_step_ms(monkeypatch):
+    """Work between step i's ``opt`` and step i+1's ``start`` must be counted.
+
+    Guards against loop-header prefetchers or post-``opt`` overhead hiding
+    outside ``start .. opt`` and deflating ``profile/step_ms``.
+    """
+    elapsed = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor(0.25))
+
+        def forward(self, document_ids, error_records):
+            advance(0.1)
+            loss = self.weight.square()
+
+            def _bwd_hook(gradient):
+                advance(0.2)
+                return gradient
+
+            loss.register_hook(_bwd_hook)
+            return None, loss, {}
+
+    class Loader:
+        batch_sampler = None
+
+        def __len__(self):
+            return 3
+
+        def __iter__(self):
+            for _ in range(3):
+                advance(0.05)
+                yield {
+                    "document_ids": torch.tensor([0, 0, 0, 0]),
+                    "error_records": 0,
+                }
+
+    monkeypatch.setattr(trainer_module.time, "perf_counter", lambda: elapsed)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda *a: advance(0.02))
+    logged = []
+    monkeypatch.setattr(
+        trainer_module.metric_logger, "info", lambda record, **kw: logged.append(record)
+    )
+
+    trainer = Trainer.__new__(Trainer)
+    trainer.model = cast("SpeculatorModel", Model())
+    trainer.config = TrainerConfig(
+        lr=0.01,
+        num_epochs=1,
+        save_path="unused",
+        gradient_accumulation_steps=1,
+        log_freq=1,
+    )
+    trainer.train_loader = cast("DataLoader", Loader())
+    trainer.rank = 0
+    trainer.local_rank = "cpu"  # type: ignore[assignment]
+    trainer.device_type = "cpu"
+    trainer.is_distributed = False
+    trainer.global_step = 0
+    trainer.optimizers = [torch.optim.SGD(trainer.model.parameters(), lr=0.01)]
+    trainer.schedulers = []
+    optimizer_step = trainer._optimizers_step
+
+    def _timed_optimizer_step() -> None:
+        advance(0.13)
+        optimizer_step()
+
+    monkeypatch.setattr(trainer, "_optimizers_step", _timed_optimizer_step)
+
+    # Simulate 0.9s of inter-step work after ``opt`` (e.g. loop-header prefetch
+    # or slow logging/callback).
+    trainer.train_epoch(0, step_callback=lambda: advance(0.9))
+
+    assert len(logged) == 3
+    # Step 0 has no preceding ``opt`` boundary: 0.05 + 0.1 + 0.2 + 0.02 + 0.13 = 0.5s.
+    assert logged[0]["profile"]["inter_step_ms"] == pytest.approx(0.0)
+    assert logged[0]["profile"]["step_ms"] == pytest.approx(500.0)
+    # Steps 1 and 2 include the 0.9s inter-step gap from the previous step.
+    for record in logged[1:]:
+        profile = record["profile"]
+        assert profile["inter_step_ms"] == pytest.approx(900.0)
+        assert profile["step_ms"] == pytest.approx(1_400.0)
+        assert profile["tokens_per_s"] == pytest.approx(4 / 1.4)
+
+
+def test_step_timer_does_not_bridge_across_unprofiled_steps(monkeypatch):
+    """With ``log_freq > 1``, skipped steps must not inflate the next profile."""
+    now = 0.0
+    monkeypatch.setattr(trainer_module.time, "perf_counter", lambda: now)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+
+    timer = trainer_module._StepTimer()
+
+    def run_profiled_step(duration: float) -> dict:
+        nonlocal now
+        timer.reset(True)
+        timer.mark("start")
+        timer.mark("fetch_start")
+        timer.mark("queue")
+        timer.mark("pre_h2d")
+        timer.mark("fetch")
+        timer.mark("fwd")
+        now += duration
+        timer.mark("backward")
+        timer.add_microbatch(torch.tensor([0, 0]))
+        timer.mark("pre_clip")
+        timer.mark("bwd")
+        timer.mark("opt")
+        profile = timer.profile()
+        assert profile is not None
+        return profile
+
+    first = run_profiled_step(0.1)
+    assert first["inter_step_ms"] == pytest.approx(0.0)
+    assert first["step_ms"] == pytest.approx(100.0)
+    # Calling profile() twice on the same step is idempotent.
+    assert timer.profile() == first
+
+    # Simulate an unprofiled step (log_freq > 1) that consumes 5 seconds.
+    timer.reset(False)
+    now += 5.0
+
+    resumed = run_profiled_step(0.1)
+    assert resumed["inter_step_ms"] == pytest.approx(0.0)
+    assert resumed["step_ms"] == pytest.approx(100.0)
+
+
+def test_step_timer_clears_boundary_after_mid_epoch_checkpoint(monkeypatch):
+    """Mid-epoch checkpoint I/O must not inflate the following step's timing."""
+    elapsed = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor(0.25))
+
+        def forward(self, document_ids, error_records):
+            advance(0.1)
+            return None, self.weight.square(), {}
+
+    class Loader:
+        batch_sampler = None
+
+        def __len__(self):
+            return 4
+
+        def __iter__(self):
+            for _ in range(4):
+                yield {"document_ids": torch.tensor([0, 0]), "error_records": 0}
+
+    monkeypatch.setattr(trainer_module.time, "perf_counter", lambda: elapsed)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    logged = []
+    monkeypatch.setattr(
+        trainer_module.metric_logger, "info", lambda record, **kw: logged.append(record)
+    )
+
+    trainer = Trainer.__new__(Trainer)
+    trainer.model = cast("SpeculatorModel", Model())
+    trainer.config = TrainerConfig(
+        lr=0.01,
+        num_epochs=1,
+        save_path="unused",
+        gradient_accumulation_steps=1,
+        checkpoint_freq=0.25,
+        save_best=False,
+        log_freq=1,
+    )
+    trainer.train_loader = cast("DataLoader", Loader())
+    trainer.rank = 0
+    trainer.local_rank = "cpu"  # type: ignore[assignment]
+    trainer.device_type = "cpu"
+    trainer.is_distributed = False
+    trainer.global_step = 0
+    trainer.optimizers = [torch.optim.SGD(trainer.model.parameters(), lr=0.01)]
+    trainer.schedulers = []
+    saved_steps = []
+
+    def fake_save_checkpoint(epoch, local_step=None):
+        saved_steps.append(local_step)
+        advance(50.0)
+
+    monkeypatch.setattr(trainer, "maybe_save_checkpoint", fake_save_checkpoint)
+
+    trainer.train_epoch(0)
+
+    assert saved_steps == [1, 2, 3]
+    assert len(logged) == 4
+    for record in logged:
+        assert record["profile"]["inter_step_ms"] == pytest.approx(0.0)
+        assert record["profile"]["step_ms"] == pytest.approx(100.0)
