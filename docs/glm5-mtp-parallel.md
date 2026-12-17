@@ -46,3 +46,29 @@ from a DCP restart checkpoint.
 The CPU test compares uneven layout exchange and its gradient with a dense
 reference. The Ascend command requires an independent run to verify the
 vendor model, HCCL and native checkpoint path.
+
+## Expert parallelism
+
+On this branch the same entry point also accepts `--expert-parallel-size 2`
+or `4` with `--context-parallel-size 1`. For that configuration omit
+`--cp-share-dir`. Use a world size divisible by EP and an
+`--expert-group-size` that divides the number of experts per owner.
+
+Each EP rank supplies its own data pack. The EP group routes top-k token
+vectors to the owning experts and returns their weighted contributions to the
+source ranks. FSDP shards each expert group over replicas of that owner.
+Router, attention, normalization and shared experts use world-wide FSDP.
+The update compensates for replica-only gradient averaging before computing
+the global clipping norm.
+
+Resume uses the same EP size and checkpoint parameter layout. Native export
+uses one replica of each owner, verifies expert coverage and writes the
+Safetensors index after all shards are present. Use a new export directory for
+each export. Expert parallelism can be selected separately from context
+parallelism. The entry point rejects CP>1 together with EP>1.
+
+CPU tests cover EP2 and EP4 with ordinary routes, one empty source rank and
+concentration on one expert owner, each with and without recomputation.
+They compare outputs, token/router/expert gradients and one AdamW update.
+The CPU reference models FSDP's expert replica average. HCCL, full native
+models, and EP checkpoint/export execution need Ascend validation.
