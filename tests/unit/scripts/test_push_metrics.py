@@ -133,3 +133,20 @@ def test_push_dir(fake_repo, tmp_path: Path):
     result = json.loads((verify / "batch.json").read_text())
     assert len(result) == 4
     assert [r["idx"] for r in result] == [0, 1, 2, 3]
+
+
+def test_remote_url_strips_trailing_newline_from_token(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("SPECULATORS_METRICS_TOKEN", "secret-token\n")
+    mod = _load_module()
+
+    remote_url = mod._remote_url(
+        Path(),
+        "https://github.com/orestis-z/speculators-metrics.git",
+    )
+
+    assert remote_url == (
+        "https://x-access-token:secret-token@github.com/orestis-z/"
+        "speculators-metrics.git"
+    )
