@@ -7,6 +7,8 @@ import sys
 import warnings
 from pathlib import Path
 
+import torch
+
 from speculators.data_generation.preprocessing import get_tokenizer, load_processor
 from speculators.provenance import atomic_write, find_repo_root, git_diff, git_sha
 
@@ -78,6 +80,68 @@ def resolve_mask_token_id(
         "no mask_token, no <|MASK|> token could be added (no unused embedding slots, "
         "or the tokenizer can't add tokens), and no pad/eos/unk fallback tokens."
     )
+
+
+_MASK_TOKEN_MIN_REFERENCE_RATIO = 1e-2
+_EMBEDDING_WEIGHT_NDIM = 2
+
+
+def warn_if_mask_token_embedding_is_dead(
+    embedding_weight: torch.Tensor,
+    mask_token_id: int,
+    *,
+    sample_size: int = 1024,
+) -> bool:
+    """Warn when a mask token's embedding row is near-zero relative to live rows.
+
+    The resolver only sees tokenizer/vocab metadata, so an unused vocabulary slot
+    can look valid while its embedding row was never trained. This check samples
+    embedding rows and compares the mask row norm against their median.
+    """
+    if embedding_weight.ndim != _EMBEDDING_WEIGHT_NDIM:
+        raise ValueError(
+            f"embedding_weight must be 2-D, got {tuple(embedding_weight.shape)}"
+        )
+    if not 0 <= mask_token_id < embedding_weight.shape[0]:
+        raise ValueError(
+            "mask_token_id must be within the embedding vocabulary: "
+            f"got {mask_token_id}, expected 0 <= id < {embedding_weight.shape[0]}"
+        )
+    if embedding_weight.device.type == "meta":
+        return False
+
+    with torch.no_grad():
+        weight = embedding_weight.detach()
+        mask_norm = weight[mask_token_id].float().norm()
+        num_rows = weight.shape[0]
+        sample_rows = min(num_rows, max(sample_size, 1))
+        indices = (
+            torch.linspace(
+                0,
+                num_rows - 1,
+                steps=sample_rows,
+                device=weight.device,
+            )
+            .long()
+            .unique()
+        )
+        reference_norm = weight[indices].float().norm(dim=1).median()
+
+    if reference_norm <= 0 or not torch.isfinite(reference_norm):
+        return False
+    ratio = float(mask_norm / reference_norm)
+    if ratio < _MASK_TOKEN_MIN_REFERENCE_RATIO:
+        logger.warning(
+            "mask_token_id=%d has embedding norm %.6g, only %.4g%% of the "
+            "sampled median %.6g. This row may be untrained; pass "
+            "--mask-token-id with a live token id or initialize the row.",
+            mask_token_id,
+            float(mask_norm),
+            ratio * 100,
+            float(reference_norm),
+        )
+        return True
+    return False
 
 
 def normalize_counted_metrics(
