@@ -456,6 +456,7 @@ def test_trainer_config_follows_training_flags_and_pins_the_run():
         "gradient_checkpointing": True,
         "gradient_accumulation_steps": 4,
         "optimizer_implementation": "eager",
+        "max_grad_norm": 0.5,
     }
     pinned = {
         "num_epochs": 1,
@@ -469,6 +470,7 @@ def test_trainer_config_follows_training_flags_and_pins_the_run():
     cfg = _train_config(
         *("--fsdp-replicate-frozen", "--gradient-checkpointing"),
         *("--gradient-accumulation-steps", "4", "--optimizer-implementation", "eager"),
+        *("--max-grad-norm", "0.5"),
         *("--epochs", "3", "--max-steps", "7", "--save-path", "elsewhere"),
         *("--checkpoint-freq", "0.1", "--scheduler-type", "cosine", "--log-freq", "10"),
     )

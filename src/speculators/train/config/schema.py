@@ -379,6 +379,12 @@ class OptimizerArgs(_Group):
         description="Weight decay for the AdamW optimizer (and the AdamW group in muon "
         "mode).",
     )
+    max_grad_norm: float = Field(
+        default=1.0,
+        gt=0,
+        description="Clip the total gradient norm to this value before each optimizer "
+        "step. Pass inf to disable clipping.",
+    )
     muon_lr: float | None = Field(
         default=None,
         description="LR for the Muon (2D weights) group. Only used with --optimizer "

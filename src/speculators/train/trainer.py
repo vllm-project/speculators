@@ -220,6 +220,7 @@ class TrainerConfig(NamedTuple):
     optimizer: Literal["adamw", "muon"] = "adamw"
     optimizer_implementation: Literal["fused", "eager"] = "fused"
     weight_decay: float = 0.01
+    max_grad_norm: float = 1.0
     muon_lr: float = 0.02
     muon_momentum: float = 0.95
     muon_weight_decay: float = 0.1
@@ -801,7 +802,9 @@ class Trainer:
                 continue
 
             timer.mark("pre_clip")
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), self.config.max_grad_norm
+            )
             timer.mark("bwd")
             self._optimizers_step()
             current_lrs = {

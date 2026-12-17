@@ -145,6 +145,8 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--weight-decay`** (float, default: `0.01`) Weight decay for the AdamW optimizer (and the AdamW group in muon mode).
 
+- **`--max-grad-norm`** (float, default: `1.0`) Clip the total gradient norm to this value before each optimizer step. Must be > 0; pass `inf` to disable clipping.
+
 - **`--muon-lr`** (float, default: `lr`) Learning rate for the Muon (2D weights) group. Only used with `--optimizer muon`. Defaults to the `--lr` value.
 
 - **`--muon-momentum`** (float, default: `0.95`) Momentum for the Muon optimizer. Only used with `--optimizer muon`.
