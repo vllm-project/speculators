@@ -11,6 +11,7 @@ before saving.
 """
 
 from pathlib import Path
+from typing import ClassVar
 
 import torch
 from loguru import logger
@@ -23,9 +24,10 @@ from speculators.convert.utils import (
     load_checkpoint_weights,
 )
 from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
+from speculators.models.dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 
-__all__ = ["DFlashConverter"]
+__all__ = ["DFlash2Converter", "DFlashConverter"]
 
 # config.json keys that are not part of the draft transformer (Qwen3) config
 _NON_TRANSFORMER_KEYS = frozenset(
@@ -52,6 +54,11 @@ class DFlashConverter:
     Copies the draft transformer body as-is and fills the embedding, LM head, and
     verifier norm from the verifier model so the saved checkpoint is self-contained.
     """
+
+    algorithm: ClassVar[str] = "dflash"
+    config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig
+    model_class: ClassVar[type[DFlashDraftModel]] = DFlashDraftModel
+    dflash_config_fields: ClassVar[tuple[str, ...]] = ()
 
     def convert(
         self,
@@ -130,7 +137,7 @@ class DFlashConverter:
             ]
 
         speculators_config = SpeculatorsConfig(
-            algorithm="dflash",
+            algorithm=self.algorithm,
             proposal_methods=[
                 GreedyTokenProposalConfig(
                     speculative_tokens=block_size - 1,
@@ -143,13 +150,14 @@ class DFlashConverter:
             ),
         )
 
-        return DFlashSpeculatorConfig(
+        return self.config_class(
             transformer_layer_config=transformer_config,  # type: ignore[arg-type]
             draft_vocab_size=transformer_config["vocab_size"],
             block_size=block_size,
             aux_hidden_state_layer_ids=aux_hidden_state_layer_ids,
             mask_token_id=dflash.get("mask_token_id"),
             speculators_config=speculators_config,
+            **{field: dflash[field] for field in self.dflash_config_fields},
         )
 
     def _remap_weights(
@@ -219,7 +227,7 @@ class DFlashConverter:
         weights: dict[str, torch.Tensor],
         output_path: str | Path,
     ) -> Path:
-        model = DFlashDraftModel(config=config)
+        model = self.model_class(config=config)
 
         body = {k: v for k, v in weights.items() if k not in ("t2d", "d2t")}
         body = self._remap_weights(body, config, model)
@@ -229,7 +237,7 @@ class DFlashConverter:
         if unexpected:
             raise ValueError(
                 "Unexpected keys in checkpoint -- the structure does not match "
-                f"DFlashDraftModel. Unexpected keys: {unexpected}"
+                f"{self.model_class.__name__}. Unexpected keys: {unexpected}"
             )
         critical_missing = [k for k in missing if k not in _VERIFIER_FILLED_KEYS]
         if critical_missing:
@@ -247,7 +255,7 @@ class DFlashConverter:
     def _validate(self, output_path: Path) -> None:
         logger.info("Validating converted DFlash checkpoint...")
         try:
-            model = DFlashDraftModel.from_pretrained(str(output_path))
+            model = self.model_class.from_pretrained(str(output_path))
         except (OSError, ValueError, RuntimeError) as exc:
             logger.error(f"Validation failed: {exc}")
             raise
@@ -255,3 +263,21 @@ class DFlashConverter:
             if torch.isnan(model.state_dict()[name]).any():
                 raise ValueError(f"Converted checkpoint has NaN in {name}")
         logger.success("Validation succeeded")
+
+
+class DFlash2Converter(DFlashConverter):
+    """Convert an external DFlash2 checkpoint (e.g. ``incoai/*-DFlash2``).
+
+    Same format as DFlash plus the convolution and candidate selector settings in
+    ``dflash_config``.
+    """
+
+    algorithm: ClassVar[str] = "dflash2"
+    config_class: ClassVar[type[DFlash2SpeculatorConfig]] = DFlash2SpeculatorConfig
+    model_class: ClassVar[type[DFlash2DraftModel]] = DFlash2DraftModel
+    dflash_config_fields: ClassVar[tuple[str, ...]] = (
+        "conv_kernel_size",
+        "conv_group_size",
+        "selector_rank",
+        "selector_top_k",
+    )
