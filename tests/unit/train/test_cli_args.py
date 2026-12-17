@@ -88,7 +88,6 @@ def test_dspark_default_uses_kl(monkeypatch):
     train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
     assert "kl_div" in train_kw["loss_config"]
     assert train_kw["loss_config"]["kl_div"][0] is losses.kl_div_loss
-    assert train_kw["tv_loss_fn"] is losses.tv_loss
     assert "kl_div" in val_kw["loss_config"]
     assert train_kw["confidence_head_alpha"] == 1.0
     assert val_kw["confidence_head_alpha"] == 1.0
@@ -98,8 +97,6 @@ def test_dspark_explicit_eager(monkeypatch):
     args = _parse(monkeypatch, ["--loss-implementation", "eager"])
     train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
     assert train_kw["loss_config"]["kl_div"][0] is eager.kl_div_loss
-    assert train_kw["tv_loss_fn"] is eager.tv_loss
-    assert val_kw["tv_loss_fn"] is eager.tv_loss
 
 
 def test_dspark_compound_loss(monkeypatch):
@@ -157,6 +154,65 @@ def test_dflash_defaults_norm_output_false(monkeypatch):
     assert args.norm_output is False
 
 
+def test_dspark_accepts_dense_mla_draft_arch(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        ["--speculator-type", "dspark", "--draft-arch", "dense_mla"],
+    )
+    assert args.draft_arch == "dense_mla"
+
+
+def test_dflash_accepts_dense_mla_draft_arch(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        ["--speculator-type", "dflash", "--draft-arch", "dense_mla"],
+    )
+    assert args.draft_arch == "dense_mla"
+
+
+def test_eagle3_rejects_dense_mla_draft_arch(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(monkeypatch, ["--draft-arch", "dense_mla"])
+
+
+def test_q_lora_rank_requires_dense_mla(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(
+            monkeypatch,
+            ["--speculator-type", "dflash", "--q-lora-rank", "32"],
+        )
+
+
+def test_q_lora_rank_accepted_with_dense_mla(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        [
+            "--speculator-type",
+            "dflash",
+            "--draft-arch",
+            "dense_mla",
+            "--q-lora-rank",
+            "32",
+        ],
+    )
+    assert args.q_lora_rank == 32
+    assert args.draft_arch == "dense_mla"
+
+
+def test_q_lora_rank_rejects_negative(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(
+            monkeypatch,
+            [
+                "--speculator-type",
+                "dflash",
+                "--draft-arch",
+                "dense_mla",
+                "--q-lora-rank=-1",
+            ],
+        )
+
+
 # ---------------------------------------------------------------------------
 # Per-speculator-type defaults for num_layers, per_position_loss_weight, loss_fn
 # (best-practices recipe from https://github.com/vllm-project/speculators/issues/979)
@@ -176,17 +232,6 @@ def test_dflash_defaults_per_position_loss_weight_to_dpace(monkeypatch):
 def test_dflash_defaults_loss_fn_to_ce(monkeypatch):
     args = _parse(monkeypatch, ["--speculator-type", "dflash"])
     assert args.loss_fn == "ce"
-
-
-def test_dflash_defaults_block_size_to_16(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "dflash"])
-    assert args.block_size == 16
-
-
-def test_dspark_defaults_block_size_to_8(monkeypatch):
-    # block_size is shared with dspark, which never had block_size=16 validated.
-    args = _parse(monkeypatch, ["--speculator-type", "dspark"])
-    assert args.block_size == 8
 
 
 def test_dflash_explicit_flags_override_new_defaults(monkeypatch):
@@ -216,7 +261,6 @@ def test_eagle3_num_layers_and_loss_defaults_unchanged(monkeypatch):
     assert args.num_layers == 1
     assert args.per_position_loss_weight == "fixed-exp-decay"
     assert args.loss_fn == "kl_div"
-    assert args.block_size == 8
 
 
 def test_no_norm_before_fc_flag(monkeypatch):
@@ -277,29 +321,32 @@ def test_unaligned_total_seq_len_allowed_elsewhere(monkeypatch, extra):
     assert args.total_seq_len == int(extra[1])
 
 
-def test_dflash_fused_linear_target_mode(monkeypatch):
+# ---------------------------------------------------------------------------
+# Gradient accumulation
+# ---------------------------------------------------------------------------
+
+
+def test_gradient_accumulation_steps_default(monkeypatch):
+    args = _parse(monkeypatch, [])
+    assert args.gradient_accumulation_steps == 1
+
+
+def test_gradient_accumulation_steps_explicit(monkeypatch):
+    args = _parse(monkeypatch, ["--gradient-accumulation-steps", "8"])
+    assert args.gradient_accumulation_steps == 8
+
+
+def test_gradient_accumulation_steps_rejects_zero(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(monkeypatch, ["--gradient-accumulation-steps", "0"])
+
+
+def test_dflash_fused_linear_options(monkeypatch):
     args = _parse(monkeypatch, ["--loss-implementation", "fused_linear"])
     train_kw, val_kw = DFlashDraftModel.get_trainer_kwargs(**vars(args))
     assert train_kw["fused_linear"]
-    assert train_kw["fused_linear_targets"] == "recompute"
-    assert val_kw["fused_linear_targets"] == "recompute"
-
-    args = _parse(
-        monkeypatch,
-        [
-            "--loss-implementation",
-            "fused_linear",
-            "--fused-linear-targets",
-            "materialize",
-        ],
-    )
+    assert val_kw["fused_linear"]
+    assert train_kw["fused_linear_grad_mode"] == "auto"
+    args = _parse(monkeypatch, ["--fused-linear-grad-mode", "recompute"])
     train_kw, _ = DFlashDraftModel.get_trainer_kwargs(**vars(args))
-    assert train_kw["fused_linear_targets"] == "materialize"
-    assert train_kw["fused_linear_logits"] == "input"
-
-    args = _parse(
-        monkeypatch,
-        ["--loss-implementation", "fused_linear", "--fused-linear-logits", "float32"],
-    )
-    train_kw, _ = DFlashDraftModel.get_trainer_kwargs(**vars(args))
-    assert train_kw["fused_linear_logits"] == "float32"
+    assert train_kw["fused_linear_grad_mode"] == "recompute"

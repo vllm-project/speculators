@@ -204,13 +204,20 @@ def test_golden_file_covers_every_case():
 
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_eager_fp32_matches_golden(name):
-    expected = json.loads(GOLDEN_PATH.read_text())["cases"][name]
+    golden = json.loads(GOLDEN_PATH.read_text())
+    expected = golden["cases"][name]
     actual = _fingerprint(CASES[name])
 
     def approx(value: float):
         return pytest.approx(value, rel=1e-4, abs=1e-6)
 
-    assert actual["loss"] == approx(expected["loss"])
+    # The historical fixture records per-token means and their gradients.
+    scale = (
+        1.0
+        if golden.get("loss_reduction") == "sum"
+        else expected["metrics"]["loss_total"] + 1e-5
+    )
+    assert actual["loss"] == approx(expected["loss"] * scale)
     # Expected keys only: a new metric must not break this test.
     assert expected["metrics"].keys() <= actual["metrics"].keys()
     for key, value in expected["metrics"].items():
@@ -218,7 +225,7 @@ def test_eager_fp32_matches_golden(name):
     assert actual["grads"].keys() == expected["grads"].keys()
     for grad_name, stats in expected["grads"].items():
         for stat, value in stats.items():
-            assert actual["grads"][grad_name][stat] == approx(value), (
+            assert actual["grads"][grad_name][stat] == approx(value * scale), (
                 f"{grad_name}.{stat}"
             )
 
@@ -244,24 +251,16 @@ def _assert_head_close(cfg, dtype, loss_tol, grad_tol, implementation="fused"):
 
 
 # fused_linear (no materialized draft logits) covers DFlash only.
-IMPLEMENTATIONS = [
-    "fused",
-    "fused_linear",
-    "fused_linear_fp32",
-    "fused_linear_materialize",
-]
+IMPLEMENTATIONS = ["fused", "fused_linear"]
 
 
 def _skip_unsupported(name: str, implementation: str) -> None:
-    if implementation.startswith("fused_linear") and CASES[name].model != "dflash":
+    if implementation == "fused_linear" and CASES[name].model != "dflash":
         pytest.skip("fused_linear supports DFlash only")
 
 
 @requires_cuda
-# fp32 inputs give fp32 logit tiles either way: fused_linear_fp32 adds nothing here.
-@pytest.mark.parametrize(
-    "implementation", [i for i in IMPLEMENTATIONS if i != "fused_linear_fp32"]
-)
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_fused_fp32_matches_eager_reference(name, implementation):
     _skip_unsupported(name, implementation)
@@ -281,7 +280,6 @@ def test_fused_fp32_matches_eager_reference(name, implementation):
 # GPUs or CUDA builds may need them widened. TV-based terms are the least
 # accurate: their gradient switches on dp <= tp, which bf16 logits flip near
 # ties, so the 0.1-0.4 bounds there only catch gross breakage, not precision.
-# Every implementation must stay below these.
 BF16_LOSS_RTOL = 2e-3
 # Relative L2 error ||g - g_ref|| / ||g_ref||: unlike the max error below, it
 # is not driven by a few outliers, so its bounds can be tighter.
@@ -343,7 +341,7 @@ def _bf16_fused_and_reference(
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_fused_bf16_error_vs_eager_reference(name, implementation):
-    """fused_linear (fp32 logits) must stay within today's measured bounds."""
+    """Every implementation must stay within today's measured bounds."""
     _skip_unsupported(name, implementation)
     loss, ref_loss, grads, ref_grads = _bf16_fused_and_reference(name, implementation)
     torch.testing.assert_close(loss, ref_loss, rtol=BF16_LOSS_RTOL, atol=0.0)
@@ -381,6 +379,7 @@ def test_regenerate_golden():
             "tests/unit/models/test_loss_head.py -k regenerate`"
         ),
         "torch_version": torch.__version__,
+        "loss_reduction": "sum",
         "cases": {name: _fingerprint(cfg) for name, cfg in sorted(CASES.items())},
     }
     GOLDEN_PATH.write_text(json.dumps(payload, indent=2) + "\n")

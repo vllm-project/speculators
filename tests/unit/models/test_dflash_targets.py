@@ -15,8 +15,8 @@ def _tiny_model(sample_from_anchor: bool) -> DFlashDraftModel:
         num_key_value_heads=1,
         head_dim=8,
         vocab_size=64,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    tl_config._attn_implementation = "eager"
     config = DFlashSpeculatorConfig(
         transformer_layer_config=tl_config,
         draft_vocab_size=64,
@@ -44,13 +44,17 @@ def test_targets_match_full_sequence_roll(sample_from_anchor, max_anchors):
     document_ids = torch.zeros(1, seq_len, dtype=torch.long)
 
     with torch.no_grad():
-        _, _, targets, _, anchored_block_indices = model._backbone_forward(
+        _, layout = model.prepare_backbone_inputs(
             hidden_states,
             input_ids,
             loss_mask,
-            verifier_last_hidden_states,
             document_ids,
             max_anchors=max_anchors,
+        )
+
+        anchored_block_indices = layout.block_positions
+        targets = model._build_targets(
+            verifier_last_hidden_states, anchored_block_indices
         )
 
         full_logits = model.verifier_lm_head(

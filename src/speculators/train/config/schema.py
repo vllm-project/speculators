@@ -95,10 +95,11 @@ class DraftArgs(_Group):
         description="Number of draft decoder layers to synthesize. "
         "(default: 5 for dflash/dspark/dflash2, 1 otherwise).",
     )
-    draft_arch: Literal["llama", "qwen3"] | None = Field(
+    draft_arch: Literal["llama", "qwen3", "dense_mla"] | None = Field(
         default=None,
         description="Architecture for draft decoder layers "
-        "(default: 'llama' for eagle3, 'qwen3' otherwise).",
+        "(default: 'llama' for eagle3, 'qwen3' otherwise). "
+        "'dense_mla' selects Dense MLA layers for DFlash/DSpark (GLM-5.x).",
     )
     draft_hidden_act: str = Field(
         default="silu",
@@ -192,6 +193,19 @@ class DraftArgs(_Group):
         description="Attention implementation for draft layers. Use 'sdpa' or 'eager' "
         "for hardware that doesn't support flex attention.",
     )
+    q_lora_rank: int | None = Field(
+        default=None,
+        ge=0,
+        description="Override dense_mla draft Q LoRA rank (default: copy verifier "
+        "q_lora_rank). Set 0 to use a full q_proj instead of q_a/q_b. "
+        "Negative values are rejected.",
+    )
+    kv_lora_rank: int | None = Field(
+        default=None,
+        ge=1,
+        description="Override dense_mla draft KV LoRA rank (default: copy verifier "
+        "kv_lora_rank).",
+    )
 
 
 class DataArgs(_Group):
@@ -208,7 +222,7 @@ class DataArgs(_Group):
         json_schema_extra=_CLI_CHOICES,
     )
     total_seq_len: int = Field(
-        default=8192, description="Maximum training sequence length, in tokens."
+        default=8192, gt=0, description="Packed training sequence length in tokens."
     )
     train_data_ratio: float = Field(
         default=0.9,
@@ -313,21 +327,10 @@ class LossArgs(_Group):
         "fused_linear (DFlash only) computes the loss from hidden states in row "
         "chunks without materializing the draft logits.",
     )
-    fused_linear_targets: Literal["recompute", "materialize"] = Field(
-        default="recompute",
-        description="With loss_implementation=fused_linear: recompute the target "
-        "logits per chunk from the verifier hidden states (no [T, V] tensor; one "
-        "extra verifier GEMM per chunk in backward), or materialize them once "
-        "(no target recompute; keeps one [T, V] tensor). Ignored by the other "
-        "implementations.",
-    )
-    fused_linear_logits: Literal["input", "float32"] = Field(
-        default="input",
-        description="With loss_implementation=fused_linear: dtype of the logit "
-        "tiles. input keeps them in the training dtype (bf16), like materialized "
-        "logits; float32 takes them from the GEMM accumulator -- more accurate "
-        "gradients (notably for TV-based losses), slower GEMMs. Ignored by the "
-        "other implementations.",
+    fused_linear_grad_mode: Literal["auto", "deferred", "recompute"] = Field(
+        default="auto",
+        description="fused_linear gradient mode: deferred (no GEMM in backward) or "
+        "recompute; auto picks deferred for up to two differentiated loss terms.",
     )
     loss_fn: str | None = Field(
         default=None,
@@ -394,6 +397,13 @@ class OptimizerArgs(_Group):
         default="match_rms_adamw",
         description="Muon LR adjustment. 'match_rms_adamw' matches AdamW's update RMS.",
     )
+    muon_fsdp_whole_matrix: bool = Field(
+        default=False,
+        description="With FSDP sharding, gather each Muon matrix on one GPU, run "
+        "Newton-Schulz on it there and scatter the result back, instead of running "
+        "Newton-Schulz on the shards: the update Muon computes on whole matrices, as "
+        "with DDP. No effect unless fsdp_shard is set.",
+    )
 
 
 class SchedulerArgs(_Group):
@@ -409,7 +419,10 @@ class SchedulerArgs(_Group):
         "(with a warning) when --scheduler-warmup-steps is also set.",
     )
     scheduler_total_steps: int | None = Field(
-        default=None, description="Total scheduler steps (default: inferred)."
+        default=None,
+        description="Total scheduler steps, measured in optimizer updates (default: "
+        "inferred). When gradient accumulation is enabled, an explicit value is not "
+        "automatically divided by gradient_accumulation_steps.",
     )
     scheduler_num_cosine_cycles: float = Field(
         default=0.5, description="Number of cosine cycles for the cosine scheduler."
@@ -462,6 +475,14 @@ class TrainerArgs(_Group):
         description="Stop training after this many optimizer steps (counted across "
         "epochs). Useful for quick smoke runs. Default: run all epochs to completion.",
     )
+    gradient_accumulation_steps: int = Field(
+        default=1,
+        ge=1,
+        description="Accumulate gradients over N microbatches before each optimizer "
+        "step (effective batch = per-step batch * N). The trailing partial window is "
+        "dropped each epoch. global_step, the LR scheduler, logging cadence, and "
+        "sub-epoch checkpoint cadence advance once per optimizer update.",
+    )
 
     @field_validator("checkpoint_freq")
     @classmethod
@@ -502,8 +523,7 @@ class DFlashArgs(_Group):
     )
     block_size: int | None = Field(
         default=None,
-        description="Block size for DFlash model (default: 16 for dflash, 8 "
-        "otherwise).",
+        description="Block size for DFlash-family models (default: 8).",
     )
     sample_from_anchor: bool | None = Field(
         default=None,
@@ -547,7 +567,7 @@ class DFlash2Args(_Group):
         description="DFlash2: weight of the candidate-selector K-way CE term.",
     )
     selector_miss_policy: Literal["replace", "strict"] = Field(
-        default="replace",
+        default="strict",
         description=(
             "DFlash2 selector target-miss policy. 'replace' inserts the gold token "
             "into the training candidates; 'strict' leaves top-K unchanged and "
@@ -614,13 +634,6 @@ class XPressArgs(_Group):
         description="XPress: weight of the drafter-anchor loss on the backbone's "
         "own logits (keeps the co-trained Jacobi seed from decaying).",
     )
-    ce_from_data: bool = Field(
-        default=False,
-        description="XPress: point the CE loss component at the DATA "
-        "tokens (the target's own continuation from regeneration) instead of the "
-        "teacher-argmax labels. Applies to the teacher-forced, consistency, and "
-        "anchor terms alike. Requires full verifier vocab.",
-    )
     base_anchor_full_weight: bool = Field(
         default=False,
         description="XPress: apply the drafter-anchor with UNDECAYED per-position "
@@ -631,6 +644,21 @@ class XPressArgs(_Group):
         "standalone-drafter accept@6 eroded 0.52 -> 0.20 within 40k steps "
         "(slot-6 anchor weight is only exp(-6/4)=0.22) while teacher-forced "
         "greedy metrics kept rising.",
+    )
+
+
+class LiLiCorrArgs(_Group):
+    """LiLiCorr selector-loss weights."""
+
+    lilicorr_w_ce: float = Field(
+        default=0.25,
+        ge=0.0,
+        description="LiLiCorr: weight of the candidate-lattice cross-entropy term.",
+    )
+    lilicorr_w_pen: float = Field(
+        default=0.25,
+        ge=0.0,
+        description="LiLiCorr: weight of the target-weighted distractor penalty.",
     )
 
 
@@ -674,19 +702,20 @@ _GROUPS: dict[str, type[_Group]] = {
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
     "xpress": XPressArgs,
+    "lilicorr": LiLiCorrArgs,
     "peagle": PEagleArgs,
     "mtp": MTPArgs,
 }
 
 
-# Unset ``--loss-fn`` / ``--block-size`` resolve per algorithm. XPress's entries are
-# the validated recipe and match the model's own fallback loss; everything absent
-# falls back to the generic default below.
+# Unset ``--loss-fn`` resolves per algorithm. XPress's entry is the validated recipe
+# and matches the model's own fallback loss; everything absent falls back to the
+# generic default below.
 _DEFAULT_LOSS_FN: dict[str, str] = {
     "dflash": "ce",
+    "lilicorr": "ce",
     "xpress": '{"ce": 0.1, "tv": 0.9}',
 }
-_DEFAULT_BLOCK_SIZE: dict[str, int] = {"dflash": 16, "xpress": 16}
 
 # Default block size of torch flex attention block masks. Kept here rather than
 # imported, so this module does not import torch.
@@ -771,7 +800,7 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, xpress, lilicorr, peagle, mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -799,6 +828,7 @@ class TrainConfig(BaseSettings):
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
+    lilicorr: LiLiCorrArgs = Field(default_factory=LiLiCorrArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
     mtp: MTPArgs = Field(default_factory=MTPArgs)
 
@@ -812,18 +842,17 @@ class TrainConfig(BaseSettings):
         ``per_position_loss_weight`` -> ``dpace`` for dflash else
         ``fixed-exp-decay``; unset ``loss_fn`` -> ``ce`` for dflash,
         ``{"ce": 0.1, "tv": 0.9}`` for xpress, else ``kl_div``; unset
-        ``block_size`` -> ``16`` for dflash and xpress else ``8``.
+        ``block_size`` -> ``8`` for every algorithm.
 
-        The dflash-conditional defaults reflect the recipe from
+        The dflash-conditional defaults for draft depth, per-position weighting,
+        and loss function follow the recipe from
         https://github.com/vllm-project/speculators/issues/979: this combination
-        (5 layers, D-PACE, cross-entropy, block_size=16) consistently
-        outperformed the prior defaults (1 layer, fixed-exp-decay, kl_div,
-        block_size=8) across every DFlash configuration tested, and is now the
-        out-of-the-box behavior for ``--speculator-type dflash`` rather than
-        something users need to separately discover and opt into. DSpark
-        (which shares the ``dflash`` group) keeps ``block_size=8``, since that
-        combination was never tested there. DFlash2 shares the ``dflash`` group
-        and uses five layers, while keeping ``block_size=8``, fixed exponential
+        (5 layers, D-PACE, cross-entropy) consistently outperformed the prior
+        defaults (1 layer, fixed-exp-decay, kl_div) across every DFlash
+        configuration tested, and is now the out-of-the-box behavior for
+        ``--speculator-type dflash`` rather than something users need to separately
+        discover and opt into. Block size defaults to 8 for every algorithm.
+        DFlash2 shares the ``dflash`` group and uses five layers, fixed exponential
         position weights, and KL loss for direct comparison with DSpark.
         ``--muon-lr`` / ``--lr`` are
         deliberately left as-is: the right learning rate depends on effective
@@ -840,6 +869,7 @@ class TrainConfig(BaseSettings):
             "dspark",
             "dflash2",
             "xpress",
+            "lilicorr",
         }
         if self.draft.draft_arch is None:
             self.draft.draft_arch = "llama" if is_eagle3 else "qwen3"
@@ -860,7 +890,32 @@ class TrainConfig(BaseSettings):
         if self.loss.loss_fn is None:
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
         if self.dflash.block_size is None:
-            self.dflash.block_size = _DEFAULT_BLOCK_SIZE.get(self.speculator_type, 8)
+            self.dflash.block_size = 8
+        return self
+
+    @model_validator(mode="after")
+    def _validate_dense_mla_draft(self) -> "TrainConfig":
+        """Dense MLA is supported by DFlash and DSpark."""
+        if self.draft.draft_arch == "dense_mla" and self.speculator_type not in (
+            "dflash",
+            "dspark",
+        ):
+            raise ValueError(
+                "--draft-arch dense_mla is only supported for --speculator-type dflash "
+                "or dspark."
+            )
+        lora_set = (
+            self.draft.q_lora_rank is not None or self.draft.kv_lora_rank is not None
+        )
+        if (
+            lora_set
+            and self.draft.draft_arch != "dense_mla"
+            and not self.draft.draft_config
+        ):
+            raise ValueError(
+                "--q-lora-rank / --kv-lora-rank require --draft-arch dense_mla "
+                "(or a dense deepseek_v3 --draft-config)."
+            )
         return self
 
     @model_validator(mode="after")

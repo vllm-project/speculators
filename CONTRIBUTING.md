@@ -109,6 +109,8 @@ To automatically fix style issues, use:
 make style
 ```
 
+Both targets include tracked and new, unignored Markdown files in the current checkout, using Git's standard ignore rules.
+
 ### Pre-commit Hooks
 
 We provide [pre-commit](https://pre-commit.com/) hooks that run the same linting, formatting, and type checks as `make quality` (plus a DCO sign-off hook) before each commit, so problems are caught locally instead of in CI. After installing the `[dev]` dependencies, enable them once per clone:
@@ -207,6 +209,8 @@ git rebase --signoff master
    ```
 
 6. **Open a Pull Request**: From the fork repository, use the contribute button to open a pull request to the original repository's main branch. Provide a clear description of your changes and link any related issues.
+
+PR reviews follow the criteria in [`.claude/skills/pr-review/references/rubric.md`](.claude/skills/pr-review/references/rubric.md). To run the same review on your own PR before asking for one, use `/pr-review <number>` in Claude Code; it drafts the review without posting anything.
 
 ## Reporting Issues
 

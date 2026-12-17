@@ -85,28 +85,23 @@ _LOG2 = tl.constexpr(0.6931471805599453)
 # a constexpr object as an autograd.Function argument and would graph-break;
 # the ``TERMS: tl.constexpr`` parameter re-wraps it in the kernel.
 TERM_SLOTS = {"kl_div": 0, "rkl": 1, "jsd": 2, "ce": 3, "tv": 4}
-_N_TERMS = len(TERM_SLOTS)
-_BITS = {name: 1 << slot for name, slot in TERM_SLOTS.items()}
-_KL = tl.constexpr(_BITS["kl_div"])
-_RKL = tl.constexpr(_BITS["rkl"])
-_JSD = tl.constexpr(_BITS["jsd"])
-_CE = tl.constexpr(_BITS["ce"])
-_TV = tl.constexpr(_BITS["tv"])
+N_TERMS = len(TERM_SLOTS)
+TERM_BITS = {name: 1 << slot for name, slot in TERM_SLOTS.items()}
+_KL = tl.constexpr(TERM_BITS["kl_div"])
+_RKL = tl.constexpr(TERM_BITS["rkl"])
+_JSD = tl.constexpr(TERM_BITS["jsd"])
+_CE = tl.constexpr(TERM_BITS["ce"])
+_TV = tl.constexpr(TERM_BITS["tv"])
 # Terms that need the target softmax; CE needs only the target argmax.
-_DIST_MASK = _BITS["kl_div"] | _BITS["rkl"] | _BITS["jsd"] | _BITS["tv"]
-_DIST = tl.constexpr(_DIST_MASK)
+DIST_MASK = TERM_BITS["kl_div"] | TERM_BITS["rkl"] | TERM_BITS["jsd"] | TERM_BITS["tv"]
+_DIST = tl.constexpr(DIST_MASK)
 
-# stats [_N_STATS, n_rows], fp32: [0]/[1] draft row max / sum-exp, [2]/[3]
+# stats [N_STATS, n_rows], fp32: [0]/[1] draft row max / sum-exp, [2]/[3]
 # the same for targets (distribution terms only), [4] rkl row loss L, [5] jsd
 # KL(dp || mix), [6] ce target argmax as float32 (exact: vocab < 2**24),
 # [7] tv s_s. Rows of terms not in TERMS are left unwritten.
-_N_STATS = 8
+N_STATS = 8
 
-# Shared with losses.fused_linear, which drives the same kernels on chunks.
-TERM_BITS = _BITS
-DIST_MASK = _DIST_MASK
-N_TERMS = _N_TERMS
-N_STATS = _N_STATS
 
 # Named losses and the primitive terms each is composed from.
 LOSS_TERMS: dict[str, tuple[str, ...]] = {
@@ -166,7 +161,7 @@ def _autotune_tile(kernel):
     """
     return triton.autotune(
         configs=_tile_configs(),
-        key=["n_cols", "TERMS"],
+        key=["n_cols", "TERMS", "DELTA"],
         prune_configs_by={"early_config_prune": _prune_oversized_tiles},
     )(kernel)
 
@@ -191,12 +186,16 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
     stats_row,
     n_cols,
     TERMS: tl.constexpr,
+    DELTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """One row per program: shared softmax stats, then every TERMS reduction.
 
     Masked tail lanes can hold inf/nan before ``tl.where`` selects; they
     never enter an accumulator.
+
+    With ``DELTA``, ``logits_ptr`` holds ``draft - target`` (shared-head
+    ``fused_linear``); the draft logits are formed here in fp32.
     """
     pid = tl.program_id(0).to(tl.int64)
     logits_ptr += pid * n_cols
@@ -219,48 +218,50 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
     z_t = 0.0
     s_kl = 0.0
     s_rkl = 0.0
-    best_val_d = float("-inf")
     best_idx_d = 0
-    best_val_t = float("-inf")
     best_idx_t = 0
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
         # Masked lanes load as -inf, so they never win a max or an argmax.
+        # The running max doubles as the argmax's best value: ties keep the
+        # first index within a block and strict > the earliest block, as
+        # torch.argmax does.
         x = tl.load(logits_ptr + offsets, mask=mask, other=float("-inf")).cast(
             tl.float32
         )
-        block_max_d = tl.max(tl.where(mask, x, float("-inf")))
+        if DELTA:
+            y = tl.load(targets_ptr + offsets, mask=mask, other=float("-inf")).cast(
+                tl.float32
+            )
+            # KL / RKL use the delta as loaded, not recovered from the sum.
+            gap = x
+            x = x + y
+        block_max_d, block_arg_d = tl.max(x, axis=0, return_indices=True)
+        best_idx_d = tl.where(block_max_d > m_d, i + block_arg_d, best_idx_d)
         m_new = tl.maximum(m_d, block_max_d)
         scale_d = tl.exp(m_d - m_new)
         ex = tl.where(mask, tl.exp(x - m_new), 0.0)
         z_d = z_d * scale_d + tl.sum(ex)
         m_d = m_new
-        # tl.argmax keeps the first maximum within a block and strict > keeps
-        # the earliest block: torch.argmax's first-index convention.
-        block_arg_d = tl.argmax(x, axis=0)
-        update_d = block_max_d > best_val_d
-        best_idx_d = tl.where(update_d, i + block_arg_d, best_idx_d)
-        best_val_d = tl.where(update_d, block_max_d, best_val_d)
-        y = tl.load(targets_ptr + offsets, mask=mask, other=float("-inf")).cast(
-            tl.float32
-        )
+        if not DELTA:
+            y = tl.load(targets_ptr + offsets, mask=mask, other=float("-inf")).cast(
+                tl.float32
+            )
+            gap = x - y
+        block_max_t, block_arg_t = tl.max(y, axis=0, return_indices=True)
+        best_idx_t = tl.where(block_max_t > m_t, i + block_arg_t, best_idx_t)
+        m_new_t = tl.maximum(m_t, block_max_t)
         if TERMS & _DIST:
-            m_new_t = tl.maximum(m_t, tl.max(tl.where(mask, y, float("-inf"))))
             scale_t = tl.exp(m_t - m_new_t)
             ey = tl.where(mask, tl.exp(y - m_new_t), 0.0)
             z_t = z_t * scale_t + tl.sum(ey)
-            m_t = m_new_t
-            # Masked lanes: ey / ex are 0 but (y - x) is nan; where drops them.
+            # Masked lanes: ey / ex are 0 but gap is nan; where drops them.
             if TERMS & _KL:
-                s_kl = s_kl * scale_t + tl.sum(tl.where(mask, ey * (y - x), 0.0))
+                s_kl = s_kl * scale_t - tl.sum(tl.where(mask, ey * gap, 0.0))
             if TERMS & _RKL:
-                s_rkl = s_rkl * scale_d + tl.sum(tl.where(mask, ex * (x - y), 0.0))
-        block_max_t = tl.max(y)
-        block_arg_t = tl.argmax(y, axis=0)
-        update_t = block_max_t > best_val_t
-        best_idx_t = tl.where(update_t, i + block_arg_t, best_idx_t)
-        best_val_t = tl.where(update_t, block_max_t, best_val_t)
+                s_rkl = s_rkl * scale_d + tl.sum(tl.where(mask, ex * gap, 0.0))
+        m_t = m_new_t
 
     lse_d = m_d + tl.log(z_d)
     tl.store(stats_ptr + 0 * stats_row + pid, m_d)
@@ -271,6 +272,8 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
 
     if TERMS & _CE:
         logit_at_target = tl.load(logits_ptr + best_idx_t).cast(tl.float32)
+        if DELTA:
+            logit_at_target += tl.load(targets_ptr + best_idx_t).cast(tl.float32)
         tl.store(loss_ptr + 3 * loss_row + pid, lse_d - logit_at_target)
         tl.store(stats_ptr + 6 * stats_row + pid, best_idx_t.to(tl.float32))  # type: ignore[attr-defined]
 
@@ -295,6 +298,8 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
                 y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(
                     tl.float32
                 )
+                if DELTA:
+                    x = x + y
                 ldp = x - lse_d
                 ltp = y - lse_t
                 dp = tl.exp(ldp)
@@ -332,6 +337,7 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
     stats_row,
     n_cols,
     TERMS: tl.constexpr,
+    DELTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Recompute probabilities from the saved stats; write the weighted sum of
@@ -368,9 +374,10 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
     m_d = tl.load(stats_ptr + 0 * stats_row + pid)
     z_d = tl.load(stats_ptr + 1 * stats_row + pid)
     lse_d = m_d + tl.log(z_d)
-    if TERMS & _DIST:
-        # targets_ptr is None for CE-only launches; only offset it when used.
+    if DELTA | (TERMS & _DIST):
+        # targets_ptr is None for CE-only plain launches; only offset it when used.
         targets_ptr += pid * n_cols
+    if TERMS & _DIST:
         m_t = tl.load(stats_ptr + 2 * stats_row + pid)
         z_t = tl.load(stats_ptr + 3 * stats_row + pid)
         lse_t = m_t + tl.log(z_t)
@@ -387,13 +394,16 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
         x = tl.load(logits_ptr + offsets, mask=mask, other=0.0).cast(tl.float32)
+        if DELTA | (TERMS & _DIST):
+            y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(tl.float32)
+        if DELTA:
+            x = x + y
         ldp = x - lse_d
         dp = tl.exp(ldp)
         grad = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
         if TERMS & _CE:
             grad += go_ce * (dp - (offsets == target_idx).to(tl.float32))
         if TERMS & _DIST:
-            y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(tl.float32)
             ltp = y - lse_t
             tp = tl.exp(ltp)
             if TERMS & _KL:
@@ -411,7 +421,7 @@ def _autotune_grad_tile(kernel):
     """``_autotune_tile`` for ``loss_grad_kernel``, also keyed on GRAD_TERMS."""
     return triton.autotune(
         configs=_tile_configs(),
-        key=["n_cols", "TERMS", "GRAD_TERMS"],
+        key=["n_cols", "TERMS", "GRAD_TERMS", "DELTA"],
         prune_configs_by={"early_config_prune": _prune_oversized_tiles},
     )(kernel)
 
@@ -469,6 +479,7 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
     DZ_JSD: tl.constexpr,
     DZ_CE: tl.constexpr,
     DZ_TV: tl.constexpr,
+    DELTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Forward losses plus each GRAD_TERMS term's unit-weight logits gradient.
@@ -482,6 +493,7 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
     writes the gradients that need only the statistics (KL, CE); a third
     pass writes those that need a finished row total (RKL, JSD, TV).
     Accumulators are per lane and reduced once per row.
+    ``DELTA`` as in ``loss_forward_kernel``.
     """
     pid = tl.program_id(0).to(tl.int64)
     logits_ptr += pid * n_cols
@@ -504,6 +516,8 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
         mask = offsets < n_cols
         x = tl.load(logits_ptr + offsets, mask=mask, other=neg).cast(tl.float32)
         y = tl.load(targets_ptr + offsets, mask=mask, other=neg).cast(tl.float32)
+        if DELTA:
+            x = x + y
         m_d, s_d = _lane_online_update(m_d, s_d, x, mask)
         best_d, idx_d = _lane_argmax_update(best_d, idx_d, x, offsets)
         best_t, idx_t = _lane_argmax_update(best_t, idx_t, y, offsets)
@@ -519,6 +533,8 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
     tl.store(argmax_ptr + 1 * argmax_row + pid, target_idx.to(tl.int64))
     if TERMS & _CE:
         logit_at_target = tl.load(logits_ptr + target_idx).cast(tl.float32)
+        if DELTA:
+            logit_at_target += tl.load(targets_ptr + target_idx).cast(tl.float32)
         tl.store(loss_ptr + 3 * loss_row + pid, lse_d - logit_at_target)
     lse_t = 0.0
     if TERMS & _DIST:
@@ -536,15 +552,18 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
             offsets = i + lanes
             mask = offsets < n_cols
             x = tl.load(logits_ptr + offsets, mask=mask, other=0.0).cast(tl.float32)
+            if DELTA | (TERMS & _DIST):
+                y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(
+                    tl.float32
+                )
+            if DELTA:
+                x = x + y
             ldp = x - lse_d
             dp = tl.exp(ldp)
             if GRAD_TERMS & _CE:
                 grad = dp - (offsets == target_idx).to(tl.float32)
                 tl.store(dz_ptr + DZ_CE * dz_term_stride + offsets, grad, mask=mask)
             if TERMS & _DIST:
-                y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(
-                    tl.float32
-                )
                 ltp = y - lse_t
                 tp = tl.exp(ltp)
                 if TERMS & _KL:
@@ -582,6 +601,8 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
             mask = offsets < n_cols
             x = tl.load(logits_ptr + offsets, mask=mask, other=0.0).cast(tl.float32)
             y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(tl.float32)
+            if DELTA:
+                x = x + y
             ldp = x - lse_d
             ltp = y - lse_t
             dp = tl.exp(ldp)
@@ -604,7 +625,7 @@ class _FusedLoss(torch.autograd.Function):
     selects what backward differentiates. Terms outside ``grad_terms`` are
     metric-only: computed in the same pass, never differentiated.
 
-    Returns ``[_N_TERMS, B, T]`` fp32 per-position losses indexed by
+    Returns ``[N_TERMS, B, T]`` fp32 per-position losses indexed by
     ``TERM_SLOTS`` (slots outside ``terms`` are uninitialized and must not be
     read) and ``[2, B, T]`` int64 first-index argmax of logits and targets
     (non-differentiable). Targets intentionally receive no gradient; use the
@@ -616,9 +637,9 @@ class _FusedLoss(torch.autograd.Function):
         B, T, V = logits.shape
         logits_flat = logits.contiguous().view(B * T, V)
         targets_flat = targets.contiguous().view(B * T, V)
-        losses = torch.empty(_N_TERMS, B * T, device=logits.device, dtype=torch.float32)
+        losses = torch.empty(N_TERMS, B * T, device=logits.device, dtype=torch.float32)
         argmax = torch.empty(2, B * T, device=logits.device, dtype=torch.int64)
-        stats = torch.empty(_N_STATS, B * T, device=logits.device, dtype=torch.float32)
+        stats = torch.empty(N_STATS, B * T, device=logits.device, dtype=torch.float32)
         loss_forward_kernel[(B * T,)](
             logits_flat,
             targets_flat,
@@ -630,17 +651,18 @@ class _FusedLoss(torch.autograd.Function):
             stats.stride(0),
             V,
             TERMS=terms,
+            DELTA=False,
         )
         # CE backward only needs the target argmax cached in stats, so when CE
         # is the only differentiated term the targets are released after
         # forward.
         ctx.save_for_backward(
-            logits_flat, targets_flat if grad_terms & _DIST_MASK else None, stats
+            logits_flat, targets_flat if grad_terms & DIST_MASK else None, stats
         )
         ctx.mark_non_differentiable(argmax)
         ctx.grad_terms = grad_terms
         ctx.shape = (B, T, V)
-        return losses.view(_N_TERMS, B, T), argmax.view(2, B, T)
+        return losses.view(N_TERMS, B, T), argmax.view(2, B, T)
 
     @staticmethod
     def backward(ctx, grad_output, _grad_argmax):
@@ -648,7 +670,7 @@ class _FusedLoss(torch.autograd.Function):
         if ctx.grad_terms == 0:
             return None, None, None, None
         B, T, V = ctx.shape
-        grad_out = grad_output.contiguous().view(_N_TERMS, B * T)
+        grad_out = grad_output.contiguous().view(N_TERMS, B * T)
         grad_in = torch.empty_like(logits_flat)
         loss_backward_kernel[(B * T,)](
             logits_flat,
@@ -660,6 +682,7 @@ class _FusedLoss(torch.autograd.Function):
             stats.stride(0),
             V,
             TERMS=ctx.grad_terms,
+            DELTA=False,
         )
         return grad_in.view(B, T, V), None, None, None
 
@@ -670,7 +693,7 @@ _NLA_EPS = 1e-5
 def terms_mask(terms: Sequence[str]) -> int:
     mask = 0
     for term in terms:
-        mask |= _BITS[term]
+        mask |= TERM_BITS[term]
     return mask
 
 
@@ -730,7 +753,7 @@ def fused_compound(
     is also a loss term reuses that output.
     """
     loss_terms = sorted(
-        {t for name in names for t in LOSS_TERMS[name]}, key=lambda t: _BITS[t]
+        {t for name in names for t in LOSS_TERMS[name]}, key=lambda t: TERM_BITS[t]
     )
     grad_mask = terms_mask(loss_terms)
     losses, argmax = _FusedLoss.apply(

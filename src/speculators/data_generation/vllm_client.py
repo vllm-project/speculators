@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_REQUEST_TIMEOUT = 120  # seconds
+DEFAULT_LOCK_TIMEOUT = 120.0  # seconds
 DEFAULT_MAX_RETRIES = 3
 RETRY_BACKOFF_BASE = 2  # seconds
 
@@ -201,13 +202,18 @@ async def _poll_lock_async(fd, poll_interval):
 
 async def wait_for_lock_async(
     lock_path,
-    timeout=10.0,  # noqa: ASYNC109
+    timeout=DEFAULT_LOCK_TIMEOUT,  # noqa: ASYNC109
     poll_interval=0.1,
 ):
     fd = os.open(lock_path, os.O_RDWR)
     try:
         async with asyncio.timeout(timeout):
             await _poll_lock_async(fd, poll_interval)
+    except TimeoutError:
+        os.close(fd)
+        raise TimeoutError(
+            f"Timed out after {timeout}s waiting for lock: {lock_path}"
+        ) from None
     except BaseException:
         os.close(fd)
         raise
@@ -215,7 +221,7 @@ async def wait_for_lock_async(
     os.remove(lock_path)
 
 
-def wait_for_lock(lock_path, timeout=10.0, poll_interval=0.1):
+def wait_for_lock(lock_path, timeout=DEFAULT_LOCK_TIMEOUT, poll_interval=0.1):
     fd = os.open(lock_path, os.O_RDWR)
     try:
         deadline = time.monotonic() + timeout
@@ -226,7 +232,7 @@ def wait_for_lock(lock_path, timeout=10.0, poll_interval=0.1):
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
-                        f"Timed out waiting for lock: {lock_path}"
+                        f"Timed out after {timeout}s waiting for lock: {lock_path}"
                     ) from None
                 time.sleep(poll_interval)
     except BaseException:

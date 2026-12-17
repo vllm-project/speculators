@@ -1,17 +1,17 @@
 """Fused linear losses (speculators.losses.fused_linear).
 
 The op computes the fused losses from hidden states and the lm_head weight in
-row chunks; the [N, V] draft logits and their gradient never exist. CPU runs a
-torch reference of the per-chunk math (fp64 gradcheck, opcheck); GPU runs the
-Triton kernels and is checked against the materialized fused path.
+row chunks; the [N, V] draft logits and their gradient never exist. The op
+runs Triton kernels on a GPU and is checked against the materialized fused
+path; CPU only covers argument validation.
 """
 
 import pytest
 import torch
 from torch.library import opcheck
 
-from speculators.losses import eager, resolve_loss_config
 from speculators.losses import fused_linear as fl
+from speculators.losses import resolve_loss_config
 from speculators.models.dflash.core import DFlashDraftModel
 from tests.unit.models.test_fused_losses import (
     DEVICE,
@@ -21,16 +21,6 @@ from tests.unit.models.test_fused_losses import (
 
 pytestmark = pytest.mark.usefixtures("narrowest_tile")
 
-NAMES = ("kl_div", "rkl", "jsd", "ce", "tv", "nla", "lk_hybrid")
-EAGER = {
-    "kl_div": eager.kl_div_loss,
-    "rkl": eager.reverse_kl_div_loss,
-    "jsd": eager.js_div_loss,
-    "ce": eager.ce_loss,
-    "tv": eager.tv_loss,
-    "nla": eager.neg_log_acceptance_loss,
-    "lk_hybrid": eager.lk_hybrid_loss,
-}
 ALL_TERMS = 0b11111
 DEFERRED_TERMS = 0b10001  # kl_div + tv: deferred mode holds one jac per term
 
@@ -49,81 +39,8 @@ def _inputs(rows, hidden, vocab, dtype, device, seed=0):
 
 
 # ---------------------------------------------------------------------------
-# CPU: torch reference path
+# Argument validation (no GPU needed)
 # ---------------------------------------------------------------------------
-
-
-def test_values_match_eager_on_materialized_logits():
-    h, w, t = _inputs(13, 6, 17, torch.float64, "cpu")
-    out = fl.fused_linear_compound(h, w, t, NAMES, metric_terms=("tv",), chunk_rows=5)
-    logits = h @ w.T
-    for name in NAMES:
-        # eager computes its softmaxes in fp32
-        ref = EAGER[name](logits[None], t[None])[0].double()
-        torch.testing.assert_close(out.losses[name], ref, rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(out.metrics["tv"], out.losses["tv"].detach())
-    assert torch.equal(out.pred_ids, logits.argmax(-1))
-    assert torch.equal(out.target_ids, t.argmax(-1))
-
-
-@pytest.mark.parametrize("name", [n for n in NAMES if n != "lk_hybrid"])
-def test_gradcheck_fp64(name):
-    h, w, t = _inputs(13, 6, 17, torch.float64, "cpu", seed=1)
-    h.requires_grad_(True)
-
-    def loss(x):
-        return fl.fused_linear_compound(x, w, t, (name,), chunk_rows=5).losses[name]
-
-    assert torch.autograd.gradcheck(loss, (h,))
-
-
-def test_lk_hybrid_gradient_matches_eager():
-    """lk_hybrid's blend weight is detached by design, so gradcheck does not
-    apply; compare with eager's gradient instead."""
-    h, w, t = _inputs(13, 6, 17, torch.float64, "cpu", seed=2)
-    x = h.clone().requires_grad_(True)
-    fl.fused_linear_compound(x, w, t, ("lk_hybrid",), chunk_rows=5).losses[
-        "lk_hybrid"
-    ].sum().backward()
-    y = h.clone().requires_grad_(True)
-    eager.lk_hybrid_loss((y @ w.T)[None], t[None]).sum().backward()
-    assert x.grad is not None
-    assert y.grad is not None
-    torch.testing.assert_close(x.grad, y.grad, rtol=1e-4, atol=1e-6)
-
-
-def _opcheck_args(device, dtype, recompute_targets, deferred=False):
-    h, w, t = _inputs(13, 8, 40, dtype, device, seed=3)
-    target_weight = None
-    if recompute_targets:
-        # verifier hidden [N, H_t] and verifier lm_head [V, H_t]
-        t = torch.randn(13, 6, device=device, dtype=dtype)
-        target_weight = torch.randn(40, 6, device=device, dtype=dtype)
-    _, _, stats, _ = torch.ops.speculators.fused_linear_loss_fwd(
-        h, w, t, target_weight, ALL_TERMS, ALL_TERMS, 5, False, False
-    )
-    grad = torch.randn(5, 13, device=device, dtype=stats.dtype)
-    fwd = (
-        h.clone().requires_grad_(True),
-        w,
-        t,
-        target_weight,
-        ALL_TERMS,
-        DEFERRED_TERMS if deferred else ALL_TERMS,
-        5,
-        deferred,
-        False,
-    )
-    bwd = (grad, h, w, t, target_weight, stats, ALL_TERMS, 5, False)
-    return fwd, bwd
-
-
-@pytest.mark.parametrize("deferred", [False, True])
-@pytest.mark.parametrize("recompute_targets", [False, True])
-def test_opcheck_cpu(recompute_targets, deferred):
-    fwd, bwd = _opcheck_args("cpu", torch.float64, recompute_targets, deferred)
-    opcheck(torch.ops.speculators.fused_linear_loss_fwd.default, fwd)
-    opcheck(torch.ops.speculators.fused_linear_loss_bwd.default, bwd)
 
 
 def test_rejects_invalid_arguments():
@@ -132,8 +49,11 @@ def test_rejects_invalid_arguments():
         fl.fused_linear_compound(h, w.requires_grad_(True), t, ("kl_div",))
     with pytest.raises(ValueError, match="do not match"):
         fl.fused_linear_compound(h, w.detach(), t[:-1], ("kl_div",))
-    with pytest.raises(ValueError, match="chunk_rows must be positive"):
-        fl.fused_linear_compound(h, w.detach(), t, ("kl_div",), chunk_rows=0)
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="chunk_rows must be positive"):
+            fl.fused_linear_compound(h, w.detach(), t, ("kl_div",), chunk_rows=bad)
+    with pytest.raises(ValueError, match="needs a GPU"):
+        fl.fused_linear_compound(h, w.detach(), t, ("kl_div",))
 
 
 def test_chunk_rows_for(monkeypatch):
@@ -211,7 +131,10 @@ def _assert_matches(
 @pytest.mark.parametrize("names", TERM_SETS, ids=["+".join(n) for n in TERM_SETS])
 @pytest.mark.parametrize("vocab", [1000, 151936])
 def test_matches_materialized_fused_fp32(names, vocab):
-    h, w, t = _inputs(300, 64, vocab, torch.float32, DEVICE, seed=4)
+    # CPU inputs: CUDA's randn of a large tensor depends on the GPU's SM count.
+    h, w, t = (
+        x.to(DEVICE) for x in _inputs(300, 64, vocab, torch.float32, "cpu", seed=4)
+    )
     out, grad = _run(
         lambda x: fl.fused_linear_compound(
             x, w, t, names, metric_terms=("tv",), chunk_rows=128
@@ -224,11 +147,18 @@ def test_matches_materialized_fused_fp32(names, vocab):
         h,
         names,
     )
+    rows = torch.ones(h.shape[0], dtype=torch.bool, device=DEVICE)
+    if "tv" in names:
+        # A tie (dp == tp within fp32 rounding) at a non-negligible dp flips the
+        # row's TV gradient; compare it only on rows without one.
+        ldp, ltp = (h @ w.T).log_softmax(-1), t.log_softmax(-1)
+        rows = ~(((ldp - ltp).abs() < 1e-5) & (ldp.exp() > 1e-5)).any(-1)
+        assert rows.float().mean() > 0.9
     _assert_matches(
         out,
-        grad,
+        grad[rows],
         ref,
-        ref_grad,
+        ref_grad[rows],
         names,
         rtol=1e-4,
         atol=1e-5,
@@ -264,9 +194,9 @@ def test_never_materializes_draft_logits():
     )
     materialized = _loss_head_peak(lambda x: _materialized(x @ w.T, t, names), h, names)
     assert materialized >= 2 * nv_bytes  # draft logits + grad_in
-    # One fp32 logits tile + one bf16 dz tile, plus d hidden and per-row
-    # outputs (~18 MiB here); no [N, V] tensor. Measured 112 MiB on MI355X.
-    chunk_scratch = chunk * 32000 * (4 + 2)
+    # One bf16 logits tile + one bf16 dz tile, plus d hidden and per-row
+    # outputs (~18 MiB here); no [N, V] tensor.
+    chunk_scratch = chunk * 32000 * (2 + 2)
     assert linear < 1.1 * chunk_scratch + 32 * 1024**2
 
 
@@ -284,11 +214,41 @@ def test_no_host_syncs():
         torch.cuda.set_sync_debug_mode("default")
 
 
+def _opcheck_args(device, dtype, targets, deferred=False):
+    h, w, t = _inputs(13, 8, 40, dtype, device, seed=3)
+    target_weight = None
+    if targets == "recompute":
+        # verifier hidden [N, H_t] and verifier lm_head [V, H_t]
+        t = torch.randn(13, 6, device=device, dtype=dtype)
+        target_weight = torch.randn(40, 6, device=device, dtype=dtype)
+    elif targets == "shared":  # one head: the delta form
+        t = torch.randn(13, 8, device=device, dtype=dtype)
+        target_weight = w
+    delta = targets == "shared"
+    _, _, stats, _ = torch.ops.speculators.fused_linear_loss_fwd(
+        h, w, t, target_weight, ALL_TERMS, ALL_TERMS, 5, False, delta
+    )
+    grad = torch.randn(5, 13, device=device, dtype=stats.dtype)
+    fwd = (
+        h.clone().requires_grad_(True),
+        w,
+        t,
+        target_weight,
+        ALL_TERMS,
+        DEFERRED_TERMS if deferred else ALL_TERMS,
+        5,
+        deferred,
+        delta,
+    )
+    bwd = (grad, h, w, t, target_weight, stats, ALL_TERMS, 5, delta)
+    return fwd, bwd
+
+
 @requires_accelerator
 @pytest.mark.parametrize("deferred", [False, True])
-@pytest.mark.parametrize("recompute_targets", [False, True])
-def test_opcheck_gpu(recompute_targets, deferred):
-    fwd, bwd = _opcheck_args(DEVICE, torch.float32, recompute_targets, deferred)
+@pytest.mark.parametrize("targets", ["materialized", "recompute", "shared"])
+def test_opcheck_gpu(targets, deferred):
+    fwd, bwd = _opcheck_args(DEVICE, torch.float32, targets, deferred)
     opcheck(torch.ops.speculators.fused_linear_loss_fwd.default, fwd)
     opcheck(torch.ops.speculators.fused_linear_loss_bwd.default, bwd)
 
@@ -485,46 +445,12 @@ def test_mismatched_dtypes_without_autocast_raise():
         fl.fused_linear_compound(h, w.double(), t, ("kl_div",))
 
 
-def test_cpu_half_precision_inputs():
-    """CPU has no out_dtype GEMM: with fp32 logit tiles, bf16 operands are
-    projected (and ``jac`` contracted) as fp32 copies, so the losses match the
-    fp32 run on the same values."""
-    h, w, t = _inputs(32, 16, 100, torch.bfloat16, "cpu", seed=16)
-    names = ("kl_div", "ce")
-    out, grad = _run(
-        lambda x: fl.fused_linear_compound(
-            x, w, t, names, chunk_rows=8, logits_dtype="float32"
-        ),
-        h,
-        names,
-    )
-    ref, ref_grad = _run(
-        lambda x: fl.fused_linear_compound(
-            x, w.float(), t.float(), names, chunk_rows=8
-        ),
-        h.float(),
-        names,
-    )
-    # d hidden is formed in bf16 (dz and dz @ W)
-    _assert_matches(
-        out,
-        grad.float(),
-        ref,
-        ref_grad,
-        names,
-        rtol=1e-6,
-        atol=1e-6,
-        grad_rtol=2e-2,
-        grad_atol=1e-2,
-    )
-
-
 @requires_accelerator
 @pytest.mark.parametrize("compiled", [False, True])
-@pytest.mark.parametrize("logits_dtype", ["input", "float32"])
-def test_autocast_uses_one_operand_dtype_in_both_directions(compiled, logits_dtype):
+def test_autocast_uses_one_operand_dtype_in_both_directions(compiled):
     """The trainer runs under autocast(bf16) with fp32 params (DDP). Forward
-    and the backward recompute must see the same bf16 operands; result is
+    and the backward recompute (forced here: auto picks deferred for two
+    terms) must see the same bf16 operands; result is
     bitwise that of passing the bf16 operands explicitly."""
     h, w, t = _inputs(200, 64, 3000, torch.float32, DEVICE, seed=15)
     t = t.bfloat16()
@@ -533,7 +459,12 @@ def test_autocast_uses_one_operand_dtype_in_both_directions(compiled, logits_dty
     def under_autocast(x):
         with torch.autocast(str(DEVICE), dtype=torch.bfloat16):
             return fl.fused_linear_compound(
-                x, w, t, names, chunk_rows=64, logits_dtype=logits_dtype
+                x,
+                w,
+                t,
+                names,
+                chunk_rows=64,
+                grad_mode="recompute",
             )
 
     fn = (
@@ -549,7 +480,7 @@ def test_autocast_uses_one_operand_dtype_in_both_directions(compiled, logits_dty
             t,
             names,
             chunk_rows=64,
-            logits_dtype=logits_dtype,
+            grad_mode="recompute",
         ),
         h,
         names,

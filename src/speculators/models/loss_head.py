@@ -23,7 +23,6 @@ from speculators.models.dflash import metrics as dflash_metrics
 from speculators.models.dspark import metrics as dspark_metrics
 
 __all__ = [
-    "FUSED_LINEAR_IMPLEMENTATIONS",
     "IMPLEMENTATIONS",
     "MODELS",
     "WEIGHTINGS",
@@ -40,13 +39,7 @@ WEIGHTINGS = ("fixed-exp-decay", "dpace")
 DRAFT_NOISE = 0.5
 # Model defaults (models/{dflash,dspark}/config.py).
 SAMPLE_FROM_ANCHOR = {"dflash": False, "dspark": True}
-# DFlash-only implementations that never materialise the draft logits.
-FUSED_LINEAR_IMPLEMENTATIONS = (
-    "fused_linear",
-    "fused_linear_fp32",
-    "fused_linear_materialize",
-)
-IMPLEMENTATIONS = ("fused", "eager", *FUSED_LINEAR_IMPLEMENTATIONS)
+IMPLEMENTATIONS = ("fused", "eager", "fused_linear")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -130,25 +123,20 @@ def make_inputs(
 def loss_head(cfg: HeadConfig, inputs: HeadInputs) -> tuple[torch.Tensor, dict]:
     """Run the loss head with the model's own ``compute_metrics``.
 
-    ``fused`` and ``eager`` project the draft logits with ``lm_head`` first.
-    The fused-linear implementations (DFlash only) never materialise the draft
-    logits: ``fused_linear`` (the model default) also recomputes the target
-    logits per chunk from the verifier hidden states (bf16 tiles, deferred
-    gradients, anchor rows skipped), ``fused_linear_fp32`` does the same with
-    fp32 logit tiles, and
-    ``fused_linear_materialize`` takes the target logits materialised.
+    ``fused`` and ``eager`` project the draft logits with ``lm_head`` first;
+    ``fused_linear`` (DFlash only) never materialises the draft or target
+    logits: both are projected per chunk from the hidden states.
 
     Eager, without ``torch.autocast`` or ``torch.compile``: inputs are created
     in ``cfg.dtype``, as the trainer precasts the frozen heads. DSpark runs
     without its confidence head (per-row work, not ``[N, V]``).
     """
-    fused_linear = cfg.implementation in FUSED_LINEAR_IMPLEMENTATIONS
-    recompute_targets = cfg.implementation in ("fused_linear", "fused_linear_fp32")
+    fused_linear = cfg.implementation == "fused_linear"
     loss_config = cached_loss_config(
         cfg.loss, "fused" if fused_linear else cfg.implementation
     )
     n = cfg.num_rows
-    if recompute_targets:
+    if fused_linear:
         targets = inputs.verifier_hidden.unsqueeze(0)
     else:
         with torch.no_grad():
@@ -164,17 +152,13 @@ def loss_head(cfg: HeadConfig, inputs: HeadInputs) -> tuple[torch.Tensor, dict]:
     }
     if fused_linear:
         if cfg.model != "dflash":
-            raise ValueError(f"{cfg.implementation} is only supported for dflash")
+            raise ValueError("fused_linear is only supported for dflash")
         return dflash_metrics.compute_metrics_from_hidden(
             inputs.hidden.unsqueeze(0),
             inputs.weight,
             targets,
             inputs.loss_mask,
-            target_weight=inputs.verifier_weight if recompute_targets else None,
-            logits_dtype=(
-                "float32" if cfg.implementation == "fused_linear_fp32" else "input"
-            ),
-            skip_anchor_rows=True,
+            target_weight=inputs.verifier_weight,
             **dflash_kwargs,
         )
     logits = F.linear(inputs.hidden, inputs.weight)
@@ -193,7 +177,6 @@ def loss_head(cfg: HeadConfig, inputs: HeadInputs) -> tuple[torch.Tensor, dict]:
         logits.view(num_blocks, cfg.block_size, -1)
         + markov_bias.view(num_blocks, cfg.block_size, -1)
     ).view(1, n, -1)
-    tv_loss_fn = cached_loss_config("tv", cfg.implementation)["tv"][0]
     return dspark_metrics.compute_metrics(
         logits,
         targets,
@@ -201,7 +184,6 @@ def loss_head(cfg: HeadConfig, inputs: HeadInputs) -> tuple[torch.Tensor, dict]:
         inputs.loss_mask,
         cfg.block_size,
         loss_config,
-        tv_loss_fn=tv_loss_fn,
         per_position_loss_weight=cfg.weighting,
         sample_from_anchor=SAMPLE_FROM_ANCHOR["dspark"],
     )

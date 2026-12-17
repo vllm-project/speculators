@@ -20,7 +20,7 @@ Browse the full collection of ready-to-use speculator models on Hugging Face:
 
 **[RedHatAI/speculator-models](https://huggingface.co/collections/RedHatAI/speculator-models)**
 
-For a list of models that have been trained and validated end-to-end by our team, see the [supported models table](../index.md#supported-models).
+See [Trained Speculators](../index.md#trained-speculators) for draft models our team has trained and evaluated.
 
 ## Supported Algorithms
 

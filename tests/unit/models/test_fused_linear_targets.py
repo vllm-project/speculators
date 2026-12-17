@@ -19,8 +19,6 @@ from tests.unit.models.test_fused_losses import (
 
 pytestmark = pytest.mark.usefixtures("narrowest_tile")
 
-NAMES = ("kl_div", "rkl", "jsd", "ce", "tv", "nla", "lk_hybrid")
-
 
 def _inputs(rows, hidden, verifier_hidden, vocab, dtype, device, seed=0):
     """Draft hidden/weight plus verifier hidden/weight that give close softmaxes."""
@@ -38,45 +36,9 @@ def _inputs(rows, hidden, verifier_hidden, vocab, dtype, device, seed=0):
     return h.to(dtype), w.to(dtype), vh.to(dtype), tw.to(dtype)
 
 
-def _target_logits(vh, tw):
-    """The target logits the recompute path forms per chunk, materialized."""
-    if vh.dtype in (torch.float16, torch.bfloat16):
-        return torch.mm(vh, tw.T, out_dtype=torch.float32)
-    return vh @ tw.T
-
-
 # ---------------------------------------------------------------------------
-# CPU
+# Argument checks (no GPU needed)
 # ---------------------------------------------------------------------------
-
-
-def test_values_match_materialized_targets_fp64():
-    h, w, vh, tw = _inputs(13, 6, 5, 17, torch.float64, "cpu")
-    out = fl.fused_linear_compound(
-        h, w, vh, NAMES, metric_terms=("tv",), chunk_rows=5, target_weight=tw
-    )
-    ref = fl.fused_linear_compound(
-        h, w, _target_logits(vh, tw), NAMES, metric_terms=("tv",), chunk_rows=5
-    )
-    for name in NAMES:
-        torch.testing.assert_close(out.losses[name], ref.losses[name])
-    torch.testing.assert_close(out.metrics["tv"], ref.metrics["tv"])
-    assert torch.equal(out.pred_ids, ref.pred_ids)
-    assert torch.equal(out.target_ids, ref.target_ids)
-
-
-@pytest.mark.parametrize("name", [n for n in NAMES if n != "lk_hybrid"])
-def test_gradcheck_fp64(name):
-    h, w, vh, tw = _inputs(13, 6, 5, 17, torch.float64, "cpu", seed=1)
-    h.requires_grad_(True)
-
-    def loss(x):
-        out = fl.fused_linear_compound(
-            x, w, vh, (name,), chunk_rows=5, target_weight=tw
-        )
-        return out.losses[name]
-
-    assert torch.autograd.gradcheck(loss, (h,))
 
 
 def test_validation():
@@ -96,11 +58,6 @@ def test_validation():
 def test_chunk_rows_count_the_target_tile(monkeypatch):
     monkeypatch.setenv("SPECULATORS_FUSED_LINEAR_BUDGET_MIB", "1024")
     v, bf16 = 151936, torch.bfloat16
-    # fp32 tiles: 1 GiB / (v * (4 + 4 + 2) B) = 706 -> 512 rows
-    assert (
-        fl.chunk_rows_for(v, bf16, 16384, recompute_targets=True, fp32_logits=True)
-        == 512
-    )
     # bf16 tiles: 1 GiB / (v * (2 + 2 + 2) B) = 1177 -> 1024 rows
     assert fl.chunk_rows_for(v, bf16, 16384, recompute_targets=True) == 1024
     # deferred kl_div + tv holds two dz tiles: 1 GiB / (v * 8 B) = 883 -> 512
@@ -118,13 +75,10 @@ TERM_SETS = [("kl_div",), ("ce",), ("kl_div", "tv"), ("jsd", "rkl", "ce", "tv")]
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
 @pytest.mark.parametrize("names", TERM_SETS, ids=["+".join(n) for n in TERM_SETS])
 @pytest.mark.parametrize("vocab", [1000, 151936])
-@pytest.mark.parametrize("logits_dtype", ["input", "float32"])
-def test_matches_materialized_targets(dtype, names, vocab, logits_dtype):
-    """Recomputed target logits equal the same logits materialized (fp32 tiles:
-    fp32 logits; input tiles: logits in the input dtype). CE-only sets also
-    check that a recompute backward skips the target GEMM."""
+def test_matches_materialized_targets(dtype, names, vocab):
+    """Recomputed target logits equal the same logits materialized."""
     tol = {"rtol": 1e-5, "atol": 1e-5}
-    if logits_dtype == "input" and dtype == torch.bfloat16:
+    if dtype == torch.bfloat16:
         # chunked vs full bf16 GEMM may round a logit differently by one ulp
         tol = {"rtol": 2e-2, "atol": 2e-3}
     h, w, vh, tw = _inputs(300, 64, 48, vocab, dtype, DEVICE, seed=2)
@@ -137,12 +91,11 @@ def test_matches_materialized_targets(dtype, names, vocab, logits_dtype):
             metric_terms=("tv",),
             chunk_rows=128,
             target_weight=tw,
-            logits_dtype=logits_dtype,
         ),
         h,
         names,
     )
-    logits = _target_logits(vh, tw) if logits_dtype == "float32" else (vh @ tw.T)
+    logits = vh @ tw.T
     ref, ref_grad = _run(
         lambda x: fl.fused_linear_compound(
             x,
@@ -151,7 +104,6 @@ def test_matches_materialized_targets(dtype, names, vocab, logits_dtype):
             names,
             metric_terms=("tv",),
             chunk_rows=128,
-            logits_dtype=logits_dtype,
         ),
         h,
         names,

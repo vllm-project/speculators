@@ -1,4 +1,4 @@
-Source: https://github.com/vllm-project/vllm/commit/555978f8cf2cd21b22adba5d09d5f6e9df357714 (PR #60229 snapshot from 2026-10-27), without local source changes. Check out this commit and install its Python source with compatible precompiled extensions before running the commands below.
+Source: https://github.com/vllm-project/vllm/commit/cebe1097232eaaba46aeae230dfe0887c88f634f (PR #60229 as merged on 2026-10-29). The measurements used the PR's 2026-10-27 snapshot 555978f8cf, without local source changes; that commit is no longer on GitHub. Check out this commit and install its Python source with compatible precompiled extensions before running the commands below.
 
 Qwen3.8-27B BF16 + RadixArk DSpark v2, K15, target width16, TP2, 2 B300 GPUs per method.
 
