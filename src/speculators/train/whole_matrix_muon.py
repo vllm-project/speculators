@@ -3,46 +3,47 @@
 ``torch.optim.Muon`` runs Newton-Schulz on FSDP2's row-sharded ``DTensor`` parameters
 through DTensor's generic matmul rules, which move rows between ranks inside the
 iterations and make the update depend on the world size. Here each matrix's rows go to
-one owner rank, which runs torch's Newton-Schulz on the whole matrix and sends the
-result's rows back.
+one owner rank, which runs :func:`~speculators.train.muon.zeropower_via_newtonschulz`
+on the whole matrix and sends the result's rows back; local momentum and weight updates
+use the fused Triton kernels when eligible.
 """
 
 from collections import defaultdict
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
-from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
-from torch.optim._muon import muon as torch_muon
+from torch.optim._muon import _adjust_lr
 from torch.optim.optimizer import _to_scalar
+
+from speculators.train.muon import (
+    _apply_update,
+    _fusable,
+    _momentum_update,
+    _step_group,
+    zeropower_via_newtonschulz,
+)
 
 __all__ = ["Muon"]
 
-_HYPERPARAMETERS = (
-    "lr",
-    "weight_decay",
-    "momentum",
-    "nesterov",
-    "ns_coefficients",
-    "ns_steps",
-    "eps",
-    "adjust_lr_fn",
-)
-
 
 class Muon(torch.optim.Muon):
-    """``torch.optim.Muon`` that updates row-sharded matrices exactly as unsharded ones.
+    """``torch.optim.Muon`` that updates row-sharded matrices as unsharded ones.
 
-    Each rank gathers at most one whole matrix at a time. Parameters that are not
-    ``Shard(0)`` ``DTensor``s take torch's own update, and the state is
+    Each rank gathers at most one whole matrix at a time and runs
+    :func:`~speculators.train.muon.zeropower_via_newtonschulz` on it; local
+    momentum and weight updates use the fused Triton kernels when eligible.
+    Parameters that are not ``Shard(0)`` ``DTensor``s take
+    :class:`~speculators.train.muon.Muon`'s update, and the state layout is
     ``torch.optim.Muon``'s, so checkpoints load into either.
     """
 
     @torch.no_grad()
     def step(self, closure=None):
+        """Performs a single optimization step."""
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -51,17 +52,16 @@ class Muon(torch.optim.Muon):
             params: list[Tensor] = []
             grads: list[Tensor] = []
             buffers: list[Tensor] = []
-            has_complex = self._init_group(group, params, grads, buffers)
-            hyperparameters = {key: group[key] for key in _HYPERPARAMETERS}
+            if self._init_group(group, params, grads, buffers):
+                raise ValueError("Complex parameters are not supported")
             by_mesh = _row_sharded_by_mesh(params)
             sharded = {i for indices in by_mesh.values() for i in indices}
             rest = [i for i in range(len(params)) if i not in sharded]
-            torch_muon(
+            _step_group(
+                group,
                 [params[i] for i in rest],
                 [grads[i] for i in rest],
                 [buffers[i] for i in rest],
-                **hyperparameters,
-                has_complex=has_complex,
             )
             for mesh, indices in by_mesh.items():
                 _sharded_muon(
@@ -70,7 +70,7 @@ class Muon(torch.optim.Muon):
                     _local_rows(params, indices),
                     _local_rows(grads, indices),
                     _local_rows(buffers, indices),
-                    **hyperparameters,
+                    group,
                 )
         return loss
 
@@ -95,28 +95,40 @@ def _sharded_muon(
     params: list[Tensor],
     grads: list[Tensor],
     buffers: list[Tensor],
-    *,
-    lr: float,
-    weight_decay: float,
-    momentum: float,
-    nesterov: bool,
-    ns_coefficients: tuple[float, float, float],
-    ns_steps: int,
-    eps: float,
-    adjust_lr_fn: str | None,
+    group: dict[str, Any],
 ) -> None:
-    """Torch's single-tensor Muon on local rows, Newton-Schulz on whole matrices."""
-    scalar_lr = _to_scalar(lr)
-    updates = []
-    for grad, buffer in zip(grads, buffers, strict=True):
-        buffer.lerp_(grad, 1 - momentum)
-        updates.append(grad.lerp(buffer, momentum) if nesterov else buffer)
+    """Muon momentum and weight updates on local rows, Newton-Schulz whole."""
+    scalar_lr = _to_scalar(group["lr"])
+    momentum = group["momentum"]
+    nesterov = group["nesterov"]
+    decay = 1 - scalar_lr * group["weight_decay"]
+    updates: list[Tensor] = []
+    fused_flags: list[bool] = []
+    for param, grad, buffer in zip(params, grads, buffers, strict=True):
+        fused = _fusable(param, grad, buffer, momentum)
+        fused_flags.append(fused)
+        if fused:
+            updates.append(_momentum_update(grad, buffer, momentum, nesterov))
+        else:
+            buffer.lerp_(grad, 1 - momentum)
+            updates.append(grad.lerp(buffer, momentum) if nesterov else buffer)
     orthogonalized = _orthogonalize_whole(
-        updates, shapes, mesh, ns_coefficients, ns_steps, eps
+        updates,
+        shapes,
+        mesh,
+        group["ns_coefficients"],
+        group["ns_steps"],
+        group["eps"],
     )
-    for param, update, shape in zip(params, orthogonalized, shapes, strict=True):
-        param.mul_(1 - scalar_lr * weight_decay)
-        param.add_(update, alpha=-_adjust_lr(scalar_lr, adjust_lr_fn, shape))
+    for param, update, shape, fused in zip(
+        params, orthogonalized, shapes, fused_flags, strict=True
+    ):
+        step_size = -_adjust_lr(scalar_lr, group["adjust_lr_fn"], shape)
+        if fused:
+            _apply_update(param, update, decay, step_size)
+        else:
+            param.mul_(decay)
+            param.add_(update, alpha=step_size)
 
 
 def _orthogonalize_whole(
@@ -182,7 +194,7 @@ def _orthogonalize_round(
     )
     sent_back = whole.new_empty(0)
     if is_owner:
-        result = _zeropower_via_newtonschulz(
+        result = zeropower_via_newtonschulz(
             whole.view(sum(rows[rank]), columns[rank]), ns_coefficients, ns_steps, eps
         )
         sent_back = result.flatten()
