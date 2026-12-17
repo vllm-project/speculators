@@ -8,13 +8,21 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from speculators.train import cli as train_cli
 
 DRAFT_VOCAB_SIZE = 32000
 
 
-def _args(data_path: Path, draft_vocab_size: int | None) -> argparse.Namespace:
+def _args(
+    data_path: Path,
+    draft_vocab_size: int | None,
+    *,
+    from_pretrained: str = "",
+    save_path: str | None = None,
+    no_resume_from_checkpoint: bool = False,
+) -> argparse.Namespace:
     return argparse.Namespace(
         d2t_path=None,
         t2d_path=None,
@@ -23,6 +31,10 @@ def _args(data_path: Path, draft_vocab_size: int | None) -> argparse.Namespace:
         draft_vocab_size=draft_vocab_size,
         verifier_name_or_path="dummy-verifier",
         trust_remote_code=False,
+        from_pretrained=from_pretrained,
+        save_path=save_path,
+        no_resume_from_checkpoint=no_resume_from_checkpoint,
+        draft_attn_impl="sdpa",
     )
 
 
@@ -378,3 +390,220 @@ def test_parse_vocab_mappings_broadcasts_to_nonzero_rank(
     assert not (tmp_path / "d2t-4.npy").exists()
     assert not (tmp_path / "t2d-4.npy").exists()
     broadcast_mock.assert_called_once()
+
+
+def test_parse_vocab_mappings_preserves_pretrained_checkpoint_over_stale_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    stale_d2t = np.zeros(4, dtype=np.int64)
+    stale_t2d = np.array([True, True, True, True, False, False, False, False])
+    np.save(data_dir / "d2t-4.npy", stale_d2t)
+    np.save(data_dir / "t2d-4.npy", stale_t2d)
+    torch.save({0: 100, 1: 80, 2: 60, 3: 40}, data_dir / "token_freq.pt")
+
+    ckpt_dir = tmp_path / "pretrained_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text("{}")
+    (ckpt_dir / "model.safetensors").write_bytes(b"")
+
+    regen = Mock(side_effect=AssertionError("checkpoint load must not regenerate"))
+    monkeypatch.setattr(train_cli, "_generate_vocab_mappings", regen)
+
+    args = _args(data_dir, 4, from_pretrained=str(ckpt_dir))
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(args)
+
+    assert d2t is None
+    assert t2d is None
+    assert draft_vocab_size == 4
+    regen.assert_not_called()
+    assert np.array_equal(np.load(data_dir / "d2t-4.npy"), stale_d2t)
+    assert np.array_equal(np.load(data_dir / "t2d-4.npy"), stale_t2d)
+
+    captured: dict[str, object] = {}
+
+    class _FakeModel:
+        config_class = SimpleNamespace(
+            from_pretrained=lambda _path: SimpleNamespace(
+                draft_vocab_size=4,
+                transformer_layer_config=SimpleNamespace(_attn_implementation=None),
+            )
+        )
+
+        @classmethod
+        def from_pretrained(cls, path, *, config, t2d, d2t, verifier):
+            captured["path"] = path
+            captured["t2d"] = t2d
+            captured["d2t"] = d2t
+            captured["verifier"] = verifier
+            return "LOADED_MODEL"
+
+    built = train_cli.build_draft_model(
+        args,
+        _FakeModel,  # type: ignore[arg-type]
+        t2d,
+        d2t,
+        draft_vocab_size,
+    )
+    assert built == "LOADED_MODEL"
+    assert captured["t2d"] is None
+    assert captured["d2t"] is None
+
+
+def test_build_draft_model_rejects_mismatched_draft_vocab_size_for_pretrained(
+    tmp_path: Path,
+):
+    ckpt_dir = tmp_path / "pretrained_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text("{}")
+    (ckpt_dir / "model.safetensors").write_bytes(b"")
+
+    class _FakeModel:
+        config_class = SimpleNamespace(
+            from_pretrained=lambda _path: SimpleNamespace(
+                draft_vocab_size=8,
+                transformer_layer_config=SimpleNamespace(_attn_implementation=None),
+            )
+        )
+
+    args = _args(tmp_path, 4, from_pretrained=str(ckpt_dir))
+    with pytest.raises(ValueError, match=r"draft_vocab_size=8.*--draft-vocab-size=4"):
+        train_cli.build_draft_model(
+            args,
+            _FakeModel,  # type: ignore[arg-type]
+            None,
+            None,
+            4,
+        )
+
+
+def test_parse_vocab_mappings_refreshes_stale_cache_for_config_only_from_pretrained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    np.save(data_dir / "d2t-4.npy", np.zeros(4, dtype=np.int64))
+    np.save(
+        data_dir / "t2d-4.npy",
+        np.array([True, True, True, True, False, False, False, False]),
+    )
+    torch.save({0: 100, 1: 80, 2: 60, 3: 40}, data_dir / "token_freq.pt")
+
+    config_only_dir = tmp_path / "config_only"
+    config_only_dir.mkdir()
+    (config_only_dir / "config.json").write_text("{}")
+
+    monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli, "_get_reserved_token_ids", lambda *_args, **_kwargs: [6, 7]
+    )
+
+    args = _args(data_dir, 4, from_pretrained=str(config_only_dir))
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(args)
+
+    assert draft_vocab_size == 4
+    assert (torch.arange(4, dtype=torch.long) + d2t).tolist() == [0, 1, 6, 7]
+    assert t2d[6].item() is True
+    assert t2d[7].item() is True
+
+
+def test_parse_vocab_mappings_keeps_stale_cache_when_resuming_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    stale_d2t = np.zeros(4, dtype=np.int64)
+    stale_t2d = np.array([True, True, True, True, False, False, False, False])
+    np.save(data_dir / "d2t-4.npy", stale_d2t)
+    np.save(data_dir / "t2d-4.npy", stale_t2d)
+    torch.save({0: 100, 1: 80, 2: 60, 3: 40}, data_dir / "token_freq.pt")
+
+    save_dir = tmp_path / "checkpoints"
+    epoch_dir = save_dir / "0"
+    epoch_dir.mkdir(parents=True)
+    # Non-resumable entries must be ignored when selecting the latest epoch.
+    (save_dir / "interrupted").mkdir()
+    (save_dir / "notes").mkdir()
+    (save_dir / "checkpoint_best").symlink_to(epoch_dir)
+
+    ckpt_d2t = torch.tensor([0, 0, 0, 0], dtype=torch.long)
+    ckpt_t2d = torch.tensor([True, True, True, True, False, False, False, False])
+    save_file({"d2t": ckpt_d2t, "t2d": ckpt_t2d}, str(epoch_dir / "model.safetensors"))
+
+    monkeypatch.setattr(train_cli, "get_target_vocab_size", lambda *_args, **_kwargs: 8)
+    monkeypatch.setattr(
+        train_cli, "_get_reserved_token_ids", lambda *_args, **_kwargs: [6, 7]
+    )
+
+    # Even if the disk cache is stale or deleted, resume reuses the checkpoint buffers.
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(
+        _args(data_dir, 4, save_path=str(save_dir))
+    )
+    assert draft_vocab_size == 4
+    assert torch.equal(d2t, ckpt_d2t)
+    assert torch.equal(t2d, ckpt_t2d)
+    assert np.array_equal(np.load(data_dir / "d2t-4.npy"), stale_d2t)
+
+    (data_dir / "d2t-4.npy").unlink()
+    (data_dir / "t2d-4.npy").unlink()
+    d2t_missing, t2d_missing, _ = train_cli.parse_vocab_mappings(
+        _args(data_dir, 4, save_path=str(save_dir))
+    )
+    assert torch.equal(d2t_missing, ckpt_d2t)
+    assert torch.equal(t2d_missing, ckpt_t2d)
+
+    # Opting out of resume allows fresh regeneration with reserved tokens.
+    d2t_fresh, t2d_fresh, _ = train_cli.parse_vocab_mappings(
+        _args(
+            data_dir,
+            4,
+            save_path=str(save_dir),
+            no_resume_from_checkpoint=True,
+        )
+    )
+    assert (torch.arange(4, dtype=torch.long) + d2t_fresh).tolist() == [0, 1, 6, 7]
+    assert t2d_fresh[6].item() is True
+    assert t2d_fresh[7].item() is True
+
+
+def test_parse_vocab_mappings_explicit_paths_override_pretrained_checkpoint(
+    tmp_path: Path,
+):
+    ckpt_dir = tmp_path / "pretrained_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text("{}")
+    (ckpt_dir / "model.safetensors").write_bytes(b"")
+
+    custom_d2t = np.array([0, 0, 4, 4], dtype=np.int64)
+    custom_t2d = np.array([True, True, False, False, False, False, True, True])
+    np.save(tmp_path / "custom_d2t.npy", custom_d2t)
+    np.save(tmp_path / "custom_t2d.npy", custom_t2d)
+
+    args = _args(tmp_path, 4, from_pretrained=str(ckpt_dir))
+    args.d2t_path = str(tmp_path / "custom_d2t.npy")
+    args.t2d_path = str(tmp_path / "custom_t2d.npy")
+
+    d2t, t2d, draft_vocab_size = train_cli.parse_vocab_mappings(args)
+
+    assert draft_vocab_size == 4
+    assert torch.equal(d2t, torch.from_numpy(custom_d2t))
+    assert torch.equal(t2d, torch.from_numpy(custom_t2d))
+
+
+def test_parse_vocab_mappings_resumed_checkpoint_rejects_mismatched_size(
+    tmp_path: Path,
+):
+    save_dir = tmp_path / "checkpoints"
+    epoch_dir = save_dir / "0"
+    epoch_dir.mkdir(parents=True)
+    save_file(
+        {
+            "d2t": torch.zeros(4, dtype=torch.long),
+            "t2d": torch.tensor([True, True, True, True, False, False, False, False]),
+        },
+        str(epoch_dir / "model.safetensors"),
+    )
+
+    with pytest.raises(ValueError, match=r"d2t size 4.*--draft-vocab-size requires 8"):
+        train_cli.parse_vocab_mappings(_args(tmp_path, 8, save_path=str(save_dir)))

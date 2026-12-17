@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 import transformers
 from packaging import version
+from safetensors import safe_open
 from transformers import DeepseekV3Config, LlamaConfig, PretrainedConfig, Qwen3Config
 from transformers.models.auto.configuration_auto import AutoConfig
 
@@ -536,6 +537,70 @@ def _generate_vocab_mappings(
     return d2t, t2d, draft_vocab_size
 
 
+def _is_pretrained_checkpoint(args: argparse.Namespace) -> bool:
+    """Return True when ``--from-pretrained`` targets a checkpoint with weights."""
+    from_pretrained = getattr(args, "from_pretrained", "")
+    return bool(from_pretrained) and not is_config_only_dir(from_pretrained)
+
+
+def _latest_resumable_checkpoint_model_path(args: argparse.Namespace) -> Path | None:
+    """Return ``save_path/<last_epoch>/model.safetensors`` if resume will load it."""
+    if getattr(args, "no_resume_from_checkpoint", False):
+        return None
+    save_path = getattr(args, "save_path", None)
+    save_dir = Path(save_path) if save_path else None
+    if save_dir is None or not save_dir.is_dir():
+        return None
+
+    epochs: list[int] = []
+    for entry in save_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            epoch = int(entry.name)
+        except ValueError:
+            continue
+        if epoch >= 0:
+            epochs.append(epoch)
+    if not epochs:
+        return None
+
+    model_path = save_dir / str(max(epochs)) / "model.safetensors"
+    return model_path if model_path.is_file() else None
+
+
+def _load_resumable_checkpoint_vocab_mappings(
+    args: argparse.Namespace,
+) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+    """Load ``(d2t, t2d, draft_vocab_size)`` from the latest resumable checkpoint."""
+    model_path = _latest_resumable_checkpoint_model_path(args)
+    if model_path is None:
+        return None
+
+    with safe_open(str(model_path), framework="pt", device="cpu") as f:
+        keys = set(f.keys())
+        if "d2t" not in keys or "t2d" not in keys:
+            return None
+        d2t = f.get_tensor("d2t")
+        t2d = f.get_tensor("t2d")
+
+    if t2d.ndim != 1 or not bool(torch.any(t2d).item()):
+        return None
+
+    draft_vocab_size = d2t.shape[0]
+    if args.draft_vocab_size is not None and draft_vocab_size != args.draft_vocab_size:
+        raise ValueError(
+            f"Resumed checkpoint '{model_path}' has d2t size {draft_vocab_size}, "
+            f"but --draft-vocab-size requires {args.draft_vocab_size}."
+        )
+    logger.info(
+        "Resuming from checkpoint '%s'; reusing its saved t2d/d2t vocab mappings "
+        "so verifier_lm_head stays aligned with the resumed checkpoint.",
+        model_path,
+    )
+    return d2t, t2d, draft_vocab_size
+
+
 def _load_or_refresh_cached_mappings(
     args: argparse.Namespace,
     data_path: Path,
@@ -594,6 +659,19 @@ def _resolve_vocab_mappings(args: argparse.Namespace):
     """
     if args.d2t_path or args.t2d_path:
         return _load_mappings(args.d2t_path, args.t2d_path, args.draft_vocab_size), None
+
+    if _is_pretrained_checkpoint(args):
+        if args.draft_vocab_size is not None:
+            logger.info(
+                "Loading pretrained checkpoint '%s'; skipping cached vocab mapping "
+                "resolution so the checkpoint's saved t2d/d2t buffers are preserved.",
+                args.from_pretrained,
+            )
+        return (None, None, args.draft_vocab_size), None
+
+    resumed_mappings = _load_resumable_checkpoint_vocab_mappings(args)
+    if resumed_mappings is not None:
+        return resumed_mappings, None
 
     data_path = Path(args.data_path)
     if args.draft_vocab_size is not None:
@@ -735,6 +813,16 @@ def build_draft_model(
         # the CLI selection before construction -- mirroring from_training_args.
         config = model_class.config_class.from_pretrained(args.from_pretrained)
         config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
+        if (
+            draft_vocab_size is not None
+            and getattr(config, "draft_vocab_size", None) is not None
+            and config.draft_vocab_size != draft_vocab_size
+        ):
+            raise ValueError(
+                f"Pretrained checkpoint '{args.from_pretrained}' has "
+                f"draft_vocab_size={config.draft_vocab_size}, which does not "
+                f"match --draft-vocab-size={draft_vocab_size}."
+            )
         return model_class.from_pretrained(
             args.from_pretrained,
             config=config,
