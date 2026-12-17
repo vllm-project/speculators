@@ -18,6 +18,7 @@ from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.config import DSparkSpeculatorConfig
 from speculators.models.dspark.core import DSparkDraftModel
 from speculators.proposals.greedy import GreedyTokenProposalConfig
+from speculators.train.vocab_mapping import build_vocab_mappings_from_distribution
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -174,9 +175,8 @@ def test_checkpoint_weights_take_precedence(monkeypatch: pytest.MonkeyPatch):
 
 def _new_vocab_mapping() -> tuple[torch.Tensor, torch.Tensor]:
     """A 16-token mapping that differs from the one _make_model sets (0..15)."""
-    d2t = torch.tensor([*range(4, 16), 40, 41, 42, 43])
-    t2d = torch.zeros(VERIFIER_VOCAB, dtype=torch.bool)
-    t2d[d2t] = True
+    token_freq = dict.fromkeys([*range(4, 16), *range(40, 44)], 1)
+    d2t, t2d = build_vocab_mappings_from_distribution(token_freq, 16, VERIFIER_VOCAB)
     return t2d, d2t
 
 
@@ -188,6 +188,7 @@ def test_new_vocab_mapping_reloads_lm_head(
     model = _make_model(DFlashDraftModel, draft_vocab_size=16)
     if not checkpoint_has_mapping:
         cast("torch.Tensor", model.t2d).zero_()
+        cast("torch.Tensor", model.d2t).zero_()
     model.save_pretrained(tmp_path)
     fake = _fake_verifier()
     monkeypatch.setattr(
