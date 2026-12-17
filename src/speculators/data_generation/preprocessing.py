@@ -6,7 +6,7 @@ from typing import Literal, TypedDict
 
 import torch
 from datasets import Dataset as HFDataset
-from datasets import List, Value, concatenate_datasets, load_dataset
+from datasets import Features, List, Value, concatenate_datasets, load_dataset
 from huggingface_hub import hf_hub_download
 from transformers import (
     AutoProcessor,
@@ -779,6 +779,35 @@ def _load_hf_jsonl_file(spec: str) -> tuple[HFDataset, None]:
     return load_dataset("json", data_files=local_path, split="train"), None
 
 
+# Speculator JSONL carries token ids, not conversations. Pin the dtypes so
+# `datasets` cannot infer them from the first rows of a shard.
+_SPEC_FEATURES = Features(
+    {
+        "input_ids": List(Value("int32")),
+        "loss_mask": List(Value("int64")),
+        "text": Value("string"),
+    }
+)
+
+
+def _speculator_json_features(path: str) -> Features | None:
+    """Return the speculator schema when a local JSONL row is already tokenized."""
+    try:
+        with open(path) as handle:
+            line = handle.readline()
+    except OSError:
+        return None
+    if not line.strip():
+        return None
+    try:
+        row = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(row, dict) and {"input_ids", "loss_mask", "text"} <= row.keys():
+        return _SPEC_FEATURES
+    return None
+
+
 def load_raw_dataset(
     train_data_path: str,
 ) -> tuple[HFDataset, None]:
@@ -807,7 +836,15 @@ def load_raw_dataset(
 
     # 2. Local file
     if train_data_path.endswith((".jsonl", ".json")):
-        return load_dataset("json", data_files=train_data_path, split="train"), None
+        return (
+            load_dataset(
+                "json",
+                data_files=train_data_path,
+                split="train",
+                features=_speculator_json_features(train_data_path),
+            ),
+            None,
+        )
 
     # 3. Local directory
     path = Path(train_data_path)
