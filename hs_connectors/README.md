@@ -10,6 +10,10 @@ The package should be installed alongside Speculators as well as within the same
 
 The filesystem backend enables the transfer of hidden states between vLLM and Speculators on a single node with a shared filesystem. Hidden states are serialized as safetensors files with file-lock synchronization to prevent partial reads. Cached samples are stored by index and can be reused across training runs.
 
+Set `HS_READONLY_VIEWS=1` to load safetensors samples as read-only `mmap`
+views instead of copying every tensor into the worker heap. The data path must
+not mutate loaded tensors in place while this is enabled.
+
 ### Mooncake
 
 The Mooncake backend enables multi-node training by transferring hidden states between vLLM and Speculators across nodes over TCP, RDMA, or Ascend, without requiring a shared filesystem. It uses a Mooncake distributed key-value store where each sample is written as a single object under a sanitized request ID; the put is atomic, so the object becoming visible means the sample is complete and ready for consumption. This follows a similar pattern to disaggregated prefill and decode.
