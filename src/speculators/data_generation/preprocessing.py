@@ -532,6 +532,8 @@ def _row_render_params(metadata: object) -> dict:
         return {}
     params: dict = {}
     sp = metadata.get("sampling_params")
+    if sp is None:
+        return params
     if not isinstance(sp, dict):
         _warn_render_param(
             f"metadata.sampling_params is not a dict ({type(sp).__name__})"
