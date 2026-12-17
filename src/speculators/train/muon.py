@@ -76,7 +76,7 @@ def _mirror_lower_blocks(out: Tensor, block_rows: int) -> None:
     loop), so a Triton-less CUDA build takes the reference path, not this one.
     """
     size = out.size(0)
-    if out.is_cuda:
+    if out.is_cuda and HAS_TRITON:
         grid = (size // _MIRROR_TILE, size // _MIRROR_TILE)
         _mirror_lower_blocks_kernel[grid](
             out, out.stride(0), block_rows, TILE=_MIRROR_TILE
