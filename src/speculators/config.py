@@ -336,8 +336,6 @@ class SpeculatorModelConfig(PydanticClassRegistryMixin, PretrainedConfig):
         spec = self.speculators_config
         if spec and spec.verifier.aux_hidden_state:
             decoder["aux_hidden_state"] = spec.verifier.aux_hidden_state
-        else:
-            decoder.pop("aux_hidden_state", None)
         return decoder
 
     @field_validator("transformer_layer_config", mode="before", check_fields=False)
