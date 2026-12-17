@@ -1,6 +1,7 @@
 import functools
 import json
 import logging
+import os
 import shutil
 from abc import abstractmethod
 from pathlib import Path
@@ -67,14 +68,119 @@ class BaseCheckpointer:
         ...
     """
 
+    # Checkpoints are written into a hidden staging directory and only promoted
+    # to their final epoch directory once every file is on disk. An interrupted
+    # save therefore leaves the previous complete checkpoint untouched.
+    STAGING_PREFIX = ".staging-"
+    PREVIOUS_PREFIX = ".previous-"
+
     def __init__(self, path: Path | str):
         self.path = Path(path)
+        self._recover_incomplete_save()
         self.previous_epoch = self._get_previous_epoch()
 
         if self.previous_epoch != -1:
             self.prev_path: Path | None = self.path / str(self.previous_epoch)
         else:
             self.prev_path = None
+
+    @staticmethod
+    def _fsync_file(path: Path) -> None:
+        with path.open("rb") as handle:
+            os.fsync(handle.fileno())
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        try:
+            dir_fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            # Some network filesystems reject fsync on directories; the data
+            # files are still synced individually.
+            pass
+        finally:
+            os.close(dir_fd)
+
+    def _fsync_checkpoint_tree(self, root: Path) -> None:
+        for child in root.rglob("*"):
+            if child.is_file() and not child.is_symlink():
+                self._fsync_file(child)
+        self._fsync_directory(root)
+
+    def staging_path(self, epoch: int | str) -> Path:
+        return self.path / f"{self.STAGING_PREFIX}{epoch}"
+
+    def previous_path(self, epoch: int | str) -> Path:
+        return self.path / f"{self.PREVIOUS_PREFIX}{epoch}"
+
+    def _recover_incomplete_save(self) -> None:
+        """Restore the last complete checkpoint after a crash during promotion.
+
+        A promote renames the live epoch directory to ``.previous-<epoch>`` and
+        then the staging directory into place. If the process dies between the
+        two renames, the live directory is missing and the previous one holds
+        the last good checkpoint, so restore it. Leftover staging directories
+        are incomplete and are removed.
+        """
+        # Every rank must reach the barrier: save_path can be node-local, so
+        # only rank 0 may see the recovery directories. Check the rank before
+        # the path, or the other ranks return while rank 0 waits.
+        if is_distributed() and get_rank() != 0:
+            dist.barrier()
+            return
+        recovered: list[str] = []
+        if self.path.exists():
+            for child in list(self.path.iterdir()):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                if child.name.startswith(self.STAGING_PREFIX):
+                    shutil.rmtree(child, ignore_errors=True)
+                elif child.name.startswith(self.PREVIOUS_PREFIX):
+                    epoch = child.name[len(self.PREVIOUS_PREFIX) :]
+                    final = self.path / epoch
+                    if final.exists():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.replace(final)
+                        recovered.append(epoch)
+        if recovered:
+            self._fsync_directory(self.path)
+            logger.warning(
+                "Recovered checkpoint(s) %s from an interrupted save.", recovered
+            )
+        if is_distributed():
+            dist.barrier()
+
+    def begin_checkpoint(self, epoch: int | str) -> Path:
+        """Return an empty staging directory for *epoch* (rank 0 creates it)."""
+        staging = self.staging_path(epoch)
+        if not is_distributed() or get_rank() == 0:
+            shutil.rmtree(staging, ignore_errors=True)
+            staging.mkdir(parents=True)
+        if is_distributed():
+            dist.barrier()
+        return staging
+
+    @_rank0_only
+    def promote_checkpoint(self, epoch: int | str, staging: Path) -> None:
+        """Durably publish a fully written staging directory as *epoch*."""
+        final = self.path / str(epoch)
+        previous = self.previous_path(epoch)
+        self._fsync_checkpoint_tree(staging)
+        shutil.rmtree(previous, ignore_errors=True)
+        if final.exists():
+            final.replace(previous)
+        staging.replace(final)
+        self._fsync_directory(self.path)
+        shutil.rmtree(previous, ignore_errors=True)
+
+    def discard_checkpoint(self, staging: Path) -> None:
+        """Drop a staging directory after a failed save (rank 0 only)."""
+        if not is_distributed() or get_rank() == 0:
+            shutil.rmtree(staging, ignore_errors=True)
 
     @abstractmethod
     def load_model_state_dict(
@@ -106,12 +212,19 @@ class BaseCheckpointer:
                 param_group["lr"] = lr
 
     @_rank0_only
-    def save_scheduler_state_dict(self, scheduler: SchedulerOrList, epoch: int | str):
+    def save_scheduler_state_dict(
+        self,
+        scheduler: SchedulerOrList,
+        epoch: int | str,
+        dest: Path | None = None,
+    ):
         schedulers = _as_list(scheduler)
         state_dicts = [sched.state_dict() for sched in schedulers]
         # Preserve the legacy single-scheduler format when there is only one.
         payload = state_dicts[0] if len(state_dicts) == 1 else state_dicts
-        torch.save(payload, self.scheduler_path(epoch))
+        target = Path(dest) if dest is not None else self.path / str(epoch)
+        target.mkdir(parents=True, exist_ok=True)
+        torch.save(payload, target / "scheduler_state_dict.pt")
 
     @abstractmethod
     def save_checkpoint(
@@ -120,6 +233,7 @@ class BaseCheckpointer:
         optimizer: OptimizerOrList,
         epoch: int | str,
         float_dtype: torch.dtype = torch.bfloat16,
+        dest: Path | None = None,
     ):
         raise NotImplementedError
 
@@ -131,6 +245,8 @@ class BaseCheckpointer:
             if d.is_symlink():
                 continue  # skip descriptive symlinks like epoch0_step16626
             if d.is_dir():
+                if d.name.startswith((self.STAGING_PREFIX, self.PREVIOUS_PREFIX)):
+                    continue
                 if d.name == "interrupted":
                     logger.warning(
                         f"Found interrupted checkpoint at {d}. "
@@ -164,16 +280,30 @@ class BaseCheckpointer:
 
     TRAIN_COMMAND_FILENAME = "train_command.txt"
 
-    def _copy_train_command(self, epoch: int | str) -> None:
+    def _copy_train_command(self, epoch: int | str, dest: Path | None = None) -> None:
         src = self.path / self.TRAIN_COMMAND_FILENAME
         if src.exists():
-            shutil.copy2(src, self.path / str(epoch) / self.TRAIN_COMMAND_FILENAME)
+            target = Path(dest) if dest is not None else self.path / str(epoch)
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target / self.TRAIN_COMMAND_FILENAME)
 
     @_rank0_only
-    def save_val_metrics(self, epoch: int, val_metrics: dict[str, float]):
-        path = self.val_metrics_path(epoch)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(val_metrics))
+    def save_val_metrics(
+        self,
+        epoch: int,
+        val_metrics: dict[str, float],
+        dest: Path | None = None,
+    ):
+        directory = Path(dest) if dest is not None else self.path / str(epoch)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "val_metrics.json"
+        temporary = path.with_name(f".{path.name}.tmp")
+        with temporary.open("w") as handle:
+            handle.write(json.dumps(val_metrics))
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+        self._fsync_directory(directory)
 
     def load_best_val_loss(self) -> float | None:
         best_epoch = self.read_best_epoch()
@@ -350,13 +480,16 @@ class SingleGPUCheckpointer(BaseCheckpointer):
         optimizer: OptimizerOrList,
         epoch: int | str,
         float_dtype: torch.dtype = torch.bfloat16,
+        dest: Path | None = None,
     ):
+        target = Path(dest) if dest is not None else self.path / str(epoch)
+        target.mkdir(parents=True, exist_ok=True)
         raw_model: PreTrainedModel = (
             model.module if isinstance(model, DistributedDataParallel) else model
         )  # type: ignore[assignment]
         model_state_dict = convert_float_dtype(raw_model.state_dict(), float_dtype)
-        raw_model.save_pretrained(self.path / str(epoch), state_dict=model_state_dict)
-        patch_config_dtype(self.path / str(epoch) / "config.json", float_dtype)
+        raw_model.save_pretrained(target, state_dict=model_state_dict)
+        patch_config_dtype(target / "config.json", float_dtype)
 
         optimizers = _as_list(optimizer)
         state_dicts = [
@@ -364,8 +497,8 @@ class SingleGPUCheckpointer(BaseCheckpointer):
         ]
         # Preserve the legacy single-optimizer format when there is only one.
         payload = state_dicts[0] if len(state_dicts) == 1 else state_dicts
-        torch.save(payload, self.optimizer_path(epoch))
-        self._copy_train_command(epoch)
+        torch.save(payload, target / "optimizer_state_dict.pt")
+        self._copy_train_command(epoch, dest=target)
 
 
 class DistributedCheckpointer(BaseCheckpointer):
@@ -431,7 +564,9 @@ class DistributedCheckpointer(BaseCheckpointer):
         optimizer: OptimizerOrList,
         epoch: int | str,
         float_dtype: torch.dtype = torch.bfloat16,
+        dest: Path | None = None,
     ):
+        target = Path(dest) if dest is not None else self.path / str(epoch)
         model_state_dict = get_model_state_dict(
             model, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
         )
@@ -446,9 +581,10 @@ class DistributedCheckpointer(BaseCheckpointer):
 
         if get_rank() == 0:
             # Only rank 0 saves the checkpoint
-            model.save_pretrained(self.path / str(epoch), state_dict=model_state_dict)
-            patch_config_dtype(self.path / str(epoch) / "config.json", float_dtype)
-            torch.save(optimizer_state_dict, self.optimizer_path(epoch))
-            self._copy_train_command(epoch)
+            target.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(target, state_dict=model_state_dict)
+            patch_config_dtype(target / "config.json", float_dtype)
+            torch.save(optimizer_state_dict, target / "optimizer_state_dict.pt")
+            self._copy_train_command(epoch, dest=target)
 
         dist.barrier()
