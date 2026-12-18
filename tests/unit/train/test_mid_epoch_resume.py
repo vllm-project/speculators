@@ -74,8 +74,12 @@ class _FastSkipBatchSamplerProtocol(Protocol):
     def _generate_batches(self, epoch: int) -> list[list[int]]: ...
 
 
+class _DummyModel(nn.Identity):
+    requires_global_step = False
+
+
 def _dummy_model() -> SpeculatorModel:
-    return cast("SpeculatorModel", nn.Identity())
+    return cast("SpeculatorModel", _DummyModel())
 
 
 class _MockTrainer(Trainer):
@@ -544,6 +548,7 @@ def test_accumulation_resume_matches_large_batch_update(
     ddp.register_comm_hook(None, count_sync)
     trainer = Trainer.__new__(Trainer)
     trainer.model = cast("SpeculatorModel", ddp)
+    trainer._total_training_steps = None
     trainer.config = TrainerConfig(
         lr=0.01,
         num_epochs=1,
