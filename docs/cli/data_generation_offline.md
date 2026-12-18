@@ -9,6 +9,7 @@ Generates training data for speculator models by extracting hidden states from a
 - **Consecutive failure detection** — Aborts early after `--max-consecutive-errors` consecutive failures to avoid silently churning through the dataset when the server is unreachable.
 - **Async concurrency** — Sends multiple requests to the vLLM server in parallel, controlled by `--concurrency`, for high throughput.
 - **Output validation** — Optional `--validate-outputs` flag verifies that saved hidden states match expected token IDs and sequence lengths. This applies only to files the current run generates, so it is not a way to re-check a directory that is already complete.
+- **Shared storage path remapping** — If vLLM and the generation process mount the same shared hidden-states directory at different absolute paths, pass `--hidden-states-dir` so returned filenames are resolved under the generation process's mount before the lock check and move.
 
 ## Basic Usage
 
@@ -36,6 +37,8 @@ speculators generate-offline-data \
 ### Output Arguments
 
 - **`--output`** (str, default: `None`) Directory to save generated `.safetensors` files. Defaults to `<preprocessed-data>/hidden_states`.
+
+- **`--hidden-states-dir`** (str, default: `None`) Directory in the generation process's filesystem where the vLLM server's shared hidden-states files are mounted. When set, the filename returned by vLLM is resolved under this directory before the lock check and move. Leave unset for same-path deployments.
 
 ### Hidden States Generation Arguments
 

@@ -150,6 +150,7 @@ async def _worker(  # noqa: C901
     cancel_event: asyncio.Event,
     failure_tracker: _FailureTracker | None,
     stats: dict[str, Any],
+    hidden_states_source_dir: Path | None = None,
 ):
     """Worker that pulls items from queue and sends them to the vLLM endpoint."""
     while True:
@@ -177,6 +178,10 @@ async def _worker(  # noqa: C901
                     max_retries=max_retries,
                 )
                 vllm_s = time.perf_counter() - t_vllm
+            if hidden_states_source_dir is not None:
+                hidden_states_path = str(
+                    hidden_states_source_dir / Path(hidden_states_path).name
+                )
             lock_path = hidden_states_path + ".lock"
             if Path(lock_path).exists():  # noqa: ASYNC240
                 lock_timeout = (
@@ -285,6 +290,7 @@ async def _generate_and_save_hidden_states(
     max_consecutive_errors: int | None,
     world_size: int,
     rank: int,
+    hidden_states_source_dir: str | None = None,
 ):
     dataset = load_from_disk(preprocessed_data)
 
@@ -293,6 +299,7 @@ async def _generate_and_save_hidden_states(
     else:
         hidden_states_dir = Path(output)
     hidden_states_dir.mkdir(parents=True, exist_ok=True)
+    source_dir = Path(hidden_states_source_dir) if hidden_states_source_dir else None
 
     existing_file_indices = get_existing_hidden_state_indices(hidden_states_dir)
     existing_file_indices = _drop_unreadable_cached_files(
@@ -367,6 +374,7 @@ async def _generate_and_save_hidden_states(
                         cancel_event,
                         failure_tracker,
                         stats,
+                        hidden_states_source_dir=source_dir,
                     )
                 )
                 for _ in range(concurrency * 2)
@@ -430,6 +438,18 @@ def generate_offline_data(
             help=(
                 "Directory to save generated hidden states files "
                 "(default: {preprocessed-data}/hidden_states)"
+            ),
+        ),
+    ] = None,
+    hidden_states_source_dir: Annotated[
+        str | None,
+        typer.Option(
+            "--hidden-states-dir",
+            help=(
+                "Directory in this process's filesystem where the vLLM server's "
+                "shared hidden-states files are mounted. When set, the filename "
+                "returned by vLLM is resolved under this directory before the "
+                "lock check and move. Default: use the returned path as-is."
             ),
         ),
     ] = None,
@@ -516,6 +536,8 @@ def generate_offline_data(
         raise typer.BadParameter("--concurrency must be >= 1")
     if rank < 0 or rank >= world_size:
         raise typer.BadParameter("--rank must be in range [0, world_size)")
+    if hidden_states_source_dir and not Path(hidden_states_source_dir).is_dir():
+        raise typer.BadParameter("--hidden-states-dir must be an existing directory")
     setup_root_logger()
 
     logger.info("EAGLE Offline Data Generation")
@@ -536,6 +558,7 @@ def generate_offline_data(
                 max_consecutive_errors=max_consecutive_errors,
                 world_size=world_size,
                 rank=rank,
+                hidden_states_source_dir=hidden_states_source_dir,
             )
         )
     except KeyboardInterrupt:

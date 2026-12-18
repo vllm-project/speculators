@@ -53,6 +53,9 @@ def _run_worker(
     replies: list[dict[str, torch.Tensor]],
     *,
     validate_outputs: bool = True,
+    hidden_states_source_dir: Path | None = None,
+    returned_source_dir: str | None = None,
+    make_lock: bool = False,
 ) -> tuple[dict[str, Any], list[int]]:
     """Run ``_worker`` over ``items`` against a fake server.
 
@@ -61,12 +64,16 @@ def _run_worker(
     Returns the stats dict and the skipped indices.
     """
     server_dir = tmp_path / "server"
-    server_dir.mkdir()
+    server_dir.mkdir(exist_ok=True)
     served = iter(replies)
 
     async def fake_generate_hidden_states_async(_client, _model, item, **_kwargs):
         source_path = server_dir / f"generated_{item['idx']}.safetensors"
         save_file(next(served), source_path)
+        if make_lock:
+            source_path.with_name(f"{source_path.name}.lock").touch()
+        if returned_source_dir is not None:
+            return str(Path(returned_source_dir) / source_path.name), {}
         return str(source_path), {}
 
     monkeypatch.setattr(
@@ -104,6 +111,7 @@ def _run_worker(
                 cancel_event=asyncio.Event(),
                 failure_tracker=None,
                 stats=stats,
+                hidden_states_source_dir=hidden_states_source_dir,
             )
 
     asyncio.run(scenario())
@@ -190,6 +198,38 @@ def test_publishes_without_validation_when_disabled(monkeypatch, tmp_path, outpu
     assert stats["ok"] == 1
     assert skipped == []
     assert _token_ids(output_dir / "hs_0.safetensors") == [9, 9, 9]
+
+
+def test_remaps_returned_path_and_lock_to_local_hidden_states_dir(
+    monkeypatch, tmp_path, output_dir
+):
+    # vLLM and the generator can mount the same shared PVC at different paths.
+    # Use the generation process's mount for both the lock check and the move.
+    local_source_dir = tmp_path / "server"
+    lock_paths: list[Path] = []
+
+    async def fake_wait_for_lock_async(path, **_kwargs):
+        lock_paths.append(Path(path))
+        Path(path).unlink(missing_ok=True)
+
+    monkeypatch.setattr(mod, "wait_for_lock_async", fake_wait_for_lock_async)
+
+    stats, skipped = _run_worker(
+        monkeypatch,
+        tmp_path,
+        output_dir,
+        [{"idx": 0, "input_ids": [1, 2, 3]}],
+        [_payload([1, 2, 3])],
+        hidden_states_source_dir=local_source_dir,
+        returned_source_dir=str(tmp_path / "vllm-side-mount"),
+        make_lock=True,
+    )
+
+    assert stats["errors"] == 0
+    assert stats["ok"] == 1
+    assert skipped == []
+    assert lock_paths == [local_source_dir / "generated_0.safetensors.lock"]
+    assert _token_ids(output_dir / "hs_0.safetensors") == [1, 2, 3]
 
 
 # ---------------------------------------------------------------------------
