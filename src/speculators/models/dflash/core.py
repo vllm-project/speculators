@@ -6,7 +6,7 @@ from torch import nn
 from torch.nn.attention.flex_attention import create_block_mask, create_mask
 from transformers import PretrainedConfig
 
-from speculators.losses import LossConfig, resolve_loss_config
+from speculators.losses import LossConfig, RealContext, resolve_loss_config
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
 from speculators.models.components import BackboneInputs, BackboneOutput, BlockLayout
@@ -325,6 +325,11 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         loss_config = resolve_loss_config(
             kwargs["loss_fn"], "fused" if fused_linear else implementation
         )
+        if fused_linear and "real" in loss_config:
+            raise ValueError(
+                "Loss 'real' does not support loss_implementation='fused_linear'; "
+                "use 'fused' or 'eager'."
+            )
         gamma = kwargs.get("dflash_decay_gamma", 4.0)
         max_anchors = kwargs.get("max_anchors", 512)
         per_position_loss_weight = kwargs.get(
@@ -337,6 +342,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "max_anchors": max_anchors,
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
+            "real_rb": kwargs.get("real_rb", True),
             "fused_linear": fused_linear,
             "fused_linear_grad_mode": kwargs.get("fused_linear_grad_mode", "auto"),
         }
@@ -542,14 +548,32 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         dpace_alpha: float = 0.5,
         materialize_logits: bool = True,
         *,
+        real_rb: bool = True,
         fused_linear: bool = False,
         fused_linear_grad_mode: str = "auto",
         correction_kwargs=None,
         loss_kwargs=None,
         **backbone_kwargs,
     ):
+        has_real = loss_config is not None and "real" in loss_config
+        if has_real:
+            if fused_linear:
+                raise ValueError(
+                    "Loss 'real' does not support loss_implementation='fused_linear'; "
+                    "use 'fused' or 'eager'."
+                )
+            if self.use_draft_vocab:
+                raise ValueError(
+                    "Loss 'real' requires the full verifier vocabulary; reduced draft "
+                    "vocabularies are not supported."
+                )
         inputs, layout = self.prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
+        )
+        real_context = (
+            layout.real_context(input_ids, loss_mask, document_ids, use_rb=real_rb)
+            if has_real
+            else None
         )
         output = self.backbone(
             *inputs,
@@ -587,6 +611,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             gamma=gamma,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
+            real_context=real_context,
             **(loss_kwargs or {}),
         )
         return None, loss, metrics
@@ -614,6 +639,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         gamma: float,
         per_position_loss_weight: str,
         dpace_alpha: float,
+        real_context: RealContext | None = None,
         **_kwargs,
     ):
         metric_kwargs = {
@@ -641,5 +667,10 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             )
 
         return compute_metrics(
-            logits, targets, layout.loss_mask, self.block_size, **metric_kwargs
+            logits,
+            targets,
+            layout.loss_mask,
+            self.block_size,
+            real_context=real_context,
+            **metric_kwargs,
         )

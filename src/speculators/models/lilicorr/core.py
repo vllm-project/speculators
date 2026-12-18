@@ -106,6 +106,7 @@ class LiLiCorrDraftModel(DFlashDraftModel):
         dpace_alpha: float = 0.5,
         lilicorr_w_ce: float = 0.25,
         lilicorr_w_pen: float = 0.25,
+        real_rb: bool = True,
         fused_linear: bool = False,
         **kwargs,
     ):
@@ -125,6 +126,7 @@ class LiLiCorrDraftModel(DFlashDraftModel):
             gamma=gamma,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
+            real_rb=real_rb,
             loss_kwargs={
                 "lilicorr_w_ce": lilicorr_w_ce,
                 "lilicorr_w_pen": lilicorr_w_pen,

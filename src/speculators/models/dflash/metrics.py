@@ -9,6 +9,7 @@ import torch
 from speculators.losses import (
     CompoundLossOutput,
     LossConfig,
+    RealContext,
     compound_loss,
     compound_loss_from_hidden,
     kl_div_loss,
@@ -29,6 +30,7 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = False,
+    real_context: RealContext | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Compute loss and accuracy metrics for draft model predictions.
 
@@ -41,6 +43,8 @@ def compute_metrics(
         loss_config: Mapping of ``{name: (loss_fn, weight)}``
         per_position_loss_weight: Weighting option for per-position block-drafting loss
         dpace_alpha: Smoothing constant for D-Pace loss weighting
+        real_context: Optional block trajectory context required when ``real`` is
+            present in ``loss_config``
 
     Returns:
         Tuple of (loss, metrics_dict) where metrics_dict contains:
@@ -51,7 +55,13 @@ def compute_metrics(
               plus the verifier's bonus token (headline metric)
     """
     return _compute_metrics(
-        partial(compound_loss, logits, targets, with_ids=True),
+        partial(
+            compound_loss,
+            logits,
+            targets,
+            with_ids=True,
+            real_context=real_context,
+        ),
         loss_mask,
         block_size=block_size,
         gamma=gamma,
@@ -125,13 +135,17 @@ def _compute_metrics(
 
     # The argmaxes come from the fused loss pass when the config is all fused.
     out = loss_fn(loss_mask, pos_idx, loss_config=loss_config, decay_fn=decay_fn)
+    effective_mask = (
+        out.effective_loss_mask if out.effective_loss_mask is not None else loss_mask
+    )
     metrics = compute_base_metrics(
         out.loss.detach(),
         out.term_loss_sums,
         out.token_count,
         out.pred_ids == out.target_ids,
-        loss_mask,
+        effective_mask,
         block_size,
         sample_from_anchor,
     )
+    metrics.update(out.extra_metrics)
     return out.loss, metrics

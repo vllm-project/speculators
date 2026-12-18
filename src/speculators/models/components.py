@@ -5,6 +5,8 @@ from typing import NamedTuple
 import torch
 from torch.nn.attention.flex_attention import BlockMask
 
+from speculators.losses.real import RealContext
+
 
 class BlockLayout(NamedTuple):
     """Alignment of flattened draft slots with the original packed sequence.
@@ -35,6 +37,49 @@ class BlockLayout(NamedTuple):
             return tokens
         # Repeat the anchor and shift right: [a, b, c, d] -> [a, a, b, c].
         return torch.cat([tokens[:, :1], tokens[:, :-1]], dim=1)
+
+    def real_context(
+        self,
+        input_ids: torch.Tensor,  # [1, total_seq_len]
+        seq_loss_mask: torch.Tensor,  # [1, total_seq_len]
+        document_ids: torch.Tensor,  # [1, total_seq_len]
+        *,
+        use_rb: bool = True,
+    ) -> RealContext:
+        """Build the target-aligned token IDs and document-safe mask for REAL."""
+        shift = int(self.sample_from_anchor)
+        total_seq_len = input_ids.shape[1]
+        raw_target_idx = self.block_positions + shift
+        in_bounds = raw_target_idx < total_seq_len
+        target_idx = raw_target_idx.clamp(max=total_seq_len - 1)
+        token_ids = input_ids[:, target_idx]
+
+        block_active = (
+            self.loss_mask.view(-1, self.block_size)
+            .any(dim=-1)
+            .repeat_interleave(self.block_size)
+            .unsqueeze(0)
+        )
+        anchor_doc = document_ids[:, self.anchor_positions].repeat_interleave(
+            self.block_size, dim=1
+        )
+        same_doc = document_ids[:, target_idx] == anchor_doc
+        slot_mask = (
+            seq_loss_mask[:, target_idx].bool()
+            & in_bounds.unsqueeze(0)
+            & same_doc
+            & block_active
+        )
+        if not self.sample_from_anchor:
+            slot_mask[:, :: self.block_size] = False
+
+        return RealContext(
+            token_ids=token_ids,
+            block_size=self.block_size,
+            sample_from_anchor=self.sample_from_anchor,
+            use_rb=use_rb,
+            slot_mask=slot_mask,
+        )
 
 
 class BackboneInputs(NamedTuple):

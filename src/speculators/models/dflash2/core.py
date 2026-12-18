@@ -3,7 +3,12 @@ from typing import ClassVar
 import torch
 from transformers import PretrainedConfig
 
-from speculators.losses import LossConfig, kl_div_loss, resolve_loss_config
+from speculators.losses import (
+    LossConfig,
+    RealContext,
+    kl_div_loss,
+    resolve_loss_config,
+)
 from speculators.model import SpeculatorModel
 from speculators.models.components import BackboneOutput, BlockLayout
 from speculators.models.dflash.config import DFlashSpeculatorConfig
@@ -101,6 +106,7 @@ class DFlash2DraftModel(DFlashDraftModel):
                 "per_position_loss_weight", "fixed-exp-decay"
             ),
             "dpace_alpha": kwargs.get("dpace_alpha", 0.5),
+            "real_rb": kwargs.get("real_rb", True),
             "selector_loss_alpha": kwargs.get("selector_loss_alpha", 1.0),
             "selector_miss_policy": kwargs.get("selector_miss_policy", "strict"),
         }
@@ -122,6 +128,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
         selector_miss_policy: str = "strict",
+        real_rb: bool = True,
         **kwargs,
     ):
         return super().forward(
@@ -136,6 +143,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             max_anchors=max_anchors,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
+            real_rb=real_rb,
             correction_kwargs={"selector_miss_policy": selector_miss_policy},
             loss_kwargs={
                 "selector_loss_alpha": selector_loss_alpha,
@@ -198,6 +206,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         dpace_alpha: float,
         selector_loss_alpha=1.0,
         selector_miss_policy="strict",
+        real_context: RealContext | None = None,
         **_kwargs,
     ):
         return compute_metrics(
@@ -214,4 +223,5 @@ class DFlash2DraftModel(DFlashDraftModel):
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
             selector_miss_policy=selector_miss_policy,
+            real_context=real_context,
         )
