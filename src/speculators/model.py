@@ -5,6 +5,8 @@ This module contains the base model classes for speculative decoding implementat
 in the Speculators library.
 """
 
+import copy
+import logging
 import os
 from abc import abstractmethod
 from typing import ClassVar
@@ -13,8 +15,60 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel
 
-from speculators.config import SpeculatorModelConfig
+from speculators.config import SpeculatorModelConfig, VerifierConfig
 from speculators.utils import ClassRegistryMixin
+
+logger = logging.getLogger(__name__)
+
+
+def rebind_verifier_config(
+    config: SpeculatorModelConfig,
+    verifier: str | os.PathLike | None,
+    *,
+    cache_dir: str | os.PathLike | None = None,
+    local_files_only: bool = False,
+    token: str | bool | None = None,
+) -> SpeculatorModelConfig:
+    """Override ``config.speculators_config.verifier`` when ``verifier`` is given.
+
+    Returns a copy of ``config`` updated with the new verifier metadata so the
+    caller's config object is not mutated in place. Logs a warning when replacing
+    a different non-empty verifier recorded in the checkpoint.
+    """
+    verifier_path = os.fsdecode(verifier) if verifier else None
+    speculators_config = getattr(config, "speculators_config", None)
+    if not verifier_path or speculators_config is None:
+        return config
+
+    saved_verifier = getattr(speculators_config.verifier, "name_or_path", None)
+    if saved_verifier == verifier_path:
+        return config
+
+    if saved_verifier:
+        logger.warning(
+            "Overriding checkpoint verifier '%s' with '%s'; verifier weights "
+            "and saved config metadata will use '%s'.",
+            saved_verifier,
+            verifier_path,
+            verifier_path,
+        )
+
+    config = copy.deepcopy(config)
+    saved_architectures = list(config.speculators_config.verifier.architectures)
+    try:
+        new_verifier = VerifierConfig.from_pretrained(
+            verifier_path,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+            token=token,
+        )
+    except (KeyError, OSError, ValueError):
+        new_verifier = VerifierConfig(
+            name_or_path=verifier_path,
+            architectures=saved_architectures,
+        )
+    config.speculators_config.verifier = new_verifier
+    return config
 
 
 class DraftVocabMixin(nn.Module):
@@ -173,6 +227,14 @@ class DraftVocabMixin(nn.Module):
                 f" draft hidden size {draft_hidden_size}."
             )
 
+        verifier_vocab_size = embed_tokens_weight.shape[0]
+        expected_vocab_size = self.embed_tokens.num_embeddings
+        if verifier_vocab_size != expected_vocab_size:
+            raise ValueError(
+                f"Verifier vocab size {verifier_vocab_size} does not match"
+                f" expected verifier vocab size {expected_vocab_size}."
+            )
+
         # Load embed_tokens if not already loaded (NaN means uninitialized)
         if overwrite_embed_tokens or self.embed_tokens.weight.isnan().any():
             self.embed_tokens.load_state_dict({"weight": embed_tokens_weight})
@@ -263,7 +325,7 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
         weights_only: bool = True,
         t2d: torch.Tensor | None = None,
         d2t: torch.Tensor | None = None,
-        verifier: str | None = None,
+        verifier: str | os.PathLike | None = None,
         **kwargs,
     ) -> "SpeculatorModel":
         """
@@ -313,13 +375,16 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
             If None, automatically detects the available format.
         :param weights_only: Whether to only load model weights without optimizer
             states or other training artifacts.
-        :param verifier: Verifier model id/path used to auto-convert an external
-            (non-speculators) checkpoint; ignored for speculators checkpoints.
+        :param verifier: Optional verifier model id/path. Used to auto-convert an
+            external (non-speculators) checkpoint and to override the verifier
+            recorded in a native speculators checkpoint before loading verifier
+            weights.
         :param kwargs: Additional keyword arguments passed to the model constructor
             and loading process.
         :return: A SpeculatorModel instance of the appropriate subclass, loaded with
             the pretrained weights and configuration.
         """
+        verifier_path = os.fsdecode(verifier) if verifier else None
         if not config:
             if not pretrained_model_name_or_path:
                 raise ValueError(
@@ -339,7 +404,7 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
 
                 pretrained_model_name_or_path = maybe_convert_external_checkpoint(
                     pretrained_model_name_or_path,
-                    verifier=verifier,
+                    verifier=verifier_path,
                     cache_dir=cache_dir,
                     config_dict=config_dict,
                 )
@@ -382,9 +447,17 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
                 weights_only=weights_only,
                 t2d=t2d,
                 d2t=d2t,
-                verifier=verifier,
+                verifier=verifier_path,
                 **kwargs,
             )
+
+        config = rebind_verifier_config(
+            config,
+            verifier_path,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+            token=token,
+        )
 
         model: SpeculatorModel = super().from_pretrained(  # type: ignore[misc]
             pretrained_model_name_or_path,
