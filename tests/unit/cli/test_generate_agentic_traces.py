@@ -10,14 +10,12 @@ from threading import Event
 from typing import Any
 
 import click
-import httpx
 import pytest
 import typer
 from typer.testing import CliRunner
 
 import speculators.cli.generate_agentic_traces as gat
 from speculators.cli import app
-from speculators.data_generation import render_client
 
 runner = CliRunner(env={"COLUMNS": "200"})
 
@@ -26,15 +24,12 @@ def unstyled_output(result):
     return click.unstyle(result.output)
 
 
-def run_generate(
-    tmp_path, monkeypatch, *, on_generate=None, post=None, results=None, **overrides
-):
+def run_generate(tmp_path, monkeypatch, *, on_generate=None, results=None, **overrides):
     output = Path(overrides.pop("output", tmp_path / "out.jsonl"))
     params: dict[str, Any] = {
         "model": "Qwen/Qwen3-32B",
         "data": ["tasks.jsonl"],
         "output": str(output),
-        "render_endpoint": "http://localhost:8000",
         "pi_runtime": "pi-runtime",
         "pi_endpoint": "http://localhost:8000/v1",
         "pi_provider": "vllm",
@@ -64,11 +59,6 @@ def run_generate(
         ],
     )
     monkeypatch.setattr(gat, "load_processor", lambda model: object())
-    monkeypatch.setattr(
-        render_client,
-        "_post",
-        post or (lambda *a, **kw: httpx.Response(200, json={"token_ids": [1]})),
-    )
 
     def fake_convert(trace_path, *, primary_id, **kwargs):
         if primary_id == "bad-trace":
@@ -106,7 +96,6 @@ class TestGenerateAgenticTracesCommand:
             "--model",
             "--data",
             "--output",
-            "--render-endpoint",
             "--pi-runtime",
             "--pi-endpoint",
             "--pi-provider",
@@ -118,7 +107,7 @@ class TestGenerateAgenticTracesCommand:
             "--max-samples",
             "--tools",
             "--trace-dir",
-            "--incremental-render",
+            "--incremental-convert",
             "--verify-branches",
             "--resume-from",
             "--keep-traces",
@@ -142,8 +131,6 @@ class TestGenerateAgenticTracesCommand:
                 "tasks.jsonl",
                 "--output",
                 "out.jsonl",
-                "--render-endpoint",
-                "http://localhost:8000",
             ],
         )
         assert result.exit_code != 0
@@ -151,7 +138,7 @@ class TestGenerateAgenticTracesCommand:
         assert gat.PI_SETUP_DOCS in unstyled_output(result)
 
 
-def test_incremental_render_flushes_before_slow_trace_finishes(tmp_path):
+def test_incremental_conversion_flushes_before_slow_trace_finishes(tmp_path):
     slow_started = Event()
     release_slow = Event()
     first = {"instance_id": "first", "trace_path": "first.jsonl"}
@@ -164,7 +151,7 @@ def test_incremental_render_flushes_before_slow_trace_finishes(tmp_path):
             assert release_slow.wait(timeout=5)
         return [{"id": result["instance_id"]}]
 
-    with gat._render_pipeline(render, partial_path) as (submit, get_rows):
+    with gat._conversion_pipeline(render, partial_path) as (submit, get_rows):
         assert submit is not None
         submit(second)  # Finishes first, despite being second in the input.
         submit(first)
@@ -179,60 +166,12 @@ def test_incremental_render_flushes_before_slow_trace_finishes(tmp_path):
 
 
 class TestGenerateAgenticTracesRun:
-    @pytest.mark.parametrize("row_mode", ["per_turn", "per_trace"])
-    def test_render_preflight_uses_render_route_before_rollouts(
-        self, tmp_path, monkeypatch, row_mode
-    ):
-        probes = []
-
-        def post(url, *, json, timeout):
-            assert url == "http://localhost:8000/v1/chat/completions/render"
-            assert json["truncate_prompt_tokens"] == 128
-            assert json["add_generation_prompt"] is True
-            assert timeout == 5.0
-            probes.append(url)
-            return httpx.Response(200, json={"token_ids": [1]})
-
+    def test_no_tasks_skips_rollouts(self, tmp_path, monkeypatch):
         def on_generate(_):
-            assert len(probes) == 1
-
-        run_generate(
-            tmp_path, monkeypatch, post=post, on_generate=on_generate, row_mode=row_mode
-        )
-
-    @pytest.mark.parametrize(
-        ("response", "message"),
-        [
-            (
-                httpx.Response(403, text="Start vLLM with --enable-scale-out"),
-                "--enable-scale-out",
-            ),
-            (httpx.Response(200, json={"token_ids": []}), "no token IDs"),
-            (httpx.ConnectError("connection refused"), "connection refused"),
-        ],
-    )
-    def test_failed_render_probe_stops_rollouts(
-        self, tmp_path, monkeypatch, caplog, response, message
-    ):
-        def post(*args, **kwargs):
-            if isinstance(response, Exception):
-                raise response
-            return response
-
-        def on_generate(_):
-            pytest.fail("rollouts started after preflight failed")
-
-        with pytest.raises(typer.Exit) as exc:
-            run_generate(tmp_path, monkeypatch, post=post, on_generate=on_generate)
-        assert exc.value.exit_code == 1
-        assert message in caplog.text
-
-    def test_no_tasks_skips_render_preflight(self, tmp_path, monkeypatch):
-        def post(*args, **kwargs):
-            pytest.fail("render probe ran without tasks")
+            pytest.fail("rollouts ran without tasks")
 
         with pytest.raises(typer.Exit):
-            run_generate(tmp_path, monkeypatch, post=post, limit=0)
+            run_generate(tmp_path, monkeypatch, on_generate=on_generate, limit=0)
 
     def test_conversion_summary_counts_only_contributing_traces(
         self, tmp_path, monkeypatch, caplog
@@ -300,17 +239,9 @@ class TestGenerateAgenticTracesRun:
         with pytest.raises(typer.BadParameter, match=f"--{option.replace('_', '-')}"):
             run_generate(tmp_path, monkeypatch, **{option: value})
 
-    @pytest.mark.parametrize(
-        ("option", "value"), [("row_mode", "unknown"), ("seq_length", 0)]
-    )
-    def test_invalid_row_settings_fail_before_preflight(
-        self, tmp_path, monkeypatch, option, value
-    ):
-        def post(*args, **kwargs):
-            pytest.fail("render probe ran with invalid row settings")
-
-        with pytest.raises(typer.BadParameter, match=f"--{option.replace('_', '-')}"):
-            run_generate(tmp_path, monkeypatch, post=post, **{option: value})
+    def test_invalid_seq_length(self, tmp_path, monkeypatch):
+        with pytest.raises(typer.BadParameter, match="--seq-length"):
+            run_generate(tmp_path, monkeypatch, seq_length=0)
 
     @pytest.mark.parametrize("missing", [{}, {"task-image": ["task-1", "task-2"]}])
     def test_branch_preflight(self, tmp_path, monkeypatch, caplog, missing):
@@ -425,7 +356,6 @@ def test_failed_pi_preflight_links_docs_and_stops_rollouts(
     def unexpected(*args, **kwargs):
         pytest.fail("rollouts started after Pi preflight failed")
 
-    monkeypatch.setattr(gat, "_preflight_render", lambda *a: None)
     monkeypatch.setattr(
         gat, "load_trace_tasks", lambda _: [{"image_name": "task-image"}]
     )
@@ -443,8 +373,6 @@ def test_failed_pi_preflight_links_docs_and_stops_rollouts(
             "tasks.jsonl",
             "--output",
             str(output),
-            "--render-endpoint",
-            "http://localhost:8000",
             "--pi-runtime",
             str(runtime),
         ],

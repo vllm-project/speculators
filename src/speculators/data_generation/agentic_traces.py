@@ -1,230 +1,170 @@
-"""Convert agentic (Pi) event traces into speculator training rows.
-
-Pi records a session as a JSONL event stream. Each ``agent_end`` event closes
-one low-level run; retries and follow-up work can start more runs. This module
-concatenates messages from completed runs, rejects compacted traces, and applies
-the regular speculator preprocessing pipeline's render-boundary loss masks.
-"""
+"""Build training rows from the vLLM token IDs captured during Pi rollouts."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 from speculators.data_generation.agentic_trace_events import read_completed_pi_messages
-from speculators.data_generation.preprocessing import (
-    BoundaryRow,
-    ProcessorLike,
-    _render_conversation_rows,
-)
 
-__all__ = ["pi_messages_to_conversation", "rows_from_pi_trace"]
+if TYPE_CHECKING:
+    from speculators.data_generation.preprocessing import ProcessorLike
 
+TOKEN_IDS_FILENAME = "token_ids.jsonl"  # noqa: S105
 
-def _system_content(message: dict) -> str:
-    """Flatten Pi's structured system message sections into one string."""
-    sections = message.get("sections")
-    if isinstance(sections, dict) and sections:
-        parts = [str(value) for value in sections.values() if value]
-        return "\n\n".join(parts)
+# Load explicitly with Pi's --extension. The provider events expose the parsed
+# SSE chunks before the OpenAI adapter normalizes text and tool calls.
+CAPTURE_EXTENSION = r"""
+import { appendFileSync } from 'node:fs';
 
-    content = message.get("content", "")
-    if isinstance(content, str):
-        return content
-    return "\n\n".join(
-        str(block.get("text", ""))
-        for block in content
-        if isinstance(block, dict) and block.get("type") == "text"
-    )
-
-
-def _tool_to_openai(tool: dict) -> dict:
-    """Wrap a Pi tool definition in the OpenAI function-tool envelope."""
-    if tool.get("type") == "function" or "function" in tool:
-        return tool
-    return {
-        "type": "function",
-        "function": {
-            "name": tool.get("name"),
-            "description": tool.get("description", ""),
-            "parameters": tool.get("parameters")
-            or {"type": "object", "properties": {}},
-        },
-    }
+export default function (pi) {
+  pi.on('before_provider_request', ({ payload }) => ({
+    ...payload,
+    return_token_ids: true,
+  }));
+  pi.on('provider_stream_event', ({ api, data }) => {
+    if (api !== 'openai-completions' || typeof data?.id !== 'string') return;
+    const choice = data.choices?.find(({ index }) => index === 0);
+    const { prompt_token_ids } = data;
+    const token_ids = choice?.token_ids;
+    const finish_reason = choice?.finish_reason ?? undefined;
+    if (prompt_token_ids == null && token_ids == null && finish_reason == null) return;
+    appendFileSync('/tmp/speculators-token-ids.jsonl', JSON.stringify({
+      id: data.id, prompt_token_ids, token_ids, finish_reason,
+    }) + '\n');
+  });
+}
+"""
 
 
-def _block_text(content: Any) -> str:
-    """Join the text blocks of a Pi content list, or pass a string through."""
-    if isinstance(content, str):
-        return content
-    return "".join(
-        str(block.get("text", ""))
-        for block in content or []
-        if isinstance(block, dict) and block.get("type") == "text"
-    )
+class TokenCaptureError(ValueError):
+    """A completed response cannot be matched to its captured token IDs."""
 
 
-def pi_messages_to_conversation(
-    messages: list[dict],
-) -> tuple[list[dict], list[dict] | None]:
-    """Convert Pi's ordered message list to an OpenAI-style conversation and tools.
+def _token_ids(value: object, *, response_id: str, field: str) -> list[int]:
+    if not isinstance(value, list) or any(
+        type(token) is not int or token < 0 for token in value
+    ):
+        raise TokenCaptureError(f"Invalid {field} for Pi response {response_id!r}")
+    return value
 
-    The converter keeps multiple ``toolCall`` blocks in one assistant message as
-    separate ``tool_calls`` entries. Thinking blocks populate both ``thinking``
-    and ``reasoning_content`` so either consumer convention works.
-    """
-    conversation: list[dict] = []
-    tools: list[dict] | None = None
 
+def _read_turn(chunks: list[dict], response_id: str) -> tuple[list[int], list[int]]:
+    prompt: list[int] | None = None
+    completion: list[int] = []
+    finished = False
+    for chunk in chunks:
+        if finished:
+            raise TokenCaptureError(
+                f"Unexpected token chunk after finish for Pi response {response_id!r}"
+            )
+        if chunk.get("prompt_token_ids") is not None:
+            ids = _token_ids(
+                chunk["prompt_token_ids"],
+                response_id=response_id,
+                field="prompt_token_ids",
+            )
+            if prompt is not None and prompt != ids:
+                raise TokenCaptureError(
+                    f"Conflicting prompt token IDs for Pi response {response_id!r}"
+                )
+            prompt = ids
+        if chunk.get("token_ids") is not None:
+            completion.extend(
+                _token_ids(
+                    chunk["token_ids"], response_id=response_id, field="token_ids"
+                )
+            )
+        if chunk.get("finish_reason") is not None:
+            finished = chunk["finish_reason"] != "error"
+
+    if not prompt or not completion or not finished:
+        raise TokenCaptureError(
+            f"Missing prompt/completion token IDs or finish chunk for Pi response "
+            f"{response_id!r}; verify that --pi-endpoint supports streaming "
+            "return_token_ids"
+        )
+    return prompt, completion
+
+
+def read_pi_token_turns(trace_path: Path) -> list[tuple[str, list[int], list[int]]]:
+    """Join completed assistant turns to captured token IDs by response ID."""
+    messages = read_completed_pi_messages(trace_path)
+    output_counts: dict[str, int | None] = {}
     for message in messages:
-        role = message.get("role")
-
-        if role == "system":
-            conversation.append({"role": "system", "content": _system_content(message)})
-            added = message.get("toolsAdded")
-            if added:
-                tools = [_tool_to_openai(tool) for tool in added]
-
-        elif role == "user":
-            conversation.append(
-                {"role": "user", "content": _block_text(message.get("content"))}
+        if message.get("role") != "assistant" or message.get("stopReason") in (
+            "error",
+            "aborted",
+        ):
+            continue
+        response_id = message.get("responseId")
+        if not isinstance(response_id, str) or not response_id:
+            raise TokenCaptureError(
+                f"Completed assistant turn is missing a response ID: {trace_path}"
             )
+        usage = message.get("usage")
+        # Pi initializes usage to zero when the provider does not report it.
+        count = usage.get("output") if isinstance(usage, dict) else None
+        output_counts[response_id] = count if type(count) is int and count > 0 else None
 
-        elif role == "assistant":
-            text_parts: list[str] = []
-            thinking_parts: list[str] = []
-            tool_calls: list[dict] = []
-
-            for block in message.get("content") or []:
-                if not isinstance(block, dict):
-                    continue
-                block_type = block.get("type")
-                if block_type == "text":
-                    text_parts.append(str(block.get("text", "")))
-                elif block_type == "thinking":
-                    thinking_parts.append(str(block.get("thinking", "")))
-                elif block_type == "toolCall":
-                    tool_calls.append(
-                        {
-                            "id": block.get("id"),
-                            "type": "function",
-                            "function": {
-                                "name": block.get("name"),
-                                "arguments": json.dumps(block.get("arguments") or {}),
-                            },
-                        }
+    sidecar = trace_path.with_name(TOKEN_IDS_FILENAME)
+    chunks: dict[str, list[dict]] = {response_id: [] for response_id in output_counts}
+    try:
+        with sidecar.open(encoding="utf-8") as handle:
+            for line in handle:
+                chunk = json.loads(line)
+                if not isinstance(chunk, dict) or not isinstance(chunk.get("id"), str):
+                    raise TokenCaptureError(
+                        f"Invalid token capture record in {sidecar}"
                     )
-
-            turn: dict = {"role": "assistant", "content": "".join(text_parts)}
-            if thinking_parts:
-                thinking = "".join(thinking_parts)
-                turn["thinking"] = thinking
-                turn["reasoning_content"] = thinking
-            if tool_calls:
-                turn["tool_calls"] = tool_calls
-            conversation.append(turn)
-
-        elif role == "toolResult":
-            conversation.append(
-                {
-                    "role": "tool",
-                    "content": _block_text(message.get("content")),
-                    "tool_call_id": message.get("toolCallId"),
-                }
+                if chunk["id"] in chunks:
+                    chunks[chunk["id"]].append(chunk)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise TokenCaptureError(
+            f"Could not read captured token IDs at {sidecar}: {exc}"
+        ) from exc
+    turns = []
+    for response_id, events in chunks.items():
+        prompt, completion = _read_turn(events, response_id)
+        expected = output_counts[response_id]
+        if expected is not None and len(completion) != expected:
+            raise TokenCaptureError(
+                f"Captured {len(completion)} completion IDs for Pi response "
+                f"{response_id!r}; vLLM reported {expected} output tokens"
             )
-
-    return conversation, tools
-
-
-def _single_trace_row(
-    boundaries: list[BoundaryRow],
-    *,
-    processor: ProcessorLike,
-    seq_length: int,
-    primary_id: str,
-) -> dict | None:
-    """Merge the turn masks only when every turn has the same token history."""
-    if not boundaries:
-        return None
-    input_ids = boundaries[-1]["input_ids"][:seq_length]
-    loss_mask = [0] * len(input_ids)
-    for row in boundaries:
-        prefix = row["input_ids"][:seq_length]
-        if input_ids[: len(prefix)] != prefix:
-            return None
-        for index, value in enumerate(row["loss_mask"][:seq_length]):
-            if value:
-                loss_mask[index] = 1
-    if not any(loss_mask):
-        return None
-    return {
-        "id": f"{primary_id}_trace",
-        "primary_id": primary_id,
-        "input_ids": input_ids,
-        "loss_mask": loss_mask,
-        "text": processor.decode(input_ids),
-        "metadata": {
-            "instance_id": primary_id,
-            "source": "pi",
-            "row_mode": "per_trace",
-        },
-    }
+        turns.append((response_id, prompt, completion))
+    return turns
 
 
 def rows_from_pi_trace(
     trace_path: str | Path,
     *,
     processor: ProcessorLike,
-    render_endpoint: str,
     seq_length: int,
     primary_id: str,
-    row_mode: str = "per_turn",
 ) -> list[dict]:
-    """Convert one Pi JSONL trace into speculator-format training rows."""
-    if row_mode not in ("per_turn", "per_trace"):
-        raise ValueError(f"unsupported row_mode: {row_mode}")
-    messages = read_completed_pi_messages(Path(trace_path))
-    conversation, tools = pi_messages_to_conversation(messages)
-
-    # Render directly: a one-trace Dataset.map adds a worker process and can
-    # fork from the background incremental render thread.
-    boundaries = (
-        _render_conversation_rows(conversation, tools, 0, render_endpoint, seq_length)
-        or []
-    )
-    if row_mode == "per_trace":
-        merged_row = _single_trace_row(
-            boundaries,
-            processor=processor,
-            seq_length=seq_length,
-            primary_id=primary_id,
-        )
-        if merged_row is not None:
-            return [merged_row]
-
-    # Reuse the same renders when the template changes earlier turns.
-    rows: list[dict] = []
-    for row in boundaries:
-        input_ids = row["input_ids"][:seq_length]
-        loss_mask = [bool(value) for value in row["loss_mask"][:seq_length]]
-        if not any(loss_mask):
+    """Build per-turn rows without re-rendering any prompt or completion."""
+    rows = []
+    for turn, (response_id, prompt, completion) in enumerate(
+        read_pi_token_turns(Path(trace_path))
+    ):
+        available = seq_length - len(prompt)
+        if available <= 0:
             continue
+        kept_completion = completion[:available]
+        input_ids = prompt + kept_completion
         rows.append(
             {
-                "id": f"{primary_id}_gen{len(rows)}",
+                "id": f"{primary_id}_{turn}",
                 "primary_id": primary_id,
                 "input_ids": input_ids,
-                "loss_mask": loss_mask,
+                "loss_mask": [0] * len(prompt) + [1] * len(kept_completion),
                 "text": processor.decode(input_ids),
                 "metadata": {
                     "instance_id": primary_id,
                     "source": "pi",
-                    **(
-                        {"row_mode": "per_turn_fallback"}
-                        if row_mode == "per_trace"
-                        else {}
-                    ),
+                    "response_id": response_id,
                 },
             }
         )

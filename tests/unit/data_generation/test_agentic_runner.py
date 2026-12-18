@@ -248,7 +248,12 @@ def _run_kwargs(tmp_path, **overrides):
 
 
 _GOOD_TRACE = (
-    b'{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}]}\n'
+    b'{"type":"agent_end","messages":'
+    b'[{"role":"assistant","stopReason":"stop","responseId":"reply"}]}\n'
+)
+_GOOD_CAPTURE = (
+    b'{"id":"reply","prompt_token_ids":[1,2]}\n'
+    b'{"id":"reply","token_ids":[3],"finish_reason":"stop"}\n'
 )
 
 
@@ -258,6 +263,7 @@ def _fake_exec(container_name, argv, *, timeout=None):
             "/tmp/pi.jsonl": _GOOD_TRACE,
             "/tmp/pi.err": b"",
             "/tmp/pi.rc": b"0\n",
+            "/tmp/speculators-token-ids.jsonl": _GOOD_CAPTURE,
         }
         return subprocess.CompletedProcess(argv, 0, outputs[argv[1]], b"")
     if argv[:2] == ["git", "-C"] and "diff" in argv:
@@ -284,6 +290,7 @@ def test_run_pi_trace_without_docker(tmp_path, monkeypatch):
     assert settings["defaultTools"] == ["read", "bash", "edit", "write"]
     assert settings["compaction"] == {"enabled": False}
     assert (run_dir / "pi.jsonl").read_bytes() == _GOOD_TRACE
+    assert (run_dir / "token_ids.jsonl").read_bytes() == _GOOD_CAPTURE
     assert result["patch_path"] == str(run_dir / "patch.diff")
     assert (run_dir / "patch.diff").read_text() == "diff --git a/f b/f\n"
     assert container.started
@@ -361,6 +368,7 @@ def test_run_pi_trace_quotes_shell_arguments(tmp_path, monkeypatch):
     assert "model; rm -rf /" in tokens
     assert tokens[tokens.index("--tools") + 1] == "read, bash"
     assert "@/run-input/prompt.txt" in tokens
+    assert tokens[tokens.index("--extension") + 1] == "/run-input/capture-token-ids.mjs"
     assert "/opt/pi-runtime/bin/pi" in tokens
     assert pi_cmd.startswith("cd /testbed && PATH=/opt/pi-runtime/bin:")
     assert pi_cmd.count("> /tmp/pi.jsonl") == 1
@@ -458,6 +466,26 @@ def test_run_pi_trace_requires_fresh_artifacts(
         assert old_artifact.read_bytes() == content
 
 
+def test_missing_capture_does_not_reuse_stale_ids(tmp_path, monkeypatch):
+    _fake_docker(monkeypatch)
+    kwargs = _run_kwargs(tmp_path)
+    prior = kwargs["out_dir"] / VALID["instance_id"] / "token_ids.jsonl"
+    prior.parent.mkdir(parents=True)
+    prior.write_bytes(_GOOD_CAPTURE)
+
+    def without_capture(name, argv, *, timeout=None):
+        if argv == ["cat", "/tmp/speculators-token-ids.jsonl"]:
+            return subprocess.CompletedProcess(argv, 1, b"", b"not found")
+        return _fake_exec(name, argv, timeout=timeout)
+
+    monkeypatch.setattr(agentic_runner, "_docker_exec", without_capture)
+    resume = tmp_path / "resume.json"
+    (result,) = generate_traces([VALID], workers=1, resume_from=resume, **kwargs)
+    assert result["error_kind"] == "token_ids"
+    assert not prior.exists()
+    assert json.loads(resume.read_text()) == {}
+
+
 @pytest.mark.parametrize("stop_reason", ["error", "aborted", None])
 def test_zero_exit_does_not_checkpoint_failed_response(
     tmp_path, monkeypatch, stop_reason
@@ -539,6 +567,11 @@ def test_generate_traces_resumes_only_successful_rollouts(tmp_path, monkeypatch)
     tasks = [{**VALID, "instance_id": name} for name in ("done", "failed", "pending")]
 
     def result_for(name, error=None):
+        if not error:
+            capture = out_dir / name / "token_ids.jsonl"
+            capture.parent.mkdir(parents=True, exist_ok=True)
+            capture.write_bytes(_GOOD_CAPTURE)
+            capture.with_name("pi.jsonl").write_bytes(_GOOD_TRACE)
         return {
             "instance_id": name,
             "trace_path": str(out_dir / name / "pi.jsonl"),
@@ -568,6 +601,22 @@ def test_generate_traces_resumes_only_successful_rollouts(tmp_path, monkeypatch)
     assert [r["instance_id"] for r in results] == ["done", "failed", "pending"]
     assert set(json.loads(resume_from.read_text())) == {"done", "failed", "pending"}
     assert results[0]["trace_path"] == str(out_dir / "done" / "pi.jsonl")
+
+
+def test_resume_reruns_trace_from_before_token_capture(tmp_path, monkeypatch):
+    trace = tmp_path / "pi.jsonl"
+    trace.write_bytes(_GOOD_TRACE)
+    resume = tmp_path / "progress.json"
+    resume.write_text(json.dumps({VALID["instance_id"]: {"trace_path": str(trace)}}))
+    calls = []
+
+    def run(task, **kwargs):
+        calls.append(task["instance_id"])
+        return {"instance_id": task["instance_id"], "error": "simulated failure"}
+
+    monkeypatch.setattr(agentic_runner, "run_pi_trace", run)
+    generate_traces([VALID], out_dir=tmp_path, workers=1, resume_from=resume)
+    assert calls == [VALID["instance_id"]]
 
 
 def test_generate_traces_reports_result_write_failure(tmp_path, monkeypatch):

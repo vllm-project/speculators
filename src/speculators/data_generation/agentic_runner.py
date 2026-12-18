@@ -24,7 +24,12 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from speculators.data_generation.agentic_trace_events import read_completed_pi_messages
+from speculators.data_generation.agentic_traces import (
+    CAPTURE_EXTENSION,
+    TOKEN_IDS_FILENAME,
+    TokenCaptureError,
+    read_pi_token_turns,
+)
 from speculators.provenance import atomic_write
 
 logger = logging.getLogger(__name__)
@@ -50,6 +55,8 @@ _RUNTIME_PATH = (
 )
 _PI_HOME = "/root/.pi/agent"
 _PROMPT_PATH = "/run-input/prompt.txt"
+_CAPTURE_PATH = "/run-input/capture-token-ids.mjs"
+_CAPTURE_OUTPUT = "/tmp/speculators-token-ids.jsonl"  # noqa: S108
 
 
 def build_pi_prompt(task: dict) -> str:
@@ -400,7 +407,7 @@ def run_pi_trace(
     """Run one Pi trace for a SWE-smith task in its Docker image.
 
     Writes ``prompt.txt``, ``pi-home/{models.json,settings.json}``,
-    ``pi.jsonl``, ``pi.err``, ``pi.rc`` and ``patch.diff`` under
+    ``pi.jsonl``, ``token_ids.jsonl``, ``pi.err``, ``pi.rc`` and ``patch.diff`` under
     ``<out_dir>/<instance_id>/``.
 
     Returns:
@@ -419,10 +426,18 @@ def run_pi_trace(
     run_dir.mkdir(parents=True, exist_ok=True)
     trace_path = run_dir / "pi.jsonl"
     patch_path = run_dir / "patch.diff"
+    token_path = run_dir / TOKEN_IDS_FILENAME
     rc_path = run_dir / "pi.rc"
     err_path = run_dir / "pi.err"
     # A failed collection must not leave a previous attempt's artifacts in place.
-    for path in (trace_path, patch_path, rc_path, err_path, run_dir / "result.json"):
+    for path in (
+        trace_path,
+        token_path,
+        patch_path,
+        rc_path,
+        err_path,
+        run_dir / "result.json",
+    ):
         path.unlink(missing_ok=True)
 
     pi_home = run_dir / "pi-home"
@@ -432,6 +447,7 @@ def run_pi_trace(
         managed_bin = _child_path(run_dir, "pi-home", "bin")
         (managed_bin / "rg").unlink(missing_ok=True)
     (run_dir / "prompt.txt").write_text(build_pi_prompt(task))
+    (run_dir / Path(_CAPTURE_PATH).name).write_text(CAPTURE_EXTENSION, encoding="utf-8")
     (pi_home / "models.json").write_text(
         json.dumps(
             _models_config(endpoint=pi_endpoint, provider=pi_provider, model=pi_model),
@@ -508,6 +524,7 @@ def run_pi_trace(
             "/opt/pi-runtime/bin/pi "
             f"--provider {shlex.quote(pi_provider)} "
             f"--model {shlex.quote(pi_model)} --mode json --no-session "
+            f"--no-extensions --extension {shlex.quote(_CAPTURE_PATH)} "
             f"--tools {shlex.quote(tools)} "
             f"{shlex.quote('@' + _PROMPT_PATH)} "
             "> /tmp/pi.jsonl 2>/tmp/pi.err; echo $? > /tmp/pi.rc"
@@ -522,6 +539,7 @@ def run_pi_trace(
         _collect_file(name, "/tmp/pi.jsonl", trace_path, timeout=remaining())  # noqa: S108
         _collect_file(name, "/tmp/pi.err", err_path, timeout=remaining())  # noqa: S108
         _collect_file(name, "/tmp/pi.rc", rc_path, timeout=remaining())  # noqa: S108
+        _collect_file(name, _CAPTURE_OUTPUT, token_path, timeout=remaining())
         if result["error"] is None:
             try:
                 pi_rc = int(rc_path.read_bytes())
@@ -537,7 +555,10 @@ def run_pi_trace(
                     result["error_kind"] = "artifact"
                 else:
                     try:
-                        read_completed_pi_messages(trace_path)
+                        read_pi_token_turns(trace_path)
+                    except TokenCaptureError as exc:
+                        result["error"] = str(exc)
+                        result["error_kind"] = "token_ids"
                     except ValueError as exc:
                         result["error"] = str(exc)
                         result["error_kind"] = "pi"
@@ -586,11 +607,22 @@ def generate_traces(
             resume_from.parent.mkdir(parents=True, exist_ok=True)
             atomic_write(resume_from, "{}\n")
 
+    def _has_capture(result: dict) -> bool:
+        trace_path = Path(result["trace_path"])
+        return (
+            trace_path.is_file() and trace_path.with_name(TOKEN_IDS_FILENAME).is_file()
+        )
+
     results: list[dict | None] = [None] * len(tasks)
     pending = []
     for index, task in enumerate(tasks):
         previous = saved.get(task.get("instance_id", ""))
-        if previous and not previous.get("error") and previous.get("trace_path"):
+        if (
+            previous
+            and not previous.get("error")
+            and previous.get("trace_path")
+            and _has_capture(previous)
+        ):
             results[index] = previous
             if on_result is not None:
                 on_result(previous)
