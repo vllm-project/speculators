@@ -7,7 +7,7 @@ from torch.nn import functional
 
 from speculators.losses import dflash_loss_decay
 from speculators.losses.eager import ce_loss
-from speculators.models.metrics import compute_greedy_block_metrics
+from speculators.models.metrics import compute_base_metrics
 
 __all__ = [
     "DSpineTrainingOutput",
@@ -108,43 +108,36 @@ def compute_dspine_loss(
     else:
         beta = embedding_beta * min(global_step / embedding_warmup_steps, 1.0)
     embedding_lambda = unary_ce.detach() * beta
-    loss = distribution_loss + embedding_lambda * embedding_loss
-
-    one = unary_logits.new_ones(())
-    metrics: dict[str, Any] = {}
-    for name, value in {
-        "loss": loss,
-        "distribution_loss": distribution_loss,
-        "unary_ce": unary_ce,
-        "unary_l1": unary_l1,
-        "refined_ce": refined_ce,
-        "refined_l1": refined_l1,
-        "embedding_loss": embedding_loss,
-        "embedding_lambda": embedding_lambda,
-    }.items():
-        metrics[f"{name}_sum"] = value.detach().clone()
-        metrics[f"{name}_total"] = one.clone()
+    # Preserve the relative weights of the separately masked means. The trainer
+    # expects a sum over supervised slots and applies a fixed denominator.
+    token_count = loss_mask.count_nonzero()
+    loss = (distribution_loss + embedding_lambda * embedding_loss) * token_count
 
     with torch.no_grad():
+        term_sums = {
+            "distribution_loss": distribution_loss * token_count,
+            "unary_ce": unary_ce * token_count,
+            "unary_l1": unary_l1 * token_count,
+            "refined_ce": refined_ce * token_count,
+            "refined_l1": refined_l1 * token_count,
+            "embedding_loss": embedding_loss * token_count,
+            "embedding_lambda": embedding_lambda * token_count,
+        }
         # Keep diagnostics referenced to the actual training tokens.
-        contains_target = candidate_ids.eq(target_ids.unsqueeze(-1)).any(dim=-1)
-        valid = loss_mask.to(torch.bool)
-        valid_float = valid.float()
-        metrics[f"unary_candidate_recall_at_{candidate_ids.shape[-1]}_sum"] = (
-            contains_target.to(valid_float.dtype) * valid_float
-        ).sum()
-        metrics[f"unary_candidate_recall_at_{candidate_ids.shape[-1]}_total"] = (
-            valid_float.sum()
-        )
-
         selected_ids = candidate_ids.gather(
             -1, refined_candidate_logits.argmax(dim=-1, keepdim=True)
         ).squeeze(-1)
         correct = selected_ids.eq(target_ids)
-        start_pos = 1
-        metrics.update(
-            compute_greedy_block_metrics(correct, loss_mask, block_size, False)
+        metrics = compute_base_metrics(
+            loss.detach(), term_sums, token_count, correct, loss_mask, block_size, False
         )
+        valid = loss_mask.to(torch.bool)
+        contains_target = candidate_ids.eq(target_ids.unsqueeze(-1)).any(dim=-1)
+        recall = f"unary_candidate_recall_at_{candidate_ids.shape[-1]}"
+        metrics[f"{recall}_sum"] = (contains_target & valid).sum()
+        metrics[f"{recall}_total"] = token_count
+
+        start_pos = 1
         num_blocks = seq_len // block_size
         draft_correct = correct.view(num_blocks, block_size)[:, start_pos:]
         draft_valid = valid.view(num_blocks, block_size)[:, start_pos:]
