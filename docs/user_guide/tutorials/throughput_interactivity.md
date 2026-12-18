@@ -15,9 +15,9 @@ Run the same datasets and settings against each server configuration, using a se
 
 ## Historical results
 
-The graphs below were collected with GuideLLM, using the historical datasets and settings described here. They were not produced by the AIPerf command above; the collectors use different metric definitions and measurement windows.
+The graphs below use an [earlier benchmark collector](https://github.com/vllm-project/speculators/blob/4cfa08faf5bdca91524e7af75741586e91cc07ae/docs/cli/throughput_interactivity.md) with different metric definitions and measurement windows from AIPerf. See the [original setup](https://github.com/vllm-project/speculators/blob/be4f9c013da6df7861123c1a97aba6300919dae5/docs/user_guide/tutorials/throughput_interactivity.md#historical-results) for the collector version.
 
-Two charts, one per dataset, with the plain model, the DSpark speculator (7 draft tokens) and the checkpoint's MTP head (2 draft tokens). These were measured on one B200 per server with vLLM 0.30.1rc1 and GuideLLM 0.8.0, one run per point, before the example turned off prefix caching, so their prefill was partly served from cache; your numbers will differ with hardware, vLLM version and server flags, which is why the example records all of them in `bench_command.txt` and the serve logs.
+Two charts, one per dataset, with the plain model, the DSpark speculator (7 draft tokens) and the checkpoint's MTP head (2 draft tokens). These were measured on one B200 per server with vLLM 0.30.1rc1, one run per point, before the example turned off prefix caching, so their prefill was partly served from cache; your numbers will differ with hardware, vLLM version and server flags, which is why the example records all of them in `bench_command.txt` and the serve logs.
 
 ![Throughput vs. interactivity, HumanEval](../../assets/throughput_interactivity_qwen3_8_27b_humaneval.png)
 
@@ -27,7 +27,7 @@ How to read them: at one request in flight, DSpark gives each user about three t
 
 ### The same three configurations on an H100
 
-The same procedure on one H100 80GB per server, with vLLM 0.29.0 and GuideLLM 0.8.0, prefix caching off, one run per point, and every request sent with the model's default sampling (temperature 1.0, top-p 0.95, top-k 20, the values in its `generation_config.json`, passed with `--extra-body` so that all three servers see the same):
+The same procedure on one H100 80GB per server, with vLLM 0.29.0, prefix caching off, one run per point, and every request sent with the model's default sampling (temperature 1.0, top-p 0.95, top-k 20, the values in its `generation_config.json`, passed with `--extra-body` so that all three servers see the same):
 
 ![Throughput vs. interactivity, HumanEval, H100](../../assets/throughput_interactivity_qwen3_8_27b_h100_humaneval.png)
 
