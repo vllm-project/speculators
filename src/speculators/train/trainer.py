@@ -555,6 +555,9 @@ class Trainer:
                 dist.broadcast(param.data, src=0)
             dist.barrier()
 
+        if dist.get_world_size() == 1:
+            # Nothing to reduce: DDP would only add gradient-sized buckets.
+            return
         # DDP constructor broadcasts rank 0's params to all ranks
         self.model = DistributedDataParallel(self.model)  # type: ignore[assignment]
 
