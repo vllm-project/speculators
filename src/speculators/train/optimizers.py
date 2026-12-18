@@ -17,12 +17,18 @@ where the fused kernel is unsupported.
 """
 
 import logging
+from functools import partial
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 from torch.nn import Module
+from torch.nn.parallel import DistributedDataParallel
 
-from speculators.train import whole_matrix_muon
+from speculators.train import ddp_muon, whole_matrix_muon
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger("speculators")
 
@@ -100,11 +106,13 @@ def build_optimizers(model: Module, config) -> list[torch.optim.Optimizer]:
             len(adamw_params),
         )
 
-        muon_class = (
-            whole_matrix_muon.Muon
-            if config.muon_fsdp_whole_matrix
-            else torch.optim.Muon
-        )
+        muon_class: Callable[..., torch.optim.Muon]
+        if config.muon_ddp_distributed and isinstance(model, DistributedDataParallel):
+            muon_class = partial(ddp_muon.Muon, process_group=model.process_group)
+        elif config.muon_fsdp_whole_matrix:
+            muon_class = whole_matrix_muon.Muon
+        else:
+            muon_class = torch.optim.Muon
         optimizers: list[torch.optim.Optimizer] = []
         if muon_params:
             optimizers.append(

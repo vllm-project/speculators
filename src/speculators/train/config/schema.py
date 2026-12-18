@@ -397,6 +397,11 @@ class OptimizerArgs(_Group):
         default="match_rms_adamw",
         description="Muon LR adjustment. 'match_rms_adamw' matches AdamW's update RMS.",
     )
+    muon_ddp_distributed: bool = Field(
+        default=False,
+        description="Assign each Muon matrix to one DDP rank for Newton-Schulz "
+        "and broadcast the update to the other replicas.",
+    )
     muon_fsdp_whole_matrix: bool = Field(
         default=False,
         description="With FSDP sharding, gather each Muon matrix on one GPU, run "
@@ -891,6 +896,19 @@ class TrainConfig(BaseSettings):
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
         if self.dflash.block_size is None:
             self.dflash.block_size = 8
+        return self
+
+    @model_validator(mode="after")
+    def _validate_ddp_muon(self) -> "TrainConfig":
+        if self.optimizer.muon_ddp_distributed and (
+            self.optimizer.optimizer != "muon"
+            or self.trainer.fsdp_shard
+            or self.optimizer.muon_fsdp_whole_matrix
+        ):
+            raise ValueError(
+                "--muon-ddp-distributed requires --optimizer muon with DDP "
+                "and is incompatible with FSDP options."
+            )
         return self
 
     @model_validator(mode="after")
