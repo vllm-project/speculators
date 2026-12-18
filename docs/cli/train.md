@@ -155,6 +155,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--muon-adjust-lr-fn`** (str, default: `"match_rms_adamw"`) Muon LR adjustment strategy. Options: `original`, `match_rms_adamw`. Only used with `--optimizer muon`.
 
+- **`--muon-ddp-distributed`** (flag) With `--optimizer muon` and DDP, assign each matrix to one rank for Newton-Schulz and broadcast the BF16 update. All replicas keep their momentum buffers and can resume native Muon checkpoints. Up to eight updates can be in flight, trading temporary memory and interconnect bandwidth for less redundant computation. Single-process training uses native Muon.
 - **`--muon-fsdp-whole-matrix`** (flag) With `--fsdp-shard`, gather each Muon matrix on one GPU, run Newton-Schulz on it there and scatter the result back, instead of running Newton-Schulz on the shards: the update Muon computes on whole matrices, as with DDP, without communication at every iteration. Each GPU gathers at most one whole matrix at a time. Only used with `--optimizer muon`.
 
 ### Eagle3-Specific Arguments

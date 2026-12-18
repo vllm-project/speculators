@@ -24,6 +24,7 @@ def _config(optimizer: str, implementation: str = "fused") -> SimpleNamespace:
         muon_weight_decay=0.01,
         muon_ns_steps=5,
         muon_adjust_lr_fn=None,
+        muon_ddp_distributed=False,
         muon_fsdp_whole_matrix=False,
     )
 

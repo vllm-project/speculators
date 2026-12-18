@@ -241,6 +241,7 @@ class TrainerConfig(NamedTuple):
     max_steps: int | None = None
     gradient_accumulation_steps: int = 1
     total_seq_len: int = 8192
+    muon_ddp_distributed: bool = False
 
 
 def _optimizer_steps_per_epoch(num_batches: int, accum: int) -> int:
