@@ -4,11 +4,7 @@ The Docker SDK loads only when a task runs, so these tests exercise just the CLI
 surface, with no docker, network, or model downloads.
 """
 
-import hashlib
-import io
 import json
-import os
-import tarfile
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -54,6 +50,8 @@ def run_generate(
     }
     params.update(overrides)
 
+    monkeypatch.setattr(gat, "validate_pi_runtime", Path)
+    monkeypatch.setattr(gat, "verify_pi_runtime_in_images", lambda *a: None)
     monkeypatch.setattr(
         gat,
         "load_trace_tasks",
@@ -99,10 +97,6 @@ def run_generate(
     return calls, output
 
 
-def fake_which(name, path=None):
-    return "/usr/bin/npm" if name == "npm" else None
-
-
 class TestGenerateAgenticTracesCommand:
     def test_help(self):
         result = runner.invoke(app, ["generate-agentic-traces", "--help"])
@@ -130,7 +124,7 @@ class TestGenerateAgenticTracesCommand:
             "--keep-traces",
         ):
             assert flag in output
-        assert "setup-pi" in output
+        assert "#prepare-the-pi-runtime" in output
 
     def test_missing_required_args(self):
         result = runner.invoke(app, ["generate-agentic-traces"])
@@ -154,6 +148,7 @@ class TestGenerateAgenticTracesCommand:
         )
         assert result.exit_code != 0
         assert "--pi-runtime" in unstyled_output(result)
+        assert gat.PI_SETUP_DOCS in unstyled_output(result)
 
 
 def test_incremental_render_flushes_before_slow_trace_finishes(tmp_path):
@@ -410,158 +405,53 @@ class TestGenerateAgenticTracesRun:
         assert not trace_dir.exists()
 
 
-class TestSetupPiCommand:
-    def test_help(self):
-        result = runner.invoke(app, ["generate-agentic-traces", "setup-pi", "--help"])
-        assert result.exit_code == 0
-        output = unstyled_output(result)
-        for flag in ("--path", "-p", "--node-version", "--force", "--yes"):
-            assert flag in output
+@pytest.mark.parametrize("bad_runtime", ["missing", "broken"])
+def test_failed_pi_preflight_links_docs_and_stops_rollouts(
+    tmp_path, monkeypatch, bad_runtime
+):
+    runtime = tmp_path / "pi-runtime"
+    if bad_runtime == "broken":
+        bin_dir = runtime / "bin"
+        bin_dir.mkdir(parents=True)
+        for name in ("node", "pi", "rg"):
+            executable = bin_dir / name
+            executable.touch(mode=0o755)
 
+    def fail_probe(path, tasks):
+        assert path == runtime
+        assert tasks == [{"image_name": "task-image"}]
+        raise RuntimeError("Exec format error")
 
-class TestSetupPiConfirmation:
-    def test_defaults_to_no(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(
-            gat, "_install_pi", lambda *a: pytest.fail("should not install")
-        )
-        result = runner.invoke(
-            app,
-            ["generate-agentic-traces", "setup-pi", "--path", str(tmp_path / "rt")],
-            input="n\n",
-        )
-        assert result.exit_code != 0
-        assert "Aborted." in unstyled_output(result)
+    def unexpected(*args, **kwargs):
+        pytest.fail("rollouts started after Pi preflight failed")
 
-    def test_yes_skips_prompt(self, tmp_path, monkeypatch):
-        calls = []
-        monkeypatch.setattr(gat, "_install_pi", lambda *a: calls.append(a))
-        result = runner.invoke(
-            app,
-            [
-                "generate-agentic-traces",
-                "setup-pi",
-                "--path",
-                str(tmp_path / "rt"),
-                "--yes",
-            ],
-        )
-        assert result.exit_code == 0
-        assert calls
-
-
-class TestInstallPi:
-    def test_installed_runtime_is_left_alone(self, tmp_path, monkeypatch):
-        pi_launcher = tmp_path / "bin" / "pi"
-        pi_launcher.parent.mkdir()
-        pi_launcher.touch()
-        monkeypatch.setattr(
-            gat, "_download_node", lambda *a: pytest.fail("should not download")
-        )
-        monkeypatch.setattr(
-            gat.subprocess,
-            "run",
-            lambda *a, **k: gat.subprocess.CompletedProcess(a[0], 0, "1.0.0", ""),
-        )
-
-        gat._install_pi(tmp_path, "v24.22.2", force=False)
-
-        assert pi_launcher.exists()
-
-    def test_unusable_installed_runtime_exits(self, tmp_path, monkeypatch):
-        pi_launcher = tmp_path / "bin" / "pi"
-        pi_launcher.parent.mkdir()
-        pi_launcher.touch()
-        monkeypatch.setattr(
-            gat.subprocess,
-            "run",
-            lambda *a, **k: gat.subprocess.CompletedProcess(a[0], 1, "", "boom"),
-        )
-
-        with pytest.raises(typer.Exit):
-            gat._install_pi(tmp_path, "v24.22.2", force=False)
-
-    def test_non_runtime_directory_requires_force(self, tmp_path):
-        (tmp_path / "notes.txt").write_text("keep me")
-
-        with pytest.raises(typer.BadParameter, match="--force"):
-            gat._install_pi(tmp_path, "v24.22.2", force=False)
-
-        assert (tmp_path / "notes.txt").exists()
-
-    def test_force_replaces_directory_and_links_pi(self, tmp_path, monkeypatch):
-        (tmp_path / "old.txt").write_text("old")
-
-        def fake_download(version, destination):
-            (destination / "bin").mkdir()
-            (destination / "bin" / "node").touch()
-
-        monkeypatch.setattr(gat, "_download_node", fake_download)
-        monkeypatch.setattr(gat.shutil, "which", fake_which)
-        monkeypatch.setattr(
-            gat, "_install_ripgrep", lambda dest: dest.write_bytes(b"rg")
-        )
-        monkeypatch.setattr(
-            gat.subprocess,
-            "run",
-            lambda *a, **k: gat.subprocess.CompletedProcess(a[0], 0, "", ""),
-        )
-
-        gat._install_pi(tmp_path, "v24.22.2", force=True)
-
-        assert not (tmp_path / "old.txt").exists()
-        launcher = tmp_path / "bin" / "pi"
-        assert launcher.is_symlink()
-        assert launcher.readlink().as_posix() == "../node_modules/.bin/pi"
-        assert (tmp_path / "bin" / "rg").read_bytes() == b"rg"
-
-    @pytest.mark.parametrize("valid", [True, False])
-    def test_installs_only_checksum_verified_ripgrep(
-        self, tmp_path, monkeypatch, valid
-    ):
-        release = f"ripgrep-{gat.RIPGREP_VERSION}-x86_64-unknown-linux-musl"
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w:gz") as tar:
-            member = tarfile.TarInfo(f"{release}/rg")
-            member.size = 2
-            tar.addfile(member, io.BytesIO(b"rg"))
-        data = archive.getvalue()
-        sha256 = hashlib.sha256(data).hexdigest() if valid else "0" * 64
-
-        def download(url, *, timeout):
-            assert url.endswith(f"/{gat.RIPGREP_VERSION}/{release}.tar.gz")
-            return io.BytesIO(data)
-
-        monkeypatch.setattr(gat, "_node_platform", lambda: "linux-x64")
-        monkeypatch.setitem(gat._RIPGREP_ASSETS, "linux-x64", ("x86_64", sha256))
-        monkeypatch.setattr(gat.urllib.request, "urlopen", download)
-        rg = tmp_path / "rg"
-        if valid:
-            gat._install_ripgrep(rg)
-            assert rg.read_bytes() == b"rg"
-            assert os.access(rg, os.X_OK)
-        else:
-            with pytest.raises(typer.BadParameter, match="SHA-256 mismatch"):
-                gat._install_ripgrep(rg)
-            assert not rg.exists()
-
-    def test_version_failure_exits(self, tmp_path, monkeypatch):
-        def fake_download(version, destination):
-            (destination / "bin").mkdir()
-
-        commands = []
-
-        def fake_run(command, *args, **kwargs):
-            commands.append(command)
-            returncode = 0 if "--version" not in command else 1
-            return gat.subprocess.CompletedProcess(command, returncode, "", "boom")
-
-        monkeypatch.setattr(gat, "_download_node", fake_download)
-        monkeypatch.setattr(gat.shutil, "which", fake_which)
-        monkeypatch.setattr(gat, "_install_ripgrep", lambda dest: None)
-        monkeypatch.setattr(gat.subprocess, "run", fake_run)
-
-        with pytest.raises(typer.Exit):
-            gat._install_pi(tmp_path, "v24.22.2", force=False)
-
-        assert commands[0][-1] == "@earendil-works/pi-coding-agent@1.5.0"
-        assert "--version" in commands[1]
+    monkeypatch.setattr(gat, "_preflight_render", lambda *a: None)
+    monkeypatch.setattr(
+        gat, "load_trace_tasks", lambda _: [{"image_name": "task-image"}]
+    )
+    monkeypatch.setattr(gat, "verify_pi_runtime_in_images", fail_probe)
+    monkeypatch.setattr(gat, "generate_traces", unexpected)
+    monkeypatch.setattr(gat, "load_processor", unexpected)
+    output = tmp_path / "out.jsonl"
+    result = runner.invoke(
+        app,
+        [
+            "generate-agentic-traces",
+            "--model",
+            "some/model",
+            "--data",
+            "tasks.jsonl",
+            "--output",
+            str(output),
+            "--render-endpoint",
+            "http://localhost:8000",
+            "--pi-runtime",
+            str(runtime),
+        ],
+    )
+    assert result.exit_code == 1
+    assert gat.PI_SETUP_DOCS in unstyled_output(result)
+    assert ("not a directory" if bad_runtime == "missing" else "Exec format error") in (
+        unstyled_output(result)
+    )
+    assert not output.exists()

@@ -109,6 +109,58 @@ def test_load_trace_tasks_keeps_swe_smith_instance_id(tmp_path):
     assert load_trace_tasks([str(path)]) == [task]
 
 
+@pytest.mark.parametrize("problem", [None, "missing", "not_executable", "external"])
+def test_validate_pi_runtime(tmp_path, problem):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("node", "rg"):
+        (bin_dir / name).touch(mode=0o755)
+    launcher = bin_dir / "pi"
+    if problem == "external":
+        launcher.symlink_to("/usr/bin/env")
+    elif problem == "not_executable":
+        launcher.touch(mode=0o644)
+    elif problem is None:
+        package_launcher = tmp_path / "node_modules" / ".bin" / "pi"
+        package_launcher.parent.mkdir(parents=True)
+        package_launcher.touch(mode=0o755)
+        launcher.symlink_to("../node_modules/.bin/pi")
+
+    if problem is None:
+        assert agentic_runner.validate_pi_runtime(tmp_path) == tmp_path
+    else:
+        with pytest.raises(ValueError, match="bin/pi"):
+            agentic_runner.validate_pi_runtime(tmp_path)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_verify_pi_runtime_checks_each_image_once(tmp_path, monkeypatch, broken):
+    images = []
+
+    def run(argv, **kwargs):
+        assert "--platform=linux/amd64" in argv
+        assert "--network=none" in argv
+        assert f"--volume={tmp_path}:/opt/pi-runtime:ro" in argv
+        image = argv[argv.index("--") + 1]
+        images.append(image)
+        for name in ("node", "pi", "rg"):
+            assert f"/opt/pi-runtime/bin/{name} --version" in argv[-1]
+        if broken:
+            return subprocess.CompletedProcess(argv, 126, "", "Exec format error")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(agentic_runner, "_require_docker_cli", lambda: "/bin/docker")
+    monkeypatch.setattr(agentic_runner.subprocess, "run", run)
+    tasks = [{"image_name": name} for name in ("a", "a", "b")]
+    if broken:
+        with pytest.raises(RuntimeError, match="in a .*Exec format error"):
+            agentic_runner.verify_pi_runtime_in_images(tmp_path, tasks)
+        assert images == ["a"]
+    else:
+        agentic_runner.verify_pi_runtime_in_images(tmp_path, tasks)
+        assert images == ["a", "b"]
+
+
 def test_find_missing_branches_checks_each_image_once(monkeypatch):
     calls = []
     refs = {

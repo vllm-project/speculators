@@ -12,6 +12,7 @@ importable and testable without either dependency.
 
 import json
 import logging
+import os
 import shlex
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -33,12 +35,19 @@ __all__ = [
     "generate_traces",
     "load_trace_tasks",
     "run_pi_trace",
+    "validate_pi_runtime",
+    "verify_pi_runtime_in_images",
 ]
 
 _REQUIRED_FIELDS = ("instance_id", "image_name", "problem_statement")
 _OPTIONAL_FIELDS = ("repo", "FAIL_TO_PASS", "PASS_TO_PASS")
 _WORKDIR = "/testbed"
-_TASK_PLATFORM = "linux/x86_64"
+_TASK_PLATFORM = "linux/amd64"
+_RUNTIME_MOUNT = "/opt/pi-runtime"
+_RUNTIME_PATH = (
+    f"{_RUNTIME_MOUNT}/bin:{_RUNTIME_MOUNT}/node_modules/.bin:"
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
 _PI_HOME = "/root/.pi/agent"
 _PROMPT_PATH = "/run-input/prompt.txt"
 
@@ -241,6 +250,77 @@ def _require_docker_cli() -> str:
     return docker_cli
 
 
+def validate_pi_runtime(path: str | Path) -> Path:
+    """Check that the runtime is self-contained before asking Docker to mount it."""
+    runtime = Path(path).expanduser().resolve()
+    if not runtime.is_dir():
+        raise ValueError(f"{runtime} is not a directory")
+    for name in ("node", "pi", "rg"):
+        binary = runtime / "bin" / name
+        target = binary.resolve()
+        if not target.is_relative_to(runtime):
+            raise ValueError(f"{binary} points outside the runtime")
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ValueError(f"{binary} is missing or not executable")
+    return runtime
+
+
+def verify_pi_runtime_in_images(runtime: Path, tasks: list[dict]) -> None:
+    """Check that the mounted runtime starts in each selected task image."""
+    docker_cli = _require_docker_cli()
+    probe = " && ".join(
+        f"{_RUNTIME_MOUNT}/bin/{name} --version" for name in ("node", "pi", "rg")
+    )
+    for image in dict.fromkeys(task["image_name"] for task in tasks):
+        logger.info("Checking Pi runtime in %s", image)
+        name = f"pi-check-{uuid.uuid4().hex[:12]}"
+        command = [
+            docker_cli,
+            "run",
+            "--rm",
+            f"--name={name}",
+            "--network=none",
+            f"--platform={_TASK_PLATFORM}",
+            f"--volume={runtime}:{_RUNTIME_MOUNT}:ro",
+            f"--env=PATH={_RUNTIME_PATH}",
+            "--env=HOME=/tmp",
+            "--env=PI_CODING_AGENT_DIR=/tmp/pi-agent",
+            "--workdir=/tmp",
+            "--entrypoint=/bin/sh",
+            "--",
+            image,
+            "-ecx",
+            probe,
+        ]
+        try:
+            result = subprocess.run(  # noqa: S603
+                command,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired as exc:
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(  # noqa: S603
+                    [docker_cli, "rm", "-f", name],
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+            raise RuntimeError(
+                f"Pi runtime check in {image} timed out (including image pull)"
+            ) from exc
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise RuntimeError(
+                f"Pi runtime check in {image} exited with code {result.returncode}: "
+                f"{detail}"
+            )
+
+
 def find_missing_branches(tasks: list[dict]) -> dict[str, list[str]]:
     """List missing local instance branches, using one container per image."""
     docker_cli = _require_docker_cli()
@@ -382,7 +462,7 @@ def run_pi_trace(
         "mem_limit": "10g",
         "volumes": {
             str(Path(pi_runtime).resolve()): {
-                "bind": "/opt/pi-runtime",
+                "bind": _RUNTIME_MOUNT,
                 "mode": "ro",
             },
             str(pi_home.resolve()): {"bind": _PI_HOME, "mode": "rw"},
@@ -392,8 +472,7 @@ def run_pi_trace(
         "environment": {
             "HOME": "/root",
             "PI_CODING_AGENT_DIR": _PI_HOME,
-            "PATH": "/opt/pi-runtime/bin:/opt/pi-runtime/node_modules/.bin:"
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PATH": _RUNTIME_PATH,
         },
     }
     try:

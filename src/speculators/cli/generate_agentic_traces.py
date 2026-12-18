@@ -8,8 +8,6 @@ then renders and tokenizes each trace into speculator-format rows with
 
 Usage::
 
-    speculators generate-agentic-traces setup-pi --path ./pi-runtime
-
     speculators generate-agentic-traces \\
         --model meta-llama/Llama-3.1-8B-Instruct \\
         --data ./swe_smith_tasks.jsonl \\
@@ -18,23 +16,17 @@ Usage::
         --output ./traces.jsonl
 """
 
-import hashlib
 import json
 import logging
-import os
-import platform
 import shutil
 import subprocess
-import tarfile
-import tempfile
-import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import httpx
 import typer
@@ -43,6 +35,8 @@ from speculators.data_generation.agentic_runner import (
     find_missing_branches,
     generate_traces,
     load_trace_tasks,
+    validate_pi_runtime,
+    verify_pi_runtime_in_images,
 )
 from speculators.data_generation.agentic_traces import rows_from_pi_trace
 from speculators.data_generation.logging_utils import PipelineLogger
@@ -53,200 +47,32 @@ from speculators.provenance import atomic_write
 
 log = PipelineLogger(__name__)
 
-DEFAULT_NODE_VERSION = "v24.22.2"
-PI_PACKAGE = "@earendil-works/pi-coding-agent@1.5.0"
-RIPGREP_VERSION = "15.2.0"
-_RIPGREP_ASSETS = {
-    "linux-x64": (
-        "x86_64",
-        "33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c",
-    ),
-    "linux-arm64": (
-        "aarch64",
-        "800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915",
-    ),
-}
+PI_SETUP_DOCS = (
+    "https://docs.vllm.ai/projects/speculators/en/latest/cli/"
+    "generate_agentic_traces/#prepare-the-pi-runtime"
+)
 RenderTrace = Callable[[dict], list[dict] | None]
 
-generate_agentic_traces_app = typer.Typer(
-    help="Generate agentic traces with Pi and convert them to speculator rows.",
-)
 
-
-def _node_platform() -> str:
-    system = platform.system().lower()
-    machine = platform.machine().lower()
-    if system != "linux":
-        raise typer.BadParameter(
-            f"unsupported platform {system!r}; only Linux is supported"
-        )
-    if machine in ("x86_64", "amd64"):
-        return "linux-x64"
-    if machine in ("aarch64", "arm64"):
-        return "linux-arm64"
-    raise typer.BadParameter(
-        f"unsupported architecture {machine!r}; only x86_64 and arm64 are supported"
+def _pi_setup_error(detail: str) -> NoReturn:
+    typer.echo(
+        f"Pi runtime preflight failed: {detail}\nSetup: {PI_SETUP_DOCS}", err=True
     )
+    raise typer.Exit(1)
 
 
-def _download_node(version: str, destination: Path) -> None:
-    node_platform = _node_platform()
-    filename = f"node-{version}-{node_platform}.tar.xz"
-    url = f"https://nodejs.org/dist/{version}/{filename}"
-    log.info(f"Downloading {url}")
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        archive = tmp_path / filename
-        with urllib.request.urlopen(url) as response, archive.open("wb") as handle:
-            shutil.copyfileobj(response, handle)
-
-        extract_dir = tmp_path / "node"
-        extract_dir.mkdir()
-        with tarfile.open(archive) as tar:
-            tar.extractall(extract_dir, filter="data")
-
-        roots = list(extract_dir.iterdir())
-        if len(roots) != 1 or not roots[0].is_dir():
-            raise typer.BadParameter(f"unexpected layout in {filename}")
-        for entry in roots[0].iterdir():
-            shutil.move(str(entry), str(destination / entry.name))
+def _resolve_pi_runtime(path: str) -> Path:
+    try:
+        return validate_pi_runtime(path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _pi_setup_error(str(exc))
 
 
-def _install_ripgrep(destination: Path) -> None:
-    arch, expected_sha256 = _RIPGREP_ASSETS[_node_platform()]
-    release = f"ripgrep-{RIPGREP_VERSION}-{arch}-unknown-linux-musl"
-    url = f"https://github.com/BurntSushi/ripgrep/releases/download/{RIPGREP_VERSION}/{release}.tar.gz"
-    log.info(f"Downloading {url}")
-
-    with tempfile.TemporaryFile() as archive:
-        with urllib.request.urlopen(url, timeout=30) as response:
-            shutil.copyfileobj(response, archive)
-        archive.seek(0)
-        if hashlib.file_digest(archive, "sha256").hexdigest() != expected_sha256:
-            raise typer.BadParameter(f"SHA-256 mismatch for {release}.tar.gz")
-        archive.seek(0)
-        with tarfile.open(fileobj=archive, mode="r:gz") as tar:
-            member = tar.getmember(f"{release}/rg")
-            binary = tar.extractfile(member) if member.isfile() else None
-            if binary is None:
-                raise typer.BadParameter(
-                    f"Expected a regular rg binary in {release}.tar.gz"
-                )
-            with binary, destination.open("wb") as handle:
-                shutil.copyfileobj(binary, handle)
-    destination.chmod(0o755)
-
-
-def _verify_pi(pi_launcher: Path, env: dict[str, str]) -> None:
-    log.info(f"Verifying {pi_launcher}")
-    version = subprocess.run(  # noqa: S603
-        [str(pi_launcher), "--version"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if version.returncode != 0:
-        log.error(f"{pi_launcher} --version failed with exit code {version.returncode}")
-        if version.stderr:
-            log.error(version.stderr.strip())
-        raise typer.Exit(1)
-
-
-def _install_pi(
-    path: Path,
-    node_version: str,
-    force: bool,
-) -> None:
-    pi_launcher = path / "bin" / "pi"
-    env = os.environ.copy()
-    env["PATH"] = f"{path / 'bin'}{os.pathsep}{env.get('PATH', '')}"
-
-    if pi_launcher.exists() and not force:
-        _verify_pi(pi_launcher, env)
-        log.info(f"Pi runtime already installed at {path} (use --force to replace)")
-        return
-
-    if path.exists() and any(path.iterdir()) and not pi_launcher.exists() and not force:
-        raise typer.BadParameter(
-            f"{path} exists and is not an empty Pi runtime; pass --force to replace it"
-        )
-
-    if force and path.exists():
-        shutil.rmtree(path)
-    path.mkdir(parents=True, exist_ok=True)
-
-    _download_node(node_version, path)
-
-    log.info(f"Installing {PI_PACKAGE}")
-    npm = shutil.which("npm", path=env["PATH"])
-    if npm is None:
-        log.error("npm was not found in the downloaded Node runtime")
-        raise typer.Exit(1)
-    result = subprocess.run(  # noqa: S603
-        [npm, "install", "--prefix", str(path), PI_PACKAGE],
-        env=env,
-        check=False,
-    )
-    if result.returncode != 0:
-        log.error(f"npm install failed with exit code {result.returncode}")
-        raise typer.Exit(1)
-
-    bin_dir = path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    _install_ripgrep(bin_dir / "rg")
-    pi_package_bin = path / "node_modules" / ".bin" / "pi"
-    pi_launcher.unlink(missing_ok=True)
-    pi_launcher.symlink_to(os.path.relpath(pi_package_bin, bin_dir))
-
-    _verify_pi(pi_launcher, env)
-
-    log.success(f"Pi runtime installed at {path}")
-    log.info(f"Next: speculators generate-agentic-traces --pi-runtime {path} ...")
-
-
-@generate_agentic_traces_app.command("setup-pi")
-def setup_pi(
-    path: Annotated[
-        Path,
-        typer.Option(
-            "--path",
-            "-p",
-            help="Directory to install the Pi runtime into",
-        ),
-    ] = Path("./pi-runtime"),
-    node_version: Annotated[
-        str,
-        typer.Option(help="Node.js version to download"),
-    ] = DEFAULT_NODE_VERSION,
-    force: Annotated[
-        bool,
-        typer.Option(help="Replace an existing installation"),
-    ] = False,
-    yes: Annotated[
-        bool,
-        typer.Option("--yes", "-y", help="Skip the confirmation prompt"),
-    ] = False,
-) -> None:
-    """Install a Pi runtime directory for --pi-runtime."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    )
-    target = path.resolve()
-    if not yes:
-        replace_note = " and replace the existing directory" if force else ""
-        typer.echo(
-            f"Install the Pi runtime in {target}{replace_note}:\n"
-            f"  Node.js {node_version} from nodejs.org\n"
-            f"  {PI_PACKAGE} from npm\n"
-            f"  ripgrep {RIPGREP_VERSION} from GitHub\n"
-        )
-        if not typer.confirm("Continue?", default=False):
-            typer.echo("Aborted.")
-            raise typer.Exit(1)
-    _install_pi(target, node_version, force)
+def _preflight_pi_runtime(runtime: Path, tasks: list[dict]) -> None:
+    try:
+        verify_pi_runtime_in_images(runtime, tasks)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        _pi_setup_error(str(exc))
 
 
 def _cleanup_traces(
@@ -506,6 +332,8 @@ def _run_generate(
         }
     )
 
+    runtime = _resolve_pi_runtime(pi_runtime)
+
     tasks = load_trace_tasks(data)
     if limit is not None:
         tasks = tasks[:limit]
@@ -515,6 +343,7 @@ def _run_generate(
         raise typer.Exit(1)
 
     _preflight_render(render_endpoint, seq_length)
+    _preflight_pi_runtime(runtime, tasks)
     processor = load_processor(model)
     if verify_branches:
         _preflight_branches(tasks)
@@ -531,7 +360,7 @@ def _run_generate(
             tasks,
             out_dir=trace_path,
             workers=workers,
-            pi_runtime=pi_runtime,
+            pi_runtime=runtime,
             pi_endpoint=pi_endpoint,
             pi_provider=pi_provider,
             pi_model=resolved_pi_model,
@@ -568,9 +397,7 @@ def _run_generate(
     log.info(f"Output: {output_path}")
 
 
-@generate_agentic_traces_app.callback(invoke_without_command=True)
-def generate_agentic_traces(
-    ctx: typer.Context,
+def generate_agentic_traces_command(
     model: Annotated[
         str | None,
         typer.Option(
@@ -602,7 +429,7 @@ def generate_agentic_traces(
     ] = None,
     pi_runtime: Annotated[
         str | None,
-        typer.Option(help="Path to the prepared Pi runtime"),
+        typer.Option(help=f"Path to the prepared Pi runtime. Setup: {PI_SETUP_DOCS}"),
     ] = None,
     pi_endpoint: Annotated[
         str,
@@ -686,11 +513,9 @@ def generate_agentic_traces(
 
     Runs a Pi agent for each task in ``--data`` against the vLLM endpoint, then
     renders and tokenizes each trace into rows with ``input_ids``/``loss_mask``
-    and writes them to ``--output`` as JSONL. Run ``setup-pi`` first to install
-    the Pi runtime.
+    and writes them to ``--output`` as JSONL. Prepare the Pi runtime before
+    running this command (see the setup link under ``--pi-runtime``).
     """
-    if ctx.invoked_subcommand is not None:
-        return
 
     required = {
         "--model": model,
@@ -701,7 +526,9 @@ def generate_agentic_traces(
     }
     missing = [name for name, value in required.items() if not value]
     if missing:
-        typer.echo(f"Missing option: {', '.join(missing)}")
+        typer.echo(f"Missing option: {', '.join(missing)}", err=True)
+        if "--pi-runtime" in missing:
+            typer.echo(f"Pi runtime setup: {PI_SETUP_DOCS}", err=True)
         raise typer.Exit(1)
 
     assert model is not None  # noqa: S101

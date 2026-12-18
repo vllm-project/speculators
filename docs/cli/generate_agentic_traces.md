@@ -18,33 +18,90 @@ flowchart LR
 - The optional Docker dependency: `pip install 'speculators[agentic]'`. The command imports the Docker SDK only when a task runs, so `--help` and argument parsing work without the extra.
 - The Docker CLI on `PATH`. The command checks for it before starting a container and fails if it is missing.
 - A running vLLM server serving the target model, reachable from the host (used for rendering and tokenization) and from inside the task container (used by the agent). Start the server with `--enable-scale-out`, because the render step calls `/v1/chat/completions/render`, which otherwise returns `403` with `"Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them."`.
-- A prepared Pi runtime directory (`--pi-runtime`). The next section shows how to install it.
+- A prepared Pi runtime directory (`--pi-runtime`). Follow [Prepare the Pi runtime](#prepare-the-pi-runtime) before running generation.
 - A container runtime able to start the SWE-smith task images. Missing task images are pulled on first use. Each image must have Git 2.23 or newer and a local branch named after the task's `instance_id`.
 
 ## Prepare the Pi runtime
 
-Install the runtime with the built-in installer:
+Speculators does not install [Pi](https://github.com/earendil-works/pi), Node.js, or ripgrep. It mounts the directory you supply via `--pi-runtime` read-only at `/opt/pi-runtime` in each task container. A host-global `pi`, `node`, or `rg` is not used in place of the bundled executables.
+
+The task containers run as **Linux x86_64 (`linux/amd64`)**, regardless of your host architecture. Use Linux x86_64 binaries and install the Pi npm dependencies in a Linux x86_64 environment. On an ARM host you can prepare the runtime on a Linux x86_64 machine and copy it over, preserving symlinks and executable permissions. Docker on the rollout host must still be able to run `linux/amd64` images (for example, using emulation).
+
+### Install Node.js, Pi, and ripgrep
+
+Run this in Bash on a Linux x86_64 machine with `curl`, `tar` (including xz support), `sha256sum`, and internet access. Start with a new directory. The example pins Node.js, Pi, and ripgrep to the versions used by this workflow.
 
 ```bash
-speculators generate-agentic-traces setup-pi --path ./pi-runtime
+set -euo pipefail
+mkdir ./pi-runtime
+runtime=$(cd ./pi-runtime && pwd)
+node_version=v24.22.2
+node_archive="node-${node_version}-linux-x64.tar.xz"
+node_url="https://nodejs.org/dist/${node_version}"
+rg_version=15.2.0
+rg_release="ripgrep-${rg_version}-x86_64-unknown-linux-musl"
+
+(
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  cd "$tmp"
+
+  curl -fsSLO "${node_url}/${node_archive}"
+  curl -fsSLO "${node_url}/SHASUMS256.txt"
+  grep -F "  ${node_archive}" SHASUMS256.txt | sha256sum --check
+  tar -xJf "$node_archive" --strip-components=1 -C "$runtime"
+
+  curl -fsSLO "https://github.com/BurntSushi/ripgrep/releases/download/${rg_version}/${rg_release}.tar.gz"
+  printf '%s  %s\n' \
+    '33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c' \
+    "${rg_release}.tar.gz" | sha256sum --check
+  tar -xzf "${rg_release}.tar.gz" "${rg_release}/rg"
+  install -m 0755 "${rg_release}/rg" "$runtime/bin/rg"
+)
+
+PATH="$runtime/bin:$PATH" "$runtime/bin/npm" install --prefix "$runtime" \
+  --ignore-scripts --save-exact @earendil-works/pi-coding-agent@1.5.0
+ln -s ../node_modules/.bin/pi "$runtime/bin/pi"
 ```
 
-The installer downloads the pinned Node.js release, installs `@earendil-works/pi-coding-agent@1.5.0`, and bundles a checksum-verified static ripgrep 15.2.0 as `bin/rg`. It does not depend on `rg` being present on your PATH. It then runs `bin/pi --version` to check that the launcher starts. Point `--pi-runtime` at the resulting directory.
+Pass the runtime root, not its `bin/` directory or the Pi executable. It should contain the following (plus other files from the installation):
 
-Options:
+```text
+pi-runtime/
+├── bin/
+│   ├── node
+│   ├── pi -> ../node_modules/.bin/pi
+│   └── rg
+└── node_modules/
+    ├── .bin/pi
+    └── @earendil-works/pi-coding-agent/
+```
 
-- `--path` / `-p` (default: `./pi-runtime`) Target directory.
-- `--node-version` (default: `v24.22.2`) Node.js version to download.
-- `--force` Replace an existing installation. Without it the installer leaves an existing directory alone, and it refuses to write into a non-empty directory that is not a Pi runtime.
-- `--yes` / `-y` Skip the confirmation prompt. The prompt defaults to No and lists the Node, Pi, and ripgrep versions and whether an existing directory will be replaced.
+### Verify the runtime
 
-The installer builds a runtime for the Linux host architecture (x86_64 or arm64). The runtime must match the task container architecture; the current SWE-smith runner uses x86_64 containers. Use `--force` to replace an older runtime. If you build one by hand, download Node, install the Pi package with `npm install --prefix`, symlink `bin/pi` to `../node_modules/.bin/pi`, and put a matching `rg` in `bin/`.
+Use an `image_name` from your dataset in place of `YOUR_TASK_IMAGE`. This checks the binaries with the same read-only mount and architecture used for rollouts, without making any model requests:
+
+```bash
+docker run --rm --platform linux/amd64 --network none \
+  -v "$(pwd)/pi-runtime:/opt/pi-runtime:ro" \
+  -e HOME=/tmp -e PI_CODING_AGENT_DIR=/tmp/pi-agent \
+  --workdir /tmp --entrypoint /bin/sh YOUR_TASK_IMAGE -ec '
+    export PATH=/opt/pi-runtime/bin:$PATH
+    node --version
+    pi --version
+    rg --version
+  '
+```
+
+Generation checks the runtime files before loading tasks and repeats the version checks in each distinct selected task image before launching any rollouts. Docker may pull missing images during this check. A missing or unusable runtime stops the command with a nonzero exit status and a link to this section.
+
+- **Missing or not executable:** Check that `--pi-runtime` points to the runtime root, that `bin/pi` is a relative symlink to `../node_modules/.bin/pi`, and that the bundle has executable files and intact npm dependencies. Rebuild in a fresh directory if a prior install stopped partway through.
+- **`Exec format error`:** Check that you downloaded the Linux x86_64 builds and that Docker can run `linux/amd64` task images.
+- **`GLIBC_* not found` or another loader error:** The Node binary must be compatible with the task image's Linux userspace. Check inside the task image, not just on the host.
 
 ## Basic usage
 
 ```bash
-speculators generate-agentic-traces setup-pi --path ./pi-runtime
-
 speculators generate-agentic-traces \
   --model Qwen/Qwen3-32B \
   --data ./swe_smith_tasks.jsonl \
@@ -67,7 +124,7 @@ speculators generate-agentic-traces \
 
 ### Agent arguments
 
-- **`--pi-runtime`** (str, required) Path to the prepared Pi runtime. The directory must contain `bin/pi` and the Pi Node dependencies.
+- **`--pi-runtime`** (str, required) Path to the [prepared Pi runtime](#prepare-the-pi-runtime). The directory must contain executable `bin/node`, `bin/pi`, and `bin/rg` and the Pi Node dependencies.
 
 - **`--pi-endpoint`** (str, default: `http://host.docker.internal:8000/v1`) OpenAI-compatible endpoint as seen from inside the task container.
 
