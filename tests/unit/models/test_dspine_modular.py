@@ -89,6 +89,8 @@ def test_packed_forward_backward(training, global_step, max_anchors):
         total_training_steps=1000,
     )
     assert torch.isfinite(loss)
+    torch.testing.assert_close(metrics["loss_sum"], loss.detach())
+    assert metrics["loss_total"] == metrics["full_acc_total"]
     assert all(torch.isfinite(value) for value in metrics.values())
     loss.backward()
     for name, parameter in model.named_parameters():
@@ -161,6 +163,7 @@ def test_all_masked_blocks_have_no_loss_or_acceptance():
     batch["loss_mask"].zero_()
     _, loss, metrics = model(**batch, max_anchors=3)
     assert loss.item() == 0
+    assert metrics["loss_total"].item() == 0
     assert metrics["eal_total"].item() == 0
     assert metrics["full_acc_total"].item() == 0
     loss.backward()
