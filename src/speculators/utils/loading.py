@@ -66,6 +66,51 @@ def is_config_only_dir(path: str | Path) -> bool:
     return has_config and not has_weights
 
 
+def _resolve_safetensors_source(model_path: str | Path) -> tuple[Path, bool]:
+    """Resolve the checkpoint index or single safetensors file.
+
+    Preserves standard HuggingFace filename precedence before falling back to
+    local-only non-standard globs:
+
+    1. ``model.safetensors.index.json`` (standard sharded index)
+    2. ``model.safetensors`` (standard single-file checkpoint)
+    3. ``*.safetensors.index.json`` (local-only non-standard sharded index)
+    4. ``*.safetensors`` (local-only non-standard single-file checkpoint)
+
+    :param model_path: Local checkpoint directory or HuggingFace repo id.
+    :return: ``(resolved_path, is_index)`` tuple.
+    """
+    try:
+        return _resolve_file(model_path, "model.safetensors.index.json"), True
+    except (FileNotFoundError, EntryNotFoundError):
+        pass
+
+    try:
+        return _resolve_file(model_path, "model.safetensors"), False
+    except (FileNotFoundError, EntryNotFoundError):
+        if not Path(model_path).is_dir():
+            raise
+
+    try:
+        return (
+            _resolve_file(
+                model_path,
+                "model.safetensors.index.json",
+                fallback_glob="*.safetensors.index.json",
+            ),
+            True,
+        )
+    except FileNotFoundError:
+        return (
+            _resolve_file(
+                model_path,
+                "model.safetensors",
+                fallback_glob="*.safetensors",
+            ),
+            False,
+        )
+
+
 def list_checkpoint_keys(checkpoint_dir: str | Path) -> list[str]:
     """List all tensor keys in a checkpoint without loading weights.
 
@@ -78,24 +123,16 @@ def list_checkpoint_keys(checkpoint_dir: str | Path) -> list[str]:
     if not checkpoint_dir.is_dir():
         raise FileNotFoundError(f"Checkpoint directory not found: {checkpoint_dir}")
 
-    try:
-        index_path = _resolve_file(
-            checkpoint_dir,
-            "model.safetensors.index.json",
-            fallback_glob="*.safetensors.index.json",
-        )
-        with index_path.open(encoding="utf-8") as f:
+    source_path, is_index = _resolve_safetensors_source(checkpoint_dir)
+    if is_index:
+        with source_path.open(encoding="utf-8") as f:
             weight_map: dict[str, str] = json.load(f)["weight_map"]
-        logger.info("Using safetensors index {} ({} keys)", index_path, len(weight_map))
-        return list(weight_map.keys())
-    except FileNotFoundError:
-        single = _resolve_file(
-            checkpoint_dir,
-            "model.safetensors",
-            fallback_glob="*.safetensors",
+        logger.info(
+            "Using safetensors index {} ({} keys)", source_path, len(weight_map)
         )
-        with safe_open(str(single), framework="pt") as f:
-            return list(f.keys())
+        return list(weight_map.keys())
+    with safe_open(str(source_path), framework="pt") as f:
+        return list(f.keys())
 
 
 def load_model_layers(
@@ -110,32 +147,25 @@ def load_model_layers(
     :param model_path: local checkpoint directory or HuggingFace repo id
     :return: dict mapping input names/patterns to loaded tensors
     """
-    # download the index file or build weight map for single-file models
-    try:
-        index_file = _resolve_file(
-            model_path,
-            "model.safetensors.index.json",
-            fallback_glob="*.safetensors.index.json",
-        )
-        with Path(index_file).open(encoding="utf-8") as f:
+    # Resolve index file or build virtual weight map for single-file models
+    source_path, is_index = _resolve_safetensors_source(model_path)
+    if is_index:
+        with source_path.open(encoding="utf-8") as f:
             index = json.load(f)
         weight_map: dict[str, str] = index["weight_map"]
-        logger.info("Using safetensors index {} ({} keys)", index_file, len(weight_map))
-    except (FileNotFoundError, EntryNotFoundError):
+        logger.info(
+            "Using safetensors index {} ({} keys)", source_path, len(weight_map)
+        )
+    else:
         logger.warning(
             "`model.safetensors.index.json` file not found. "
-            "Checking for `model.safetensors` instead."
-        )
-        model_file = _resolve_file(
-            model_path,
-            "model.safetensors",
-            fallback_glob="*.safetensors",
+            "Using single safetensors file `{}` instead.",
+            source_path.name,
         )
         single_file_name = (
-            model_file.name if Path(model_path).is_dir() else "model.safetensors"
+            source_path.name if Path(model_path).is_dir() else "model.safetensors"
         )
-        # Build virtual weight map for single-file models
-        with safe_open(model_file, framework="pt", device="cpu") as f:
+        with safe_open(source_path, framework="pt", device="cpu") as f:
             weight_map = dict.fromkeys(f.keys(), single_file_name)
 
     # Resolve names: try exact match, then suffix match, then known aliases

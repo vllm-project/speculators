@@ -591,15 +591,66 @@ def test_load_model_layers_and_list_keys_prefers_standard_single_file(tmp_path):
 
 
 @pytest.mark.smoke
-def test_load_model_layers_and_list_keys_multiple_nonstandard_indexes_raises(tmp_path):
-    """Multiple non-standard *.safetensors.index.json files raise ValueError."""
+def test_load_model_layers_and_list_keys_prefers_standard_single_over_vendor_indexes(
+    tmp_path,
+):
+    """Prefer model.safetensors over vendor *.safetensors.index.json manifests."""
+    std_embed = torch.full((2, 2), 1.0)
+    vendor_embed = torch.full((2, 2), 9.0)
     save_file(
-        {"model.embed_tokens.weight": torch.full((2, 2), 1.0)},
+        {
+            "model.embed_tokens.weight": std_embed,
+            "std.only.weight": torch.zeros(1),
+        },
         str(tmp_path / "model.safetensors"),
     )
-    index_body = json.dumps(
-        {"weight_map": {"model.embed_tokens.weight": "model.safetensors"}}
+    save_file(
+        {
+            "model.embed_tokens.weight": vendor_embed,
+            "vendor.only.weight": torch.zeros(1),
+        },
+        str(tmp_path / "quant.safetensors"),
     )
+    vendor_index_body = json.dumps(
+        {
+            "weight_map": {
+                "model.embed_tokens.weight": "quant.safetensors",
+                "vendor.only.weight": "quant.safetensors",
+            }
+        }
+    )
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        vendor_index_body, encoding="utf-8"
+    )
+
+    loaded = load_model_layers(["embed_tokens.weight"], str(tmp_path))
+    assert torch.equal(loaded["embed_tokens.weight"], std_embed)
+    assert set(list_checkpoint_keys(tmp_path)) == {
+        "model.embed_tokens.weight",
+        "std.only.weight",
+    }
+
+    # Even with multiple vendor indexes, a valid standard model.safetensors still wins.
+    (tmp_path / "vendor_b.safetensors.index.json").write_text(
+        vendor_index_body, encoding="utf-8"
+    )
+    loaded = load_model_layers(["embed_tokens.weight"], str(tmp_path))
+    assert torch.equal(loaded["embed_tokens.weight"], std_embed)
+    assert set(list_checkpoint_keys(tmp_path)) == {
+        "model.embed_tokens.weight",
+        "std.only.weight",
+    }
+
+
+@pytest.mark.smoke
+def test_load_model_layers_and_list_keys_multiple_nonstandard_indexes_raises(tmp_path):
+    """Multiple non-standard *.safetensors.index.json files raise ValueError."""
+    shard = "quant_model_weights-00001-of-00001.safetensors"
+    save_file(
+        {"model.embed_tokens.weight": torch.full((2, 2), 1.0)},
+        str(tmp_path / shard),
+    )
+    index_body = json.dumps({"weight_map": {"model.embed_tokens.weight": shard}})
     (tmp_path / "vendor_a.safetensors.index.json").write_text(
         index_body, encoding="utf-8"
     )
