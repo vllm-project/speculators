@@ -415,6 +415,8 @@ class SchedulerArgs(_Group):
     )
     scheduler_warmup_ratio: float | None = Field(
         default=None,
+        ge=0.0,
+        le=1.0,
         description="Warmup as a fraction of total scheduler steps, in [0, 1]. Ignored "
         "(with a warning) when --scheduler-warmup-steps is also set.",
     )
@@ -430,7 +432,7 @@ class SchedulerArgs(_Group):
 
 
 class TrainerArgs(_Group):
-    epochs: int = Field(default=20, description="Number of training epochs.")
+    epochs: int = Field(default=20, ge=1, description="Number of training epochs.")
     checkpoint_freq: float = Field(
         default=1.0,
         description="Save a checkpoint every N epochs. Values < 1 enable sub-epoch "
@@ -444,7 +446,9 @@ class TrainerArgs(_Group):
         default=False, description="Do not resume training from an existing checkpoint."
     )
     log_freq: int = Field(
-        default=1, description="Log training metrics every N steps (default: 1)."
+        default=1,
+        ge=1,
+        description="Log training metrics every N steps (default: 1).",
     )
     save_path: str = Field(
         default="./output/checkpoints",

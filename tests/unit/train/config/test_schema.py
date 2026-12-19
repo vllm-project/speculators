@@ -227,3 +227,31 @@ def test_kv_lora_rank_rejects_non_positive():
             speculator_type="dspark",
             draft=DraftArgs(draft_arch="dense_mla", kv_lora_rank=0),
         )
+
+
+@pytest.mark.parametrize("epochs", [0, -3])
+def test_epochs_must_be_positive(epochs):
+    with pytest.raises(ValidationError, match="epochs"):
+        TrainConfig.from_sources(
+            cli={"verifier_name_or_path": "m", "epochs": epochs}, argv=["t"]
+        )
+
+
+@pytest.mark.parametrize("log_freq", [0, -1])
+def test_log_freq_must_be_positive(log_freq):
+    with pytest.raises(ValidationError, match="log_freq"):
+        TrainConfig.from_sources(
+            cli={"verifier_name_or_path": "m", "log_freq": log_freq}, argv=["t"]
+        )
+
+
+@pytest.mark.parametrize("ratio", [-0.1, 1.5])
+def test_scheduler_warmup_ratio_must_be_in_unit_interval(ratio):
+    with pytest.raises(ValidationError, match="scheduler_warmup_ratio"):
+        TrainConfig.from_sources(
+            cli={
+                "verifier_name_or_path": "m",
+                "scheduler_warmup_ratio": ratio,
+            },
+            argv=["t"],
+        )
