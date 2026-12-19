@@ -8,6 +8,8 @@ from unittest.mock import patch
 import pytest
 import torch
 from huggingface_hub import constants as hf_constants
+from huggingface_hub import hf_hub_download as real_hf_hub_download
+from huggingface_hub.errors import EntryNotFoundError
 from loguru import logger
 from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM
@@ -745,8 +747,119 @@ def test_load_model_layers_hub_offline_cached(tmp_path, monkeypatch):
     monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", True)
     monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(cache_dir))
 
-    sharded_loaded = load_model_layers(["embed_tokens.weight"], "org/cached-sharded")
-    assert torch.equal(sharded_loaded["embed_tokens.weight"], sharded_expected)
+    with patch(
+        "speculators.utils.loading.hf_hub_download",
+        wraps=real_hf_hub_download,
+    ) as spy_download:
+        sharded_loaded = load_model_layers(
+            ["embed_tokens.weight"], "org/cached-sharded"
+        )
+        assert torch.equal(sharded_loaded["embed_tokens.weight"], sharded_expected)
+        assert [c.kwargs["filename"] for c in spy_download.call_args_list] == [
+            "model.safetensors.index.json",
+            "model-00001-of-00001.safetensors",
+        ]
 
-    single_loaded = load_model_layers(["embed_tokens.weight"], "org/cached-single")
-    assert torch.equal(single_loaded["embed_tokens.weight"], single_expected)
+        spy_download.reset_mock()
+        single_loaded = load_model_layers(["embed_tokens.weight"], "org/cached-single")
+        assert torch.equal(single_loaded["embed_tokens.weight"], single_expected)
+        assert [c.kwargs["filename"] for c in spy_download.call_args_list] == [
+            "model.safetensors.index.json",
+            "model.safetensors",
+        ]
+
+
+@pytest.mark.smoke
+def test_load_model_layers_hub_single_file_and_sharded_call_counts(tmp_path):
+    """Hub single-file and sharded loads resolve each file at most once."""
+    embed = torch.full((2, 2), 1.0)
+    lm_head = torch.full((2, 2), 2.0)
+    single_file = tmp_path / "model.safetensors"
+    save_file(
+        {"model.embed_tokens.weight": embed, "lm_head.weight": lm_head},
+        str(single_file),
+    )
+
+    calls: list[str] = []
+
+    def fake_single_download(*, repo_id: str, filename: str) -> str:
+        assert repo_id == "org/remote-single"
+        calls.append(filename)
+        if filename == "model.safetensors.index.json":
+            raise EntryNotFoundError("index missing")
+        if filename == "model.safetensors":
+            assert calls.count("model.safetensors") == 1
+            return str(single_file)
+        raise AssertionError(f"Unexpected filename: {filename}")
+
+    with patch(
+        "speculators.utils.loading.hf_hub_download",
+        side_effect=fake_single_download,
+    ):
+        loaded = load_model_layers(
+            ["embed_tokens.weight", "lm_head.weight"], "org/remote-single"
+        )
+    assert torch.equal(loaded["embed_tokens.weight"], embed)
+    assert torch.equal(loaded["lm_head.weight"], lm_head)
+    assert calls == ["model.safetensors.index.json", "model.safetensors"]
+
+    # When both index and single file are missing, propagate the second error
+    # without extra calls.
+    missing_calls: list[str] = []
+
+    def fake_missing_download(*, repo_id: str, filename: str) -> str:
+        assert repo_id == "org/remote-missing"
+        missing_calls.append(filename)
+        raise EntryNotFoundError(f"missing: {filename}")
+
+    with (
+        patch(
+            "speculators.utils.loading.hf_hub_download",
+            side_effect=fake_missing_download,
+        ),
+        pytest.raises(EntryNotFoundError, match=r"missing: model\.safetensors"),
+    ):
+        load_model_layers(["embed_tokens.weight"], "org/remote-missing")
+    assert missing_calls == ["model.safetensors.index.json", "model.safetensors"]
+
+    # Sharded Hub repo sharing one shard across multiple requested keys resolves
+    # the index once and that shard once.
+    shard_name = "model-00001-of-00001.safetensors"
+    shard_file = tmp_path / shard_name
+    save_file(
+        {"model.embed_tokens.weight": embed, "lm_head.weight": lm_head},
+        str(shard_file),
+    )
+    index_file = tmp_path / "model.safetensors.index.json"
+    index_file.write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.embed_tokens.weight": shard_name,
+                    "lm_head.weight": shard_name,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    sharded_calls: list[str] = []
+
+    def fake_sharded_download(*, repo_id: str, filename: str) -> str:
+        assert repo_id == "org/remote-sharded"
+        sharded_calls.append(filename)
+        if filename == "model.safetensors.index.json":
+            return str(index_file)
+        if filename == shard_name:
+            return str(shard_file)
+        raise AssertionError(f"Unexpected filename: {filename}")
+
+    with patch(
+        "speculators.utils.loading.hf_hub_download",
+        side_effect=fake_sharded_download,
+    ):
+        loaded = load_model_layers(
+            ["embed_tokens.weight", "lm_head.weight"], "org/remote-sharded"
+        )
+    assert torch.equal(loaded["embed_tokens.weight"], embed)
+    assert torch.equal(loaded["lm_head.weight"], lm_head)
+    assert sharded_calls == ["model.safetensors.index.json", shard_name]

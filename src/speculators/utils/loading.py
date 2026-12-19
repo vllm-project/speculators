@@ -189,7 +189,7 @@ def load_model_layers(
     # fetch each required shard and extract only the requested tensors
     out: dict[str, Any] = {}
     for shard_file, name_key_pairs in shard_to_names.items():
-        shard_path = _resolve_file(model_path, shard_file)
+        shard_path = _resolve_file(model_path, shard_file) if is_index else source_path
         with safe_open(shard_path, framework="pt", device="cpu") as f:
             for name, key in name_key_pairs:
                 out[name] = f.get_tensor(key)
