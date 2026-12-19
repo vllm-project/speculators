@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 import torch
+import typer
 from hs_connectors.fp8_utils import SCALES_KEY, quantize_tensor_to_fp8
 from safetensors.torch import load_file, save_file
 from tqdm import tqdm
@@ -210,7 +211,7 @@ def test_remaps_returned_path_and_lock_to_local_hidden_states_dir(
 
     async def fake_wait_for_lock_async(path, **_kwargs):
         lock_paths.append(Path(path))
-        Path(path).unlink(missing_ok=True)
+        await asyncio.to_thread(Path(path).unlink, missing_ok=True)
 
     monkeypatch.setattr(mod, "wait_for_lock_async", fake_wait_for_lock_async)
 
@@ -232,12 +233,26 @@ def test_remaps_returned_path_and_lock_to_local_hidden_states_dir(
     assert _token_ids(output_dir / "hs_0.safetensors") == [1, 2, 3]
 
 
+def test_hidden_states_source_dir_validation_allows_fresh_directory(tmp_path):
+    # vLLM creates the shared hidden-states directory lazily on the first
+    # request (ExampleHiddenStatesConnector.wait_for_save), so a fresh shared
+    # PVC must be accepted even when the leaf directory does not exist yet.
+    fresh = tmp_path / "mounted" / "hidden_states"
+    mod._validate_hidden_states_source_dir(str(fresh))
+    assert not fresh.exists()
+
+
+def test_hidden_states_source_dir_validation_rejects_path_into_a_file(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_bytes(b"not a directory")
+    with pytest.raises(typer.BadParameter, match="--hidden-states-dir"):
+        mod._validate_hidden_states_source_dir(str(blocker / "hidden_states"))
+
+
 # ---------------------------------------------------------------------------
 # _publish_hidden_states: the file-operation boundary. The worker tests above
 # only observe the end state; these pin down what happens on the way there.
 # ---------------------------------------------------------------------------
-
-
 def _staged(tmp_path: Path, output_dir: Path, token_ids: list[int]) -> tuple[str, Path]:
     """A server-side file ready to publish, and the target name for index 0."""
     source = tmp_path / "server" / "generated.safetensors"

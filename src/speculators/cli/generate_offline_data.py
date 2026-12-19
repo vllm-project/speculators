@@ -50,6 +50,23 @@ logger = logging.getLogger(__name__)
 _MAX_CORRUPT_REPORTED = 10
 
 
+def _validate_hidden_states_source_dir(source_dir: str) -> None:
+    """Validate ``--hidden-states-dir`` without requiring the leaf to exist yet.
+
+    vLLM's ``ExampleHiddenStatesConnector.wait_for_save`` creates the shared
+    hidden-states directory lazily on the first request, so a fresh shared PVC
+    has no directory to check at CLI startup. Reject only paths that resolve to
+    an existing non-directory (e.g. a typo pointing into a file).
+    """
+    ancestor = Path(source_dir)
+    while not ancestor.exists() and ancestor != ancestor.parent:
+        ancestor = ancestor.parent
+    if not ancestor.is_dir():
+        raise typer.BadParameter(
+            "--hidden-states-dir must be a directory or under an existing directory"
+        )
+
+
 def _drop_unreadable_cached_files(
     hidden_states_dir: Path, existing_file_indices: list[int]
 ) -> list[int]:
@@ -536,8 +553,8 @@ def generate_offline_data(
         raise typer.BadParameter("--concurrency must be >= 1")
     if rank < 0 or rank >= world_size:
         raise typer.BadParameter("--rank must be in range [0, world_size)")
-    if hidden_states_source_dir and not Path(hidden_states_source_dir).is_dir():
-        raise typer.BadParameter("--hidden-states-dir must be an existing directory")
+    if hidden_states_source_dir:
+        _validate_hidden_states_source_dir(hidden_states_source_dir)
     setup_root_logger()
 
     logger.info("EAGLE Offline Data Generation")
