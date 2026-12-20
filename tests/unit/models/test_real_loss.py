@@ -191,7 +191,7 @@ def test_rao_blackwell_reduces_gradient_variance():
 @pytest.mark.parametrize("use_rb", [True, False])
 @pytest.mark.parametrize("sample_from_anchor", [False, True])
 def test_compute_real_loss_float64_gradcheck(use_rb: bool, sample_from_anchor: bool):
-    """Finite-difference gradcheck through the chunked custom op and REAL objective."""
+    """Finite-difference gradcheck through the REAL objective."""
     torch.manual_seed(7)
     block_size = 3
     logits = torch.randn(1, 6, 5, dtype=torch.float64, requires_grad=True)
@@ -219,7 +219,6 @@ def test_compute_real_loss_float64_gradcheck(use_rb: bool, sample_from_anchor: b
             use_rb=use_rb,
             tv=tv_fp64,
             implementation="eager",
-            chunk_rows=2,
         ).loss
 
     assert torch.autograd.gradcheck(fn, (logits,), eps=1e-6, atol=1e-5, fast_mode=False)
@@ -371,10 +370,13 @@ def test_compound_loss_mixed_ce_real_and_dpace():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("loss_spec", ['{"ce": 0.1, "real": 0.9}', "real"])
 @pytest.mark.parametrize("use_rb", [True, False])
 @pytest.mark.parametrize("sample_from_anchor", [False, True])
-def test_cuda_fused_and_compile_gradient_parity(use_rb: bool, sample_from_anchor: bool):
-    """Fused Triton path and @torch.compile match eager/uncompiled gradients on CUDA."""
+def test_cuda_fused_and_compile_gradient_parity(
+    loss_spec: str, use_rb: bool, sample_from_anchor: bool
+):
+    """Single-pass Triton log_ratio+TV and fullgraph compile match eager on CUDA."""
     torch.manual_seed(29)
     device = torch.device("cuda")
     block_size = 4
@@ -385,10 +387,20 @@ def test_cuda_fused_and_compile_gradient_parity(use_rb: bool, sample_from_anchor
     if not sample_from_anchor:
         loss_mask[:, ::block_size] = 0.0
     pos_idx = (torch.arange(16, device=device) % block_size).unsqueeze(0)
+    decay_fn = (
+        partial(
+            dpace_loss_decay,
+            loss_mask=loss_mask,
+            block_size=block_size,
+            dpace_alpha=0.5,
+        )
+        if "ce" in loss_spec
+        else None
+    )
 
     def run(impl: str, compile_fn: bool) -> tuple[torch.Tensor, torch.Tensor]:
         lg = logits_base.clone().requires_grad_(True)
-        cfg = resolve_loss_config('{"ce": 0.1, "real": 0.9}', impl, real_rb=use_rb)
+        cfg = resolve_loss_config(loss_spec, impl, real_rb=use_rb)
         rfn, rw = cfg["real"]
         assert isinstance(rfn, RealLossFn)
         cfg["real"] = (
@@ -400,10 +412,17 @@ def test_cuda_fused_and_compile_gradient_parity(use_rb: bool, sample_from_anchor
 
         def step(x: torch.Tensor) -> torch.Tensor:
             return compound_loss(
-                x, targets, loss_mask, pos_idx, cfg, metric_terms=("tv",), with_ids=True
+                x,
+                targets,
+                loss_mask,
+                pos_idx,
+                cfg,
+                decay_fn=decay_fn,
+                metric_terms=("tv",),
+                with_ids=True,
             ).loss
 
-        loss = torch.compile(step)(lg) if compile_fn else step(lg)
+        loss = torch.compile(step, fullgraph=True)(lg) if compile_fn else step(lg)
         loss.backward()
         assert lg.grad is not None
         return loss.detach(), lg.grad.detach()
@@ -416,6 +435,57 @@ def test_cuda_fused_and_compile_gradient_parity(use_rb: bool, sample_from_anchor
     assert torch.allclose(grad_fused, grad_eager, rtol=1e-3, atol=1e-4)
     assert torch.allclose(loss_comp, loss_fused, rtol=1e-5, atol=1e-5)
     assert torch.allclose(grad_comp, grad_fused, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_standalone_fused_and_empty_sequence():
+    """Standalone compute_real_loss(fused) matches eager and handles T=0 on CUDA."""
+    torch.manual_seed(31)
+    device = torch.device("cuda")
+    for block_size in (1, 4):
+        lg_e = torch.randn(1, 2 * block_size, 64, device=device, requires_grad=True)
+        lg_f = lg_e.detach().clone().requires_grad_(True)
+        tgt = torch.randn_like(lg_e)
+        ids = torch.randint(0, 64, (1, 2 * block_size), device=device)
+        mask = torch.ones(1, 2 * block_size, device=device)
+        out_e = compute_real_loss(
+            lg_e,
+            tgt,
+            ids,
+            mask,
+            block_size,
+            sample_from_anchor=True,
+            implementation="eager",
+        )
+        out_f = compute_real_loss(
+            lg_f,
+            tgt,
+            ids,
+            mask,
+            block_size,
+            sample_from_anchor=True,
+            implementation="fused",
+        )
+        out_e.loss.backward()
+        out_f.loss.backward()
+        assert torch.allclose(out_f.loss, out_e.loss, rtol=1e-4, atol=1e-4)
+        assert lg_e.grad is not None
+        assert lg_f.grad is not None
+        assert torch.allclose(lg_f.grad, lg_e.grad, rtol=1e-3, atol=1e-4)
+
+    empty = torch.randn(1, 0, 64, device=device, requires_grad=True)
+    out_empty = compute_real_loss(
+        empty,
+        torch.randn_like(empty),
+        torch.zeros(1, 0, device=device, dtype=torch.long),
+        torch.zeros(1, 0, device=device),
+        4,
+        implementation="fused",
+    )
+    out_empty.loss.backward()
+    assert out_empty.loss.item() == 0.0
+    assert empty.grad is not None
+    assert empty.grad.shape == empty.shape
 
 
 @pytest.mark.parametrize(

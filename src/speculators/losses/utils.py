@@ -373,21 +373,24 @@ def compound_loss(
         std_config = eval_config = loss_config
 
     fused_names = [_fused_name(fn) for fn, _ in eval_config.values()]
+    real_uses_fused = real_fn is not None and real_fn.implementation == "fused"
     use_fused = all(name is not None for name in fused_names) and (
-        bool(fused_names)
-        or (
-            real_fn is not None
-            and real_fn.implementation == "fused"
-            and bool(metric_terms or with_ids)
-        )
+        bool(fused_names) or real_uses_fused
     )
+    log_ratio_for_real: torch.Tensor | None = None
     if use_fused:
+        token_ids = (
+            real_fn.token_ids
+            if real_uses_fused and real_fn is not None and real_fn.needs_log_ratio
+            else None
+        )
         fused = _fused_kernel("fused_compound")(
-            logits, targets, fused_names, metric_terms
+            logits, targets, fused_names, metric_terms, token_ids=token_ids
         )
         elementwise = [fused.losses[name] for name in fused_names]
         pred_ids, target_ids = fused.pred_ids, fused.target_ids
         metrics = fused.metrics
+        log_ratio_for_real = fused.log_ratio
     else:
         elementwise = [fn(logits, targets) for fn, _ in eval_config.values()]
         tv_pre = (
@@ -413,7 +416,7 @@ def compound_loss(
         if extra_tv:
             elementwise = elementwise[:-1]
         real_out = real_fn.compute(
-            logits, targets, loss_mask, tv=tv_for_real, chunk_rows=chunk_rows
+            logits, targets, loss_mask, tv=tv_for_real, log_ratio=log_ratio_for_real
         )
         effective_mask = real_out.valid_mask.to(loss_mask.dtype)
         token_count = effective_mask.count_nonzero()

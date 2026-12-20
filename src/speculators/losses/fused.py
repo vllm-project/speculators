@@ -19,6 +19,7 @@ treated as constant), L the row loss:
     jsd     0.5 * dp * (log(dp / mix) - KL(dp || mix)),  mix = (dp + tp) / 2
     ce      dp - onehot(argmax tp)
     tv      -dp * (1[dp <= tp] - s_s),  s_s = sum of dp where dp <= tp
+    log_ratio  onehot(token_id) - dp  (for log q(y) - log p(y) in REAL)
 
 Derived from SpecForge specforge/core/loss.py (Apache-2.0, Unsloth/Liger
 lineage); TV gradient sign convention matches Liger ops/tvd.py.
@@ -84,7 +85,7 @@ _LOG2 = tl.constexpr(0.6931471805599453)
 # boundary as a plain int bitmask (bit = 1 << slot) -- Dynamo cannot represent
 # a constexpr object as an autograd.Function argument and would graph-break;
 # the ``TERMS: tl.constexpr`` parameter re-wraps it in the kernel.
-TERM_SLOTS = {"kl_div": 0, "rkl": 1, "jsd": 2, "ce": 3, "tv": 4}
+TERM_SLOTS = {"kl_div": 0, "rkl": 1, "jsd": 2, "ce": 3, "tv": 4, "log_ratio": 5}
 N_TERMS = len(TERM_SLOTS)
 TERM_BITS = {name: 1 << slot for name, slot in TERM_SLOTS.items()}
 _KL = tl.constexpr(TERM_BITS["kl_div"])
@@ -92,9 +93,13 @@ _RKL = tl.constexpr(TERM_BITS["rkl"])
 _JSD = tl.constexpr(TERM_BITS["jsd"])
 _CE = tl.constexpr(TERM_BITS["ce"])
 _TV = tl.constexpr(TERM_BITS["tv"])
-# Terms that need the target softmax; CE needs only the target argmax.
+_LOG_RATIO = tl.constexpr(TERM_BITS["log_ratio"])
+# Terms whose backward needs the target softmax; CE and log_ratio only need
+# draft softmax + one token index in backward, so targets are released early.
 DIST_MASK = TERM_BITS["kl_div"] | TERM_BITS["rkl"] | TERM_BITS["jsd"] | TERM_BITS["tv"]
 _DIST = tl.constexpr(DIST_MASK)
+# Forward terms that need the target log-sum-exp (DIST_MASK plus log_ratio).
+_TARGET_LSE = tl.constexpr(DIST_MASK | TERM_BITS["log_ratio"])
 
 # stats [N_STATS, n_rows], fp32: [0]/[1] draft row max / sum-exp, [2]/[3]
 # the same for targets (distribution terms only), [4] rkl row loss L, [5] jsd
@@ -188,6 +193,7 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
     TERMS: tl.constexpr,
     DELTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    token_ids_ptr=None,
 ):
     """One row per program: shared softmax stats, then every TERMS reduction.
 
@@ -252,7 +258,7 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
         block_max_t, block_arg_t = tl.max(y, axis=0, return_indices=True)
         best_idx_t = tl.where(block_max_t > m_t, i + block_arg_t, best_idx_t)
         m_new_t = tl.maximum(m_t, block_max_t)
-        if TERMS & _DIST:
+        if TERMS & _TARGET_LSE:
             scale_t = tl.exp(m_t - m_new_t)
             ey = tl.where(mask, tl.exp(y - m_new_t), 0.0)
             z_t = z_t * scale_t + tl.sum(ey)
@@ -277,8 +283,21 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
         tl.store(loss_ptr + 3 * loss_row + pid, lse_d - logit_at_target)
         tl.store(stats_ptr + 6 * stats_row + pid, best_idx_t.to(tl.float32))  # type: ignore[attr-defined]
 
-    if TERMS & _DIST:
+    lse_t = 0.0
+    if TERMS & _TARGET_LSE:
         lse_t = m_t + tl.log(z_t)
+    if TERMS & _LOG_RATIO:
+        tok_idx = tl.load(token_ids_ptr + pid).to(tl.int64)
+        draft_tok = tl.load(logits_ptr + tok_idx).cast(tl.float32)
+        target_tok = tl.load(targets_ptr + tok_idx).cast(tl.float32)
+        if DELTA:
+            draft_tok += target_tok
+        tl.store(
+            loss_ptr + 5 * loss_row + pid,
+            (draft_tok - lse_d) - (target_tok - lse_t),
+        )
+
+    if TERMS & _DIST:
         tl.store(stats_ptr + 2 * stats_row + pid, m_t)
         tl.store(stats_ptr + 3 * stats_row + pid, z_t)
 
@@ -339,6 +358,7 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
     TERMS: tl.constexpr,
     DELTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    token_ids_ptr=None,
 ):
     """Recompute probabilities from the saved stats; write the weighted sum of
     every TERMS gradient."""
@@ -351,6 +371,7 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
     go_jsd = 0.0
     go_ce = 0.0
     go_tv = 0.0
+    go_lr = 0.0
     if TERMS & _KL:
         go_kl = tl.load(grad_out_ptr + 0 * grad_out_row + pid).cast(tl.float32)
     if TERMS & _RKL:
@@ -361,9 +382,11 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
         go_ce = tl.load(grad_out_ptr + 3 * grad_out_row + pid).cast(tl.float32)
     if TERMS & _TV:
         go_tv = tl.load(grad_out_ptr + 4 * grad_out_row + pid).cast(tl.float32)
+    if TERMS & _LOG_RATIO:
+        go_lr = tl.load(grad_out_ptr + 5 * grad_out_row + pid).cast(tl.float32)
 
     go_any = tl.abs(go_kl) + tl.abs(go_rkl) + tl.abs(go_jsd) + tl.abs(go_ce)
-    go_any += tl.abs(go_tv)
+    go_any += tl.abs(go_tv) + tl.abs(go_lr)
     if go_any == 0.0:
         for i in range(0, n_cols, BLOCK_SIZE):
             offsets = i + tl.arange(0, BLOCK_SIZE)
@@ -389,6 +412,8 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
         target_idx = tl.load(stats_ptr + 6 * stats_row + pid).to(tl.int32)
     if TERMS & _TV:
         tv_s = tl.load(stats_ptr + 7 * stats_row + pid)
+    if TERMS & _LOG_RATIO:
+        tok_idx = tl.load(token_ids_ptr + pid).to(tl.int32)
 
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
@@ -403,6 +428,8 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
         grad = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
         if TERMS & _CE:
             grad += go_ce * (dp - (offsets == target_idx).to(tl.float32))
+        if TERMS & _LOG_RATIO:
+            grad += go_lr * ((offsets == tok_idx).to(tl.float32) - dp)
         if TERMS & _DIST:
             ltp = y - lse_t
             tp = tl.exp(ltp)
@@ -633,31 +660,39 @@ class _FusedLoss(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, logits, targets, terms, grad_terms):
+    def forward(ctx, logits, targets, terms, grad_terms, token_ids):
         B, T, V = logits.shape
         logits_flat = logits.contiguous().view(B * T, V)
         targets_flat = targets.contiguous().view(B * T, V)
+        token_ids_flat = (
+            token_ids.contiguous().view(B * T) if token_ids is not None else None
+        )
         losses = torch.empty(N_TERMS, B * T, device=logits.device, dtype=torch.float32)
         argmax = torch.empty(2, B * T, device=logits.device, dtype=torch.int64)
         stats = torch.empty(N_STATS, B * T, device=logits.device, dtype=torch.float32)
-        loss_forward_kernel[(B * T,)](
-            logits_flat,
-            targets_flat,
-            losses,
-            losses.stride(0),
-            argmax,
-            argmax.stride(0),
-            stats,
-            stats.stride(0),
-            V,
-            TERMS=terms,
-            DELTA=False,
-        )
-        # CE backward only needs the target argmax cached in stats, so when CE
-        # is the only differentiated term the targets are released after
-        # forward.
+        if B * T > 0:
+            loss_forward_kernel[(B * T,)](
+                logits_flat,
+                targets_flat,
+                losses,
+                losses.stride(0),
+                argmax,
+                argmax.stride(0),
+                stats,
+                stats.stride(0),
+                V,
+                TERMS=terms,
+                DELTA=False,
+                token_ids_ptr=token_ids_flat,
+            )
+        # CE and log_ratio backwards only need draft softmax + a per-row token
+        # index, so targets are released after forward unless a DIST_MASK term
+        # is differentiated.
         ctx.save_for_backward(
-            logits_flat, targets_flat if grad_terms & DIST_MASK else None, stats
+            logits_flat,
+            targets_flat if grad_terms & DIST_MASK else None,
+            stats,
+            token_ids_flat if grad_terms & TERM_BITS["log_ratio"] else None,
         )
         ctx.mark_non_differentiable(argmax)
         ctx.grad_terms = grad_terms
@@ -666,25 +701,27 @@ class _FusedLoss(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, _grad_argmax):
-        logits_flat, targets_flat, stats = ctx.saved_tensors
+        logits_flat, targets_flat, stats, token_ids_flat = ctx.saved_tensors
         if ctx.grad_terms == 0:
-            return None, None, None, None
+            return None, None, None, None, None
         B, T, V = ctx.shape
         grad_out = grad_output.contiguous().view(N_TERMS, B * T)
         grad_in = torch.empty_like(logits_flat)
-        loss_backward_kernel[(B * T,)](
-            logits_flat,
-            targets_flat,
-            grad_in,
-            grad_out,
-            grad_out.stride(0),
-            stats,
-            stats.stride(0),
-            V,
-            TERMS=ctx.grad_terms,
-            DELTA=False,
-        )
-        return grad_in.view(B, T, V), None, None, None
+        if B * T > 0:
+            loss_backward_kernel[(B * T,)](
+                logits_flat,
+                targets_flat,
+                grad_in,
+                grad_out,
+                grad_out.stride(0),
+                stats,
+                stats.stride(0),
+                V,
+                TERMS=ctx.grad_terms,
+                DELTA=False,
+                token_ids_ptr=token_ids_flat,
+            )
+        return grad_in.view(B, T, V), None, None, None, None
 
 
 _NLA_EPS = 1e-5
@@ -706,7 +743,7 @@ def fused_terms(
     single combined gradient. Names are keys of ``TERM_SLOTS``.
     """
     mask = terms_mask(terms)
-    losses, _ = _FusedLoss.apply(logits, targets, mask, mask)
+    losses, _ = _FusedLoss.apply(logits, targets, mask, mask, None)
     return {term: losses[TERM_SLOTS[term]] for term in terms}
 
 
@@ -736,6 +773,8 @@ class FusedOutputs:
     """``[B, T]`` int64 ``argmax(logits, -1)``, first index on ties."""
     target_ids: torch.Tensor
     """``[B, T]`` int64 ``argmax(targets, -1)``, first index on ties."""
+    log_ratio: torch.Tensor | None = None
+    """``[B, T]`` fp32 ``log q(y) - log p(y)`` at ``token_ids``, when supplied."""
 
 
 def fused_compound(
@@ -743,6 +782,8 @@ def fused_compound(
     targets: torch.Tensor,
     names: Sequence[str],
     metric_terms: Sequence[str] = (),
+    *,
+    token_ids: torch.Tensor | None = None,
 ) -> FusedOutputs:
     """Named losses, metric-only terms and both argmaxes from one kernel call.
 
@@ -750,14 +791,27 @@ def fused_compound(
     is differentiated. ``metric_terms`` are primitive terms (keys of
     ``TERM_SLOTS``) that are computed in the same pass but never
     differentiated, e.g. TV for an acceptance-rate metric; a metric term that
-    is also a loss term reuses that output.
+    is also a loss term reuses that output. When ``token_ids`` (``[B, T]``
+    vocab indices) is provided, the same pass also computes differentiable
+    per-position ``log q(y) - log p(y)`` in ``FusedOutputs.log_ratio``.
     """
+    if token_ids is not None and token_ids.shape != logits.shape[:-1]:
+        raise ValueError(
+            f"token_ids must match logits.shape[:-1] {tuple(logits.shape[:-1])}, "
+            f"got {tuple(token_ids.shape)}."
+        )
     loss_terms = sorted(
         {t for name in names for t in LOSS_TERMS[name]}, key=lambda t: TERM_BITS[t]
     )
     grad_mask = terms_mask(loss_terms)
+    if token_ids is not None:
+        grad_mask |= TERM_BITS["log_ratio"]
     losses, argmax = _FusedLoss.apply(
-        logits, targets, grad_mask | terms_mask(metric_terms), grad_mask
+        logits,
+        targets,
+        grad_mask | terms_mask(metric_terms),
+        grad_mask,
+        token_ids,
     )
     terms = {t: losses[TERM_SLOTS[t]] for t in loss_terms}
     return FusedOutputs(
@@ -765,6 +819,7 @@ def fused_compound(
         metrics={t: losses[TERM_SLOTS[t]].detach() for t in metric_terms},
         pred_ids=argmax[0],
         target_ids=argmax[1],
+        log_ratio=losses[TERM_SLOTS["log_ratio"]] if token_ids is not None else None,
     )
 
 

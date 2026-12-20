@@ -75,7 +75,18 @@ class BlockLayout(NamedTuple):
         if start_pos > 0:
             valid = torch.cat([torch.zeros_like(valid[:, :start_pos]), valid], dim=-1)
         truncated_mask = valid.reshape_as(self.loss_mask).to(self.loss_mask.dtype)
-        return self._replace(loss_mask=truncated_mask), token_ids
+        # Construct directly rather than via NamedTuple._replace, which can
+        # produce a malformed tuple across a TorchDynamo resume boundary.
+        return (
+            BlockLayout(
+                self.anchor_positions,
+                self.block_positions,
+                truncated_mask,
+                self.block_size,
+                self.sample_from_anchor,
+            ),
+            token_ids,
+        )
 
 
 class BackboneInputs(NamedTuple):

@@ -64,6 +64,15 @@ class RealLossFn:
         default=None, compare=False, hash=False
     )
 
+    @property
+    def needs_log_ratio(self) -> bool:
+        """Whether this REAL configuration needs per-slot ``log q(y) - log p(y)``."""
+        if not self.use_rb:
+            return True
+        if self.block_size is None:
+            return False
+        return self.block_size - int(not self.sample_from_anchor) > 1
+
     def bind(
         self,
         token_ids: torch.Tensor,
@@ -89,7 +98,7 @@ class RealLossFn:
         loss_mask: torch.Tensor,
         *,
         tv: torch.Tensor | None = None,
-        chunk_rows: int = 1024,
+        log_ratio: torch.Tensor | None = None,
     ) -> RealLossOutput:
         """Evaluate REAL using the bound trajectory context."""
         if self.token_ids is None or self.block_size is None:
@@ -106,8 +115,8 @@ class RealLossFn:
             sample_from_anchor=self.sample_from_anchor,
             use_rb=self.use_rb,
             tv=tv,
+            log_ratio=log_ratio,
             implementation=self.implementation,
-            chunk_rows=chunk_rows,
         )
         if self.metrics_out is not None:
             self.metrics_out.setdefault("real_accept_len_sum", out.accept_len_sum)
@@ -128,207 +137,51 @@ class RealLossFn:
 real_loss = RealLossFn(use_rb=True, implementation="fused")
 
 
-@torch.library.custom_op("speculators::real_block_logp", mutates_args=())
-def _real_block_logp_op(
-    logits: torch.Tensor,
-    block_token_ids: torch.Tensor,
-    block_size: int,
-    start_pos: int,
-    end_pos: int,
-    chunk_rows: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Chunked ``log_softmax(logits)[block_token_ids]`` over ``[start_pos:end_pos]``.
-
-    Returns ``(logp, lse)``, each with shape ``[num_blocks, end_pos - start_pos]``.
-    """
-    vocab_size = logits.shape[-1]
-    logits_blocks = logits.reshape(-1, block_size, vocab_size)
-    num_blocks = logits_blocks.shape[0]
-    width = end_pos - start_pos
-    compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
-
-    logp = torch.empty((num_blocks, width), device=logits.device, dtype=compute_dtype)
-    lse = torch.empty((num_blocks, width), device=logits.device, dtype=compute_dtype)
-    if num_blocks == 0 or width == 0:
-        return logp, lse
-
-    chunk_blocks = max(1, chunk_rows // width)
-    for block_start in range(0, num_blocks, chunk_blocks):
-        block_end = min(block_start + chunk_blocks, num_blocks)
-        logits_chunk = logits_blocks[block_start:block_end, start_pos:end_pos].to(
-            compute_dtype
-        )
-        lse_chunk = logits_chunk.logsumexp(dim=-1)
-        token_ids_chunk = block_token_ids[block_start:block_end].unsqueeze(-1)
-        token_logits = logits_chunk.gather(-1, token_ids_chunk).squeeze(-1)
-        logp[block_start:block_end] = token_logits - lse_chunk
-        lse[block_start:block_end] = lse_chunk
-    return logp, lse
-
-
-@_real_block_logp_op.register_fake
-def _real_block_logp_fake(
-    logits: torch.Tensor,
-    block_token_ids: torch.Tensor,
-    block_size: int,  # noqa: ARG001
-    start_pos: int,
-    end_pos: int,
-    chunk_rows: int,  # noqa: ARG001
-) -> tuple[torch.Tensor, torch.Tensor]:
-    num_blocks = block_token_ids.shape[0]
-    width = end_pos - start_pos
-    compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
-    return (
-        logits.new_empty((num_blocks, width), dtype=compute_dtype),
-        logits.new_empty((num_blocks, width), dtype=compute_dtype),
-    )
-
-
-@torch.library.custom_op("speculators::real_block_logp_bwd", mutates_args=())
-def _real_block_logp_bwd_op(
-    grad_logp: torch.Tensor,
-    logits: torch.Tensor,
-    block_token_ids: torch.Tensor,
-    lse: torch.Tensor,
-    block_size: int,
-    start_pos: int,
-    end_pos: int,
-    chunk_rows: int,
-) -> torch.Tensor:
-    """Backward for ``_real_block_logp_op`` using one ``[B, T, V]`` buffer."""
-    grad_logits = logits.new_zeros(logits.shape)
-    num_blocks = lse.shape[0]
-    width = end_pos - start_pos
-    if num_blocks == 0 or width == 0:
-        return grad_logits
-
-    vocab_size = logits.shape[-1]
-    compute_dtype = lse.dtype
-    logits_blocks = logits.reshape(-1, block_size, vocab_size)
-    grad_blocks = grad_logits.view(-1, block_size, vocab_size)
-    chunk_blocks = max(1, chunk_rows // width)
-    for block_start in range(0, num_blocks, chunk_blocks):
-        block_end = min(block_start + chunk_blocks, num_blocks)
-        grad_chunk = grad_logp[block_start:block_end].to(compute_dtype).unsqueeze(-1)
-        logits_chunk = logits_blocks[block_start:block_end, start_pos:end_pos].to(
-            compute_dtype
-        )
-        # d/dz [z_y - lse(z)] = 1[v == y] - softmax(z)
-        probs = (logits_chunk - lse[block_start:block_end].unsqueeze(-1)).exp()
-        chunk_grad = -grad_chunk * probs
-        token_ids_chunk = block_token_ids[block_start:block_end].unsqueeze(-1)
-        chunk_grad.scatter_add_(-1, token_ids_chunk, grad_chunk)
-        grad_blocks[block_start:block_end, start_pos:end_pos] = chunk_grad.to(
-            logits.dtype
-        )
-    return grad_logits
-
-
-@_real_block_logp_bwd_op.register_fake
-def _real_block_logp_bwd_fake(
-    grad_logp: torch.Tensor,  # noqa: ARG001
-    logits: torch.Tensor,
-    block_token_ids: torch.Tensor,  # noqa: ARG001
-    lse: torch.Tensor,  # noqa: ARG001
-    block_size: int,  # noqa: ARG001
-    start_pos: int,  # noqa: ARG001
-    end_pos: int,  # noqa: ARG001
-    chunk_rows: int,  # noqa: ARG001
-) -> torch.Tensor:
-    return logits.new_empty(logits.shape)
-
-
-def _real_block_logp_setup_context(ctx, inputs, output) -> None:
-    logits, block_token_ids, block_size, start_pos, end_pos, chunk_rows = inputs
-    _logp, lse = output
-    ctx.save_for_backward(logits, block_token_ids, lse)
-    ctx.meta = (block_size, start_pos, end_pos, chunk_rows)
-
-
-def _real_block_logp_backward(ctx, grad_logp: torch.Tensor, _grad_lse: torch.Tensor):
-    logits, block_token_ids, lse = ctx.saved_tensors
-    block_size, start_pos, end_pos, chunk_rows = ctx.meta
-    grad_logits = _real_block_logp_bwd_op(
-        grad_logp,
-        logits,
-        block_token_ids,
-        lse,
-        block_size,
-        start_pos,
-        end_pos,
-        chunk_rows,
-    )
-    return grad_logits, None, None, None, None, None
-
-
-_real_block_logp_op.register_autograd(
-    _real_block_logp_backward, setup_context=_real_block_logp_setup_context
-)
-
-
-def _gather_block_logp(
-    logits: torch.Tensor,
-    token_ids: torch.Tensor,
-    *,
-    block_size: int,
-    start_pos: int,
-    end_pos: int,
-    chunk_rows: int = 1024,
-) -> torch.Tensor:
-    """Gather ``log_softmax(logits)[token_ids]`` over ``[start_pos:end_pos]``."""
-    block_token_ids = token_ids.reshape(-1, block_size)[:, start_pos:end_pos].to(
-        torch.long
-    )
-    logp, _ = _real_block_logp_op(
-        logits, block_token_ids, block_size, start_pos, end_pos, chunk_rows
-    )
-    return logp
-
-
-def _compute_log_path_weights(
+def _eager_log_ratio(
     logits: torch.Tensor,
     targets: torch.Tensor,
     token_ids: torch.Tensor,
-    valid_mask: torch.Tensor,
-    *,
-    block_size: int,
-    start_pos: int,
-    exclude_last: bool,
-    chunk_rows: int,
 ) -> torch.Tensor:
-    """Compute ``log b_i = min(0, log q(y_i | h_i) - log p(y_i | h_i))``."""
-    end_pos = block_size - int(exclude_last)
-    draft_logp = _gather_block_logp(
-        logits,
-        token_ids,
-        block_size=block_size,
-        start_pos=start_pos,
-        end_pos=end_pos,
-        chunk_rows=chunk_rows,
+    """Reference per-position ``log q(y) - log p(y)`` in fp32 (or fp64)."""
+    compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+    draft_logits = logits.to(compute_dtype)
+    idx = token_ids.to(torch.long).unsqueeze(-1)
+    draft_logp = draft_logits.gather(-1, idx).squeeze(-1) - draft_logits.logsumexp(
+        dim=-1
     )
     with torch.no_grad():
-        target_logp = _gather_block_logp(
-            targets,
-            token_ids,
-            block_size=block_size,
-            start_pos=start_pos,
-            end_pos=end_pos,
-            chunk_rows=chunk_rows,
-        )
-    return torch.where(
-        valid_mask, draft_logp - target_logp, torch.zeros_like(draft_logp)
-    ).clamp(max=0.0)
+        target_logits = targets.to(compute_dtype)
+        target_logp = target_logits.gather(-1, idx).squeeze(
+            -1
+        ) - target_logits.logsumexp(dim=-1)
+    return draft_logp - target_logp
 
 
-def _compute_tv(
-    logits: torch.Tensor, targets: torch.Tensor, implementation: str
-) -> torch.Tensor:
+def _compute_primitives(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    token_ids: torch.Tensor,
+    *,
+    need_tv: bool,
+    need_log_ratio: bool,
+    implementation: str,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if implementation == "eager":
-        return eager.tv_loss(logits, targets)
+        tv = eager.tv_loss(logits, targets) if need_tv else None
+        log_ratio = (
+            _eager_log_ratio(logits, targets, token_ids) if need_log_ratio else None
+        )
+        return tv, log_ratio
     if implementation == "fused":
-        from speculators.losses.utils import tv_loss  # noqa: PLC0415
+        from speculators.losses.utils import _fused_kernel  # noqa: PLC0415
 
-        return tv_loss(logits, targets)
+        fused = _fused_kernel("fused_compound")(
+            logits,
+            targets,
+            ("tv",) if need_tv else (),
+            token_ids=token_ids if need_log_ratio else None,
+        )
+        return (fused.losses["tv"] if need_tv else None), fused.log_ratio
     raise ValueError(
         f"Unknown loss implementation '{implementation}'; expected 'fused' or 'eager'."
     )
@@ -343,15 +196,13 @@ def _validate_real_inputs(
     start_pos: int,
     sample_from_anchor: bool,
     tv: torch.Tensor | None,
-    chunk_rows: int,
+    log_ratio: torch.Tensor | None,
 ) -> None:
     if block_size <= 0 or not 0 <= start_pos < block_size:
         raise ValueError(
             f"block_size ({block_size}) must leave at least one prediction slot "
             f"(sample_from_anchor={sample_from_anchor})."
         )
-    if chunk_rows < 1:
-        raise ValueError(f"chunk_rows must be positive, got {chunk_rows}")
     if logits.shape != targets.shape:
         raise ValueError(
             "REAL loss requires equal target and draft vocabularies and shapes; "
@@ -373,12 +224,63 @@ def _validate_real_inputs(
             f"tv must match logits.shape[:-1] {tuple(logits.shape[:-1])}, "
             f"got {tuple(tv.shape)}."
         )
+    if log_ratio is not None and log_ratio.shape != logits.shape[:-1]:
+        raise ValueError(
+            f"log_ratio must match logits.shape[:-1] {tuple(logits.shape[:-1])}, "
+            f"got {tuple(log_ratio.shape)}."
+        )
     if not torch.compiler.is_compiling() and token_ids.numel() > 0:
         vocab_size = logits.shape[-1]
         if int(token_ids.min()) < 0 or int(token_ids.max()) >= vocab_size:
             raise ValueError(
                 f"token_ids must index the shared vocabulary [0, {vocab_size})."
             )
+
+
+def _block_eal_from_primitives(
+    valid: torch.Tensor,
+    *,
+    block_size: int,
+    start_pos: int,
+    use_rb: bool,
+    tv: torch.Tensor | None,
+    log_ratio: torch.Tensor | None,
+    compute_dtype: torch.dtype,
+) -> torch.Tensor:
+    prediction_length = block_size - start_pos
+    if not use_rb:
+        if log_ratio is None:
+            raise RuntimeError("Missing log_ratio tensor for REAL loss.")
+        ratio_slots = log_ratio.reshape(-1, block_size)[:, start_pos:].to(compute_dtype)
+        log_b = torch.where(valid, ratio_slots, torch.zeros_like(ratio_slots)).clamp(
+            max=0.0
+        )
+        log_prefix = torch.where(valid, log_b.cumsum(dim=-1), torch.zeros_like(log_b))
+        return (log_prefix.exp() * valid.to(log_prefix.dtype)).sum(dim=-1)
+
+    if tv is None:
+        raise RuntimeError("Missing tv tensor for Rao-Blackwellized REAL loss.")
+    tv_slots = tv.reshape(-1, block_size)[:, start_pos:].to(compute_dtype)
+    overlap = torch.where(valid, 1.0 - tv_slots, torch.zeros_like(tv_slots))
+    if prediction_length == 1:
+        return overlap.sum(dim=-1)
+    if log_ratio is None:
+        raise RuntimeError("Missing log_ratio tensor for REAL loss.")
+    # Rao-Blackwellization marginalizes the final step of each prefix term, so
+    # path weights b_i are only needed on the first gamma - 1 prediction slots.
+    ratio_slots = log_ratio.reshape(-1, block_size)[:, start_pos : block_size - 1].to(
+        compute_dtype
+    )
+    log_b = torch.where(
+        valid[:, :-1], ratio_slots, torch.zeros_like(ratio_slots)
+    ).clamp(max=0.0)
+    log_prefix_prev = torch.cat(
+        [torch.zeros_like(log_b[:, :1]), log_b.cumsum(dim=-1)], dim=-1
+    )
+    log_prefix_prev = torch.where(
+        valid, log_prefix_prev, torch.zeros_like(log_prefix_prev)
+    )
+    return (log_prefix_prev.exp() * overlap).sum(dim=-1)
 
 
 def compute_real_loss(
@@ -391,8 +293,8 @@ def compute_real_loss(
     sample_from_anchor: bool = False,
     use_rb: bool = True,
     tv: torch.Tensor | None = None,
+    log_ratio: torch.Tensor | None = None,
     implementation: str = "fused",
-    chunk_rows: int = 1024,
 ) -> RealLossOutput:
     """Compute the REAL (or REAL w/o RB) loss on block-aligned draft logits.
 
@@ -410,7 +312,7 @@ def compute_real_loss(
         start_pos,
         sample_from_anchor,
         tv,
-        chunk_rows,
+        log_ratio,
     )
 
     prediction_length = block_size - start_pos
@@ -436,44 +338,29 @@ def compute_real_loss(
             valid_mask=full_valid,
         )
 
-    if use_rb:
-        if tv is None:
-            tv = _compute_tv(logits, targets, implementation)
-        tv_slots = tv.reshape(-1, block_size)[:, start_pos:].to(compute_dtype)
-        overlap = torch.where(valid, 1.0 - tv_slots, torch.zeros_like(tv_slots))
-        if prediction_length == 1:
-            block_eal = overlap.sum(dim=-1)
-        else:
-            log_b = _compute_log_path_weights(
-                logits,
-                targets,
-                token_ids,
-                valid[:, :-1],
-                block_size=block_size,
-                start_pos=start_pos,
-                exclude_last=True,
-                chunk_rows=chunk_rows,
-            )
-            log_prefix_prev = torch.cat(
-                [torch.zeros_like(log_b[:, :1]), log_b.cumsum(dim=-1)], dim=-1
-            )
-            log_prefix_prev = torch.where(
-                valid, log_prefix_prev, torch.zeros_like(log_prefix_prev)
-            )
-            block_eal = (log_prefix_prev.exp() * overlap).sum(dim=-1)
-    else:
-        log_b = _compute_log_path_weights(
+    need_tv = use_rb and tv is None
+    need_log_ratio = (not use_rb or prediction_length > 1) and log_ratio is None
+    if need_tv or need_log_ratio:
+        comp_tv, comp_log_ratio = _compute_primitives(
             logits,
             targets,
             token_ids,
-            valid,
-            block_size=block_size,
-            start_pos=start_pos,
-            exclude_last=False,
-            chunk_rows=chunk_rows,
+            need_tv=need_tv,
+            need_log_ratio=need_log_ratio,
+            implementation=implementation,
         )
-        log_prefix = torch.where(valid, log_b.cumsum(dim=-1), torch.zeros_like(log_b))
-        block_eal = (log_prefix.exp() * valid.to(log_prefix.dtype)).sum(dim=-1)
+        tv = comp_tv if need_tv else tv
+        log_ratio = comp_log_ratio if need_log_ratio else log_ratio
+
+    block_eal = _block_eal_from_primitives(
+        valid,
+        block_size=block_size,
+        start_pos=start_pos,
+        use_rb=use_rb,
+        tv=tv,
+        log_ratio=log_ratio,
+        compute_dtype=compute_dtype,
+    )
 
     valid_len = valid.to(block_eal.dtype).sum(dim=-1)
     block_valid = valid.any(dim=-1)
