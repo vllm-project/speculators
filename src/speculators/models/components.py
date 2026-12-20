@@ -5,8 +5,6 @@ from typing import NamedTuple
 import torch
 from torch.nn.attention.flex_attention import BlockMask
 
-from speculators.losses.real import RealContext
-
 
 class BlockLayout(NamedTuple):
     """Alignment of flattened draft slots with the original packed sequence.
@@ -38,15 +36,13 @@ class BlockLayout(NamedTuple):
         # Repeat the anchor and shift right: [a, b, c, d] -> [a, a, b, c].
         return torch.cat([tokens[:, :1], tokens[:, :-1]], dim=1)
 
-    def real_context(
+    def for_real(
         self,
         input_ids: torch.Tensor,  # [1, total_seq_len]
         seq_loss_mask: torch.Tensor,  # [1, total_seq_len]
         document_ids: torch.Tensor,  # [1, total_seq_len]
-        *,
-        use_rb: bool = True,
-    ) -> RealContext:
-        """Build the target-aligned token IDs and document-safe mask for REAL."""
+    ) -> tuple["BlockLayout", torch.Tensor]:
+        """Return a document-safe, prefix-truncated layout and target token IDs."""
         shift = int(self.sample_from_anchor)
         total_seq_len = input_ids.shape[1]
         raw_target_idx = self.block_positions + shift
@@ -63,23 +59,23 @@ class BlockLayout(NamedTuple):
         anchor_doc = document_ids[:, self.anchor_positions].repeat_interleave(
             self.block_size, dim=1
         )
-        same_doc = document_ids[:, target_idx] == anchor_doc
         slot_mask = (
             seq_loss_mask[:, target_idx].bool()
             & in_bounds.unsqueeze(0)
-            & same_doc
+            & (document_ids[:, target_idx] == anchor_doc)
             & block_active
         )
-        if not self.sample_from_anchor:
-            slot_mask[:, :: self.block_size] = False
-
-        return RealContext(
-            token_ids=token_ids,
-            block_size=self.block_size,
-            sample_from_anchor=self.sample_from_anchor,
-            use_rb=use_rb,
-            slot_mask=slot_mask,
+        start_pos = 0 if self.sample_from_anchor else 1
+        valid = (
+            slot_mask.reshape(-1, self.block_size)[:, start_pos:]
+            .to(torch.float32)
+            .cumprod(dim=-1)
+            .bool()
         )
+        if start_pos > 0:
+            valid = torch.cat([torch.zeros_like(valid[:, :start_pos]), valid], dim=-1)
+        truncated_mask = valid.reshape_as(self.loss_mask).to(self.loss_mask.dtype)
+        return self._replace(loss_mask=truncated_mask), token_ids
 
 
 class BackboneInputs(NamedTuple):

@@ -6,9 +6,9 @@ Implements the unbiased branch estimator (with Rao-Blackwellization,
 
     b_i = min(1, q(y_i | h_i) / p(y_i | h_i))       # path weight on y_i ~ p
     W_0 = 1,  W_k = prod_{i=1}^k b_i                # prefix survival weight
-    a_k = sum_v min(p(v | h_k), q(v | h_k))         # per-slot overlap (1 - TV)
+    alpha_k = sum_v min(p(v | h_k), q(v | h_k))     # per-slot overlap (1 - TV)
 
-    J_branch = sum_{k=1}^gamma W_{k-1} * a_k        # REAL (use_rb=True)
+    J_branch = sum_{k=1}^gamma W_{k-1} * alpha_k    # REAL (use_rb=True)
     J_path   = sum_{k=1}^gamma W_k                  # REAL w/o RB (use_rb=False)
 
 The per-block loss is returned as a token-scale sum ``sum_b (m_b - J_b)`` over
@@ -18,37 +18,18 @@ valid blocks (where ``m_b`` is the number of valid prediction slots in block
 fixed-gamma gradient weighting ``-grad(J_b)`` per block.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 from speculators.losses import eager
 
 __all__ = [
-    "RealContext",
+    "RealLossFn",
     "RealLossOutput",
     "compute_real_loss",
+    "real_loss",
 ]
-
-
-@dataclass(frozen=True)
-class RealContext:
-    """Block-level trajectory inputs required to compute the REAL loss."""
-
-    token_ids: torch.Tensor
-    """Target-sampled token IDs aligned to each block slot, shape ``[B, T]``."""
-    block_size: int
-    """Number of slots per speculative block."""
-    sample_from_anchor: bool = False
-    """Whether slot 0 is a prediction (DSpark) or an untrained anchor (DFlash)."""
-    use_rb: bool = True
-    """Use Rao-Blackwellization (branch estimator); False uses the path estimator."""
-    slot_mask: torch.Tensor | None = None
-    """Optional pre-aligned per-slot validity mask ``[B, T]`` (already incorporating
-    document boundaries and padded blocks). Falls back to ``loss_mask`` when None."""
-    document_ids: torch.Tensor | None = None
-    """Optional per-slot document IDs ``[B, T]`` for direct callers that did not
-    pre-mask document boundaries into ``slot_mask``."""
 
 
 @dataclass(frozen=True)
@@ -58,13 +39,93 @@ class RealLossOutput:
     loss: torch.Tensor
     """Differentiable scalar sum ``sum_b (valid_len_b - J_b)`` over valid blocks."""
     accept_len_sum: torch.Tensor
-    """Detached sum of ``J_b + 1`` (including the verifier bonus token) across
-    valid blocks."""
+    """Detached sum of ``J_b + 1`` (including verifier bonus) across valid blocks."""
     valid_blocks: torch.Tensor
     """Detached count of blocks with at least one valid prediction slot."""
     valid_mask: torch.Tensor
-    """Boolean prefix-contiguous trajectory mask ``[B, T]`` (slot 0 is False when
-    ``sample_from_anchor=False``)."""
+    """Boolean prefix-contiguous trajectory mask ``[B, T]``."""
+
+
+@dataclass(frozen=True)
+class RealLossFn:
+    """LossConfig entry for REAL carrying estimator flags and bound block context.
+
+    Unbound instances are produced by ``resolve_loss_config``; DFlash-family
+    models bind per-step ``token_ids`` and block geometry inside
+    ``DFlashDraftModel.forward`` via :meth:`bind` before ``compound_loss``.
+    """
+
+    use_rb: bool = True
+    implementation: str = "fused"
+    token_ids: torch.Tensor | None = field(default=None, compare=False, hash=False)
+    block_size: int | None = None
+    sample_from_anchor: bool = False
+    metrics_out: dict[str, torch.Tensor] | None = field(
+        default=None, compare=False, hash=False
+    )
+
+    def bind(
+        self,
+        token_ids: torch.Tensor,
+        *,
+        block_size: int,
+        sample_from_anchor: bool,
+        metrics_out: dict[str, torch.Tensor] | None = None,
+    ) -> "RealLossFn":
+        """Attach per-step block trajectory inputs for ``compound_loss``."""
+        return RealLossFn(
+            use_rb=self.use_rb,
+            implementation=self.implementation,
+            token_ids=token_ids,
+            block_size=block_size,
+            sample_from_anchor=sample_from_anchor,
+            metrics_out=metrics_out,
+        )
+
+    def compute(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        loss_mask: torch.Tensor,
+        *,
+        tv: torch.Tensor | None = None,
+        chunk_rows: int = 1024,
+    ) -> RealLossOutput:
+        """Evaluate REAL using the bound trajectory context."""
+        if self.token_ids is None or self.block_size is None:
+            raise ValueError(
+                "Loss 'real' is block-structured and only supported by DFlash-family "
+                "models (dflash, dspark, dflash2, xpress, lilicorr)."
+            )
+        out = compute_real_loss(
+            logits,
+            targets,
+            self.token_ids,
+            loss_mask,
+            self.block_size,
+            sample_from_anchor=self.sample_from_anchor,
+            use_rb=self.use_rb,
+            tv=tv,
+            implementation=self.implementation,
+            chunk_rows=chunk_rows,
+        )
+        if self.metrics_out is not None:
+            self.metrics_out.setdefault("real_accept_len_sum", out.accept_len_sum)
+            self.metrics_out.setdefault("real_accept_len_total", out.valid_blocks)
+        return out
+
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        raise NotImplementedError(
+            "Loss 'real' is block-structured and only supported by DFlash-family "
+            "models (dflash, dspark, dflash2, xpress, lilicorr)."
+        )
+
+
+real_loss = RealLossFn(use_rb=True, implementation="fused")
 
 
 @torch.library.custom_op("speculators::real_block_logp", mutates_args=())
@@ -206,22 +267,15 @@ _real_block_logp_op.register_autograd(
 
 
 def _gather_block_logp(
-    logits: torch.Tensor,  # [B, num_blocks_per_b * block_size, V]
-    token_ids: torch.Tensor,  # [B, num_blocks_per_b * block_size]
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
     *,
     block_size: int,
     start_pos: int,
     end_pos: int,
     chunk_rows: int = 1024,
-) -> torch.Tensor:  # [num_blocks, end_pos - start_pos]
-    """Gather ``log_softmax(logits)[token_ids]`` over ``[start_pos:end_pos]`` per block.
-
-    Streams ``logits`` in chunks of up to ``chunk_rows`` rows so full-vocab
-    fp32 softmax temporaries stay bounded in memory, writes backward gradients
-    directly into a single ``[B, T, V]`` buffer without per-chunk
-    ``SliceBackward`` allocations, and traces cleanly through ``torch.compile``
-    without graph breaks via ``torch.library.custom_op``.
-    """
+) -> torch.Tensor:
+    """Gather ``log_softmax(logits)[token_ids]`` over ``[start_pos:end_pos]``."""
     block_token_ids = token_ids.reshape(-1, block_size)[:, start_pos:end_pos].to(
         torch.long
     )
@@ -239,10 +293,11 @@ def _compute_log_path_weights(
     *,
     block_size: int,
     start_pos: int,
-    end_pos: int,
+    exclude_last: bool,
     chunk_rows: int,
 ) -> torch.Tensor:
     """Compute ``log b_i = min(0, log q(y_i | h_i) - log p(y_i | h_i))``."""
+    end_pos = block_size - int(exclude_last)
     draft_logp = _gather_block_logp(
         logits,
         token_ids,
@@ -287,7 +342,6 @@ def _validate_real_inputs(
     block_size: int,
     start_pos: int,
     sample_from_anchor: bool,
-    document_ids: torch.Tensor | None,
     tv: torch.Tensor | None,
     chunk_rows: int,
 ) -> None:
@@ -314,11 +368,6 @@ def _validate_real_inputs(
             f"token_ids={tuple(token_ids.shape)}, loss_mask={tuple(loss_mask.shape)}, "
             f"logits={tuple(logits.shape)}."
         )
-    if document_ids is not None and document_ids.shape != token_ids.shape:
-        raise ValueError(
-            f"document_ids must match token_ids shape {tuple(token_ids.shape)}, "
-            f"got {tuple(document_ids.shape)}."
-        )
     if tv is not None and tv.shape != logits.shape[:-1]:
         raise ValueError(
             f"tv must match logits.shape[:-1] {tuple(logits.shape[:-1])}, "
@@ -341,29 +390,15 @@ def compute_real_loss(
     *,
     sample_from_anchor: bool = False,
     use_rb: bool = True,
-    document_ids: torch.Tensor | None = None,
     tv: torch.Tensor | None = None,
     implementation: str = "fused",
     chunk_rows: int = 1024,
 ) -> RealLossOutput:
     """Compute the REAL (or REAL w/o RB) loss on block-aligned draft logits.
 
-    Args:
-        logits: Draft logits ``[B, T, V]`` with ``T`` divisible by ``block_size``.
-        targets: Target verifier logits ``[B, T, V]`` over the same vocabulary.
-        token_ids: Target-sampled token IDs ``[B, T]`` predicted at each slot.
-        loss_mask: Binary/boolean mask ``[B, T]`` of eligible slots.
-        block_size: Number of slots per block.
-        sample_from_anchor: False skips slot 0 (anchor); True predicts all slots.
-        use_rb: True uses Rao-Blackwellization (branch estimator); False uses
-            the sampled-path estimator.
-        document_ids: Optional ``[B, T]`` per-slot document IDs; if given, slots
-            whose document differs from slot 0 of their block terminate the
-            trajectory.
-        tv: Optional precomputed per-slot TV distance ``[B, T]`` (differentiable
-            when ``use_rb=True``). Computed from ``logits``/``targets`` if None.
-        implementation: ``"fused"`` or ``"eager"`` when computing ``tv`` locally.
-        chunk_rows: Row chunk size for memory-bounded log-probability gathering.
+    Callers should incorporate any document-boundary masking into ``loss_mask``
+    (e.g. via ``BlockLayout.for_real``); this function enforces prefix
+    contiguity within each block.
     """
     start_pos = 0 if sample_from_anchor else 1
     _validate_real_inputs(
@@ -374,18 +409,12 @@ def compute_real_loss(
         block_size,
         start_pos,
         sample_from_anchor,
-        document_ids,
         tv,
         chunk_rows,
     )
 
     prediction_length = block_size - start_pos
     slot_valid = loss_mask.reshape(-1, block_size)[:, start_pos:].bool()
-    if document_ids is not None:
-        doc_blocks = document_ids.reshape(-1, block_size)
-        within_doc = (doc_blocks == doc_blocks[:, :1])[:, start_pos:]
-        slot_valid = slot_valid & within_doc
-
     # Cast to float32 before cumprod for accelerator compatibility (e.g. NPU).
     valid = slot_valid.to(torch.float32).cumprod(dim=-1).bool()
 
@@ -415,9 +444,6 @@ def compute_real_loss(
         if prediction_length == 1:
             block_eal = overlap.sum(dim=-1)
         else:
-            # Rao-Blackwellization marginalizes the final step of each prefix
-            # term, so path weights b_i are only needed on the first gamma - 1
-            # prediction slots.
             log_b = _compute_log_path_weights(
                 logits,
                 targets,
@@ -425,7 +451,7 @@ def compute_real_loss(
                 valid[:, :-1],
                 block_size=block_size,
                 start_pos=start_pos,
-                end_pos=block_size - 1,
+                exclude_last=True,
                 chunk_rows=chunk_rows,
             )
             log_prefix_prev = torch.cat(
@@ -443,7 +469,7 @@ def compute_real_loss(
             valid,
             block_size=block_size,
             start_pos=start_pos,
-            end_pos=block_size,
+            exclude_last=False,
             chunk_rows=chunk_rows,
         )
         log_prefix = torch.where(valid, log_b.cumsum(dim=-1), torch.zeros_like(log_b))

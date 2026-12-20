@@ -13,7 +13,6 @@ from torch.nn import functional
 from speculators.losses import (
     CompoundLossOutput,
     LossConfig,
-    RealContext,
     compound_loss,
 )
 from speculators.models.dflash.utils import block_positions_and_loss_decay
@@ -236,7 +235,6 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     selector_miss_policy: str = "strict",
-    real_context: RealContext | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Combine the unary DFlash objective with the selector objective."""
     if selector_miss_policy not in {"replace", "strict"}:
@@ -261,17 +259,11 @@ def compute_metrics(
         loss_config=loss_config,
         decay_fn=decay_fn,
         metric_terms=("tv",),
-        real_context=real_context,
     )
     unary_loss = unary.loss
-    effective_mask = (
-        unary.effective_loss_mask
-        if unary.effective_loss_mask is not None
-        else loss_mask
-    )
     metrics, _, _ = compute_analytical_block_acceptance(
         1.0 - unary.metric_terms["tv"],
-        effective_mask,
+        loss_mask,
         block_size,
         sample_from_anchor,
         prefix="unary_",
@@ -283,7 +275,7 @@ def compute_metrics(
     selector = _compute_weighted_selector_loss(
         correction.candidate_logits,
         correction.target_positions,
-        effective_mask,
+        loss_mask,
         pos_idx,
         decay_fn,
         selector_valid_mask,
@@ -294,10 +286,9 @@ def compute_metrics(
     metrics["unary_loss_total"] = unary.token_count
     metrics["selector_loss_sum"] = selector.loss.detach()
     metrics["selector_loss_total"] = selector.token_count
-    metrics.update(unary.extra_metrics)
 
     with torch.no_grad():
-        valid = effective_mask.to(torch.bool)
+        valid = loss_mask.to(torch.bool)
         valid_total = valid.sum()
 
         selected_matches_target = correction.selected_token_ids.eq(

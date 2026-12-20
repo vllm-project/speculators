@@ -19,7 +19,6 @@ import torch
 
 from speculators.losses import (
     LossConfig,
-    RealContext,
     compound_loss,
 )
 from speculators.models.dflash.utils import block_positions_and_loss_decay
@@ -48,7 +47,6 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = False,
-    real_context: RealContext | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Compute the XPress loss and a metrics dict (``*_sum``/``*_total`` pairs)."""
     pos_idx, decay_fn = block_positions_and_loss_decay(
@@ -70,7 +68,6 @@ def compute_metrics(
             decay_fn=term_decay_fn,
             metric_terms=("tv",) if with_acceptance else (),
             with_ids=with_ids,
-            real_context=real_context,
         )
 
     teacher_forced = _term_loss(
@@ -79,16 +76,10 @@ def compute_metrics(
     loss_tf = teacher_forced.loss
     loss = loss_tf
     token_count = teacher_forced.token_count
-    effective_mask = (
-        teacher_forced.effective_loss_mask
-        if teacher_forced.effective_loss_mask is not None
-        else loss_mask
-    )
 
     metrics: dict[str, Any] = {}
     metrics["tf_loss_sum"] = teacher_forced.loss.detach()
     metrics["tf_loss_total"] = token_count
-    metrics.update(teacher_forced.extra_metrics)
 
     round_losses = []
     for logits_j in round_logits:
@@ -108,7 +99,7 @@ def compute_metrics(
         loss_base = base.loss
         metrics.update(
             compute_acceptance_rate_metrics(
-                1.0 - base.metric_terms["tv"], effective_mask, name="base_accept_rate"
+                1.0 - base.metric_terms["tv"], loss_mask, name="base_accept_rate"
             )
         )
         loss = loss + base_anchor_weight * loss_base
@@ -117,7 +108,7 @@ def compute_metrics(
 
     metrics.update(
         compute_acceptance_rate_metrics(
-            1.0 - teacher_forced.metric_terms["tv"], effective_mask
+            1.0 - teacher_forced.metric_terms["tv"], loss_mask
         )
     )
     # Score refined predictions with teacher-forced predecessors.
@@ -127,7 +118,7 @@ def compute_metrics(
             teacher_forced.term_loss_sums,
             teacher_forced.token_count,
             teacher_forced.pred_ids == teacher_forced.target_ids,
-            effective_mask,
+            loss_mask,
             block_size,
             sample_from_anchor,
         )

@@ -6,7 +6,6 @@ import torch.nn.functional as F  # noqa: N812
 from speculators.losses import (
     CompoundLossOutput,
     LossConfig,
-    RealContext,
     compound_loss,
     kl_div_loss,
 )
@@ -28,7 +27,6 @@ def compute_backbone_loss(
     gamma: float,
     per_position_loss_weight: str,
     dpace_alpha: float,
-    real_context: RealContext | None = None,
 ) -> CompoundLossOutput:
     config: LossConfig = (
         loss_config if loss_config is not None else {"kl_div": (kl_div_loss, 1.0)}
@@ -43,14 +41,7 @@ def compute_backbone_loss(
         sample_from_anchor=layout.sample_from_anchor,
     )
     return compound_loss(
-        logits,
-        targets,
-        mask,
-        positions,
-        config,
-        decay_fn=decay,
-        with_ids=True,
-        real_context=real_context,
+        logits, targets, mask, positions, config, decay_fn=decay, with_ids=True
     )
 
 
@@ -94,7 +85,6 @@ def compute_metrics(
     dpace_alpha: float = 0.5,
     lilicorr_w_ce: float = 0.25,
     lilicorr_w_pen: float = 0.25,
-    real_context: RealContext | None = None,
 ):
     """Train on eligible prefixes and measure the greedy walk against the verifier."""
     block = layout.block_size
@@ -106,15 +96,9 @@ def compute_metrics(
         gamma=gamma,
         per_position_loss_weight=per_position_loss_weight,
         dpace_alpha=dpace_alpha,
-        real_context=real_context,
-    )
-    effective_mask = (
-        unary.effective_loss_mask
-        if unary.effective_loss_mask is not None
-        else layout.loss_mask
     )
     verifier_ids = unary.target_ids.reshape(-1, block)[:, 1:]
-    valid_slots = effective_mask.reshape(-1, block)[:, 1:].bool()
+    valid_slots = layout.loss_mask.reshape(-1, block)[:, 1:].bool()
     valid_prefix = valid_slots.long().cumprod(-1).bool()
     ce_sum, penalty_sum, count = compute_selector_objective(
         lattice,
@@ -137,7 +121,6 @@ def compute_metrics(
         block,
         layout.sample_from_anchor,
     )
-    metrics.update(unary.extra_metrics)
     metrics["dflash_loss_sum"] = unary.loss.detach()
     metrics["dflash_loss_total"] = unary.token_count
     metrics["lilicorr_ce_sum"] = ce_sum.detach()

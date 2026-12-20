@@ -3,12 +3,7 @@ from typing import ClassVar
 import torch
 from transformers import PretrainedConfig
 
-from speculators.losses import (
-    LossConfig,
-    RealContext,
-    kl_div_loss,
-    resolve_loss_config,
-)
+from speculators.losses import LossConfig, kl_div_loss, resolve_loss_config
 from speculators.model import SpeculatorModel
 from speculators.models.components import BackboneOutput, BlockLayout
 from speculators.models.dflash.core import DFlashDraftModel
@@ -96,7 +91,9 @@ class DSparkDraftModel(DFlashDraftModel):
     def get_trainer_kwargs(**kwargs) -> tuple[dict, dict]:
         """Resolve DSpark's compound loss from ``--loss-fn``."""
         implementation = kwargs.get("loss_implementation", "fused")
-        loss_config = resolve_loss_config(kwargs["loss_fn"], implementation)
+        loss_config = resolve_loss_config(
+            kwargs["loss_fn"], implementation, real_rb=kwargs.get("real_rb", True)
+        )
         gamma = kwargs.get("dflash_decay_gamma", 4.0)
         max_anchors = kwargs.get("max_anchors", 3072)
         confidence_head_alpha = kwargs.get("confidence_head_alpha", 1.0)
@@ -111,7 +108,6 @@ class DSparkDraftModel(DFlashDraftModel):
             "confidence_head_alpha": confidence_head_alpha,
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
-            "real_rb": kwargs.get("real_rb", True),
         }
         return dict(shared), dict(shared)
 
@@ -130,7 +126,6 @@ class DSparkDraftModel(DFlashDraftModel):
         confidence_head_alpha: float = 1.0,
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
-        real_rb: bool = True,
         **kwargs,
     ):
         return super().forward(
@@ -145,7 +140,6 @@ class DSparkDraftModel(DFlashDraftModel):
             max_anchors=max_anchors,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
-            real_rb=real_rb,
             loss_kwargs={"confidence_head_alpha": confidence_head_alpha},
             **kwargs,
         )
@@ -205,7 +199,6 @@ class DSparkDraftModel(DFlashDraftModel):
         per_position_loss_weight: str,
         dpace_alpha: float,
         confidence_head_alpha=1.0,
-        real_context: RealContext | None = None,
         **_kwargs,
     ):
         logits, confidence_logits = correction
@@ -221,5 +214,4 @@ class DSparkDraftModel(DFlashDraftModel):
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
             sample_from_anchor=self.config.sample_from_anchor,
-            real_context=real_context,
         )

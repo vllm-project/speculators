@@ -3,7 +3,7 @@ from typing import ClassVar
 import torch
 from transformers import PretrainedConfig
 
-from speculators.losses import LossConfig, RealContext, resolve_loss_config
+from speculators.losses import LossConfig, resolve_loss_config
 from speculators.model import SpeculatorModel
 from speculators.models.components import BackboneOutput, BlockLayout
 from speculators.models.dflash.core import DFlashDraftModel
@@ -70,14 +70,15 @@ class XPressDraftModel(DFlashDraftModel):
         """Resolve XPress's compound loss and consistency knobs."""
         implementation = kwargs.get("loss_implementation", "fused")
         shared = {
-            "loss_config": resolve_loss_config(kwargs["loss_fn"], implementation),
+            "loss_config": resolve_loss_config(
+                kwargs["loss_fn"], implementation, real_rb=kwargs.get("real_rb", True)
+            ),
             "gamma": kwargs.get("dflash_decay_gamma", 4.0),
             "max_anchors": kwargs.get("max_anchors", 3072),
             "per_position_loss_weight": kwargs.get(
                 "per_position_loss_weight", "fixed-exp-decay"
             ),
             "dpace_alpha": kwargs.get("dpace_alpha", 0.5),
-            "real_rb": kwargs.get("real_rb", True),
             "consistency_weight": kwargs.get("consistency_weight", 0.3),
             "consistency_passes": kwargs.get("consistency_passes", 3),
             "base_anchor_weight": kwargs.get("base_anchor_weight", 0.6),
@@ -103,7 +104,6 @@ class XPressDraftModel(DFlashDraftModel):
         consistency_passes: int = 3,
         base_anchor_weight: float | torch.Tensor = 0.6,
         base_anchor_full_weight: bool = False,
-        real_rb: bool = True,
         **kwargs,
     ):
         return super().forward(
@@ -118,7 +118,6 @@ class XPressDraftModel(DFlashDraftModel):
             max_anchors=max_anchors,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
-            real_rb=real_rb,
             correction_kwargs={
                 "consistency_weight": consistency_weight,
                 "consistency_passes": consistency_passes,
@@ -212,7 +211,6 @@ class XPressDraftModel(DFlashDraftModel):
         consistency_weight=0.3,
         base_anchor_weight=0.6,
         base_anchor_full_weight=False,
-        real_context: RealContext | None = None,
         **_kwargs,
     ):
         logits_tf, round_logits = correction
@@ -243,5 +241,4 @@ class XPressDraftModel(DFlashDraftModel):
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
             sample_from_anchor=self.config.sample_from_anchor,
-            real_context=real_context,
         )

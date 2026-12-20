@@ -6,7 +6,7 @@ from torch import nn
 from torch.nn.attention.flex_attention import create_block_mask, create_mask
 from transformers import PretrainedConfig
 
-from speculators.losses import LossConfig, RealContext, resolve_loss_config
+from speculators.losses import LossConfig, RealLossFn, resolve_loss_config
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
 from speculators.models.components import BackboneInputs, BackboneOutput, BlockLayout
@@ -323,7 +323,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         # config is resolved as "fused" and forward takes the hidden-state path.
         fused_linear = implementation == "fused_linear"
         loss_config = resolve_loss_config(
-            kwargs["loss_fn"], "fused" if fused_linear else implementation
+            kwargs["loss_fn"],
+            "fused" if fused_linear else implementation,
+            real_rb=kwargs.get("real_rb", True),
         )
         if fused_linear and "real" in loss_config:
             raise ValueError(
@@ -342,7 +344,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "max_anchors": max_anchors,
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
-            "real_rb": kwargs.get("real_rb", True),
             "fused_linear": fused_linear,
             "fused_linear_grad_mode": kwargs.get("fused_linear_grad_mode", "auto"),
         }
@@ -548,7 +549,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         dpace_alpha: float = 0.5,
         materialize_logits: bool = True,
         *,
-        real_rb: bool = True,
         fused_linear: bool = False,
         fused_linear_grad_mode: str = "auto",
         correction_kwargs=None,
@@ -569,11 +569,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
                 )
         inputs, layout = self.prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
-        )
-        real_context = (
-            layout.real_context(input_ids, loss_mask, document_ids, use_rb=real_rb)
-            if has_real
-            else None
         )
         output = self.backbone(
             *inputs,
@@ -600,6 +595,25 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             document_ids,
             **(correction_kwargs or {}),
         )
+        real_metrics: dict[str, torch.Tensor] | None = None
+        if has_real and loss_config is not None:
+            layout, real_token_ids = layout.for_real(input_ids, loss_mask, document_ids)
+            real_fn, real_weight = loss_config["real"]
+            if not isinstance(real_fn, RealLossFn):
+                raise TypeError("Expected 'real' loss entry from resolve_loss_config.")
+            real_metrics = {}
+            loss_config = {
+                **loss_config,
+                "real": (
+                    real_fn.bind(
+                        real_token_ids,
+                        block_size=self.block_size,
+                        sample_from_anchor=self.config.sample_from_anchor,
+                        metrics_out=real_metrics,
+                    ),
+                    real_weight,
+                ),
+            }
         loss, metrics = self.compute_loss_and_metrics(
             logits,
             targets,
@@ -611,9 +625,10 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             gamma=gamma,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
-            real_context=real_context,
             **(loss_kwargs or {}),
         )
+        if real_metrics:
+            metrics.update(real_metrics)
         return None, loss, metrics
 
     def _backbone_kwargs(
@@ -639,7 +654,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         gamma: float,
         per_position_loss_weight: str,
         dpace_alpha: float,
-        real_context: RealContext | None = None,
         **_kwargs,
     ):
         metric_kwargs = {
@@ -667,10 +681,5 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             )
 
         return compute_metrics(
-            logits,
-            targets,
-            layout.loss_mask,
-            self.block_size,
-            real_context=real_context,
-            **metric_kwargs,
+            logits, targets, layout.loss_mask, self.block_size, **metric_kwargs
         )

@@ -19,7 +19,6 @@ from torch.nn.functional import binary_cross_entropy_with_logits
 
 from speculators.losses import (
     LossConfig,
-    RealContext,
     compound_loss,
     dflash_loss_decay,
 )
@@ -111,7 +110,6 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = True,
-    real_context: RealContext | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Compute the DSpark loss and a metrics dict (``*_sum``/``*_total`` pairs)."""
 
@@ -136,18 +134,14 @@ def compute_metrics(
         decay_fn=decay_fn,
         metric_terms=("tv",),
         with_ids=True,
-        real_context=real_context,
     )
     loss = out.loss
-    effective_mask = (
-        out.effective_loss_mask if out.effective_loss_mask is not None else loss_mask
-    )
 
     # Analytical per-position acceptance rate = distributional overlap
     # = 1 - TV; the fused kernel avoids the two full-vocab fp32 softmaxes.
     accept_rate = 1.0 - out.metric_terms["tv"]
     metrics, accept_prefix, draft_mask = compute_analytical_block_acceptance(
-        accept_rate, effective_mask, block_size, sample_from_anchor
+        accept_rate, loss_mask, block_size, sample_from_anchor
     )
     if confidence_logits is not None:
         conf_loss, confidence_metrics = compute_confidence_loss_and_metrics(
@@ -155,7 +149,7 @@ def compute_metrics(
             accept_rate,
             accept_prefix,
             draft_mask,
-            effective_mask,
+            loss_mask,
             pos_idx,
             block_size,
             gamma,
@@ -170,10 +164,9 @@ def compute_metrics(
             out.term_loss_sums,
             out.token_count,
             out.pred_ids == out.target_ids,
-            effective_mask,
+            loss_mask,
             block_size,
             sample_from_anchor,
         )
     )
-    metrics.update(out.extra_metrics)
     return loss, metrics
