@@ -4,6 +4,9 @@ from os import PathLike
 from pathlib import Path
 from typing import Any, Literal
 
+import os
+
+import numpy as np
 import torch
 from datasets import load_from_disk
 from torch.utils.data import Dataset
@@ -20,6 +23,68 @@ from speculators.train.recovery import (
 )
 
 BatchType = dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# IPC-safe batch transport (DataLoader worker -> main process)
+#
+# torch_npu's ``file_descriptor`` sharing strategy moves every tensor queued
+# through a multiprocessing DataLoader into a /dev/shm segment.  Those
+# segments are not reclaimed (one deleted-but-mapped segment per queued
+# tensor, ~0.6 GB/step observed on 2026-11-09): /dev/shm fills after ~80
+# steps and the queue feeder dies with "unable to allocate shared memory".
+# Shipping numpy arrays instead routes payloads through the pipe as plain
+# bytes, bypassing shm entirely.
+# ---------------------------------------------------------------------------
+
+
+def _tensor_to_ipc(tensor: torch.Tensor) -> tuple[torch.dtype, np.ndarray]:
+    """Prepare one tensor for pickled transport through the queue."""
+    tensor = tensor.detach().contiguous()
+    if tensor.dtype == torch.bfloat16:
+        # numpy has no bfloat16; transport the raw 16-bit pattern instead.
+        return (torch.bfloat16, tensor.view(torch.uint16).numpy())
+    return (tensor.dtype, tensor.numpy())
+
+
+def _is_ipc_payload(value: Any) -> bool:
+    return (
+        isinstance(value, tuple)
+        and len(value) == 2
+        and isinstance(value[0], torch.dtype)
+        and isinstance(value[1], np.ndarray)
+    )
+
+
+def _ipc_to_tensor(payload: tuple[torch.dtype, np.ndarray]) -> torch.Tensor:
+    """Rebuild a tensor from its IPC payload (runs in the main process)."""
+    dtype, array = payload
+    tensor = torch.from_numpy(array)
+    if dtype == torch.bfloat16:
+        return tensor.view(torch.bfloat16)
+    return tensor.to(dtype)
+
+
+def batch_to_ipc(batch: Any) -> Any:
+    """Convert tensor payloads to IPC form when running inside a worker."""
+    if not isinstance(batch, dict):
+        return batch
+    if torch.utils.data.get_worker_info() is None:
+        return batch
+    return {
+        key: _tensor_to_ipc(value) if isinstance(value, torch.Tensor) else value
+        for key, value in batch.items()
+    }
+
+
+def batch_from_ipc(batch: Any) -> Any:
+    """Inverse of :func:`batch_to_ipc`; leaves non-payload values untouched."""
+    if not isinstance(batch, dict):
+        return batch
+    return {
+        key: _ipc_to_tensor(value) if _is_ipc_payload(value) else value
+        for key, value in batch.items()
+    }
 
 
 def create_empty_batch(
@@ -125,7 +190,7 @@ class SpeculatorsDataset(Dataset):
         record = self.records[index]
         loaded_hs = self.hidden_states.get_one(record)
 
-        return self._build_sample(index, record, loaded_hs)
+        return batch_to_ipc(self._build_sample(index, record, loaded_hs))
 
     def _build_sample(
         self,
@@ -191,6 +256,20 @@ class SpeculatorsDataset(Dataset):
         """Fetch and collate a DataLoader batch into its final representation."""
         records = self.records.__getitems__(indices)
         loaded_hs = self.hidden_states.get_batch(records)
+        return self.collate_loaded(indices, records, loaded_hs)
+
+    def collate_loaded(
+        self,
+        indices: list[int],
+        records: Sequence[DatasetRecord],
+        loaded_hs: Sequence[HiddenStateSample | SampleUnavailable],
+    ) -> BatchType:
+        """Collate pre-loaded hidden states into the final batch.
+
+        Shared by ``__getitems__`` (torch path) and the streaming loader, which
+        supplies payloads it fetched itself; entries may be
+        ``SampleUnavailable`` and are skipped like cache misses.
+        """
         samples = [
             self._build_sample(index, record, hidden_states)
             for index, record, hidden_states in zip(
@@ -230,11 +309,42 @@ class SpeculatorsDataset(Dataset):
         if metadata.failure_count or metadata.locally_empty:
             batch[RECOVERY_METADATA_KEY] = metadata
 
-        return batch
+        return batch_to_ipc(batch)
 
     def close(self) -> None:
         """Close resources owned by the hidden-state source."""
         self.hidden_states.close()
+
+
+# Optional rotating buffers for large packed batches.
+# MOONCAKE_PACK_POOL=1 enables reuse for large CPU keys (>256MB) to reduce
+# repeated torch.zeros allocations and fragmentation during collation.
+# MOONCAKE_PACK_POOL_SLOTS controls the number of rotating slots (default: 3)
+# to cover the current batch plus limited in-flight prefetch depth.
+_PACK_POOL: dict[tuple, list[torch.Tensor]] = {}
+_PACK_POOL_CURSOR: dict[tuple, int] = {}
+
+
+def _pooled_packed_buffer(key: str, ref: torch.Tensor, max_len: int) -> torch.Tensor:
+    """Return a rotating preallocated packed buffer shaped like ref's target."""
+    nbytes = max_len * ref.shape[1:].numel() * ref.element_size()
+    if nbytes < 256 * 1024 * 1024:
+        return torch.zeros((max_len, *ref.shape[1:]), dtype=ref.dtype, device=ref.device)
+    slot_key = (key, str(ref.dtype), tuple(ref.shape[1:]), max_len, ref.device)
+    n_slots = int(os.environ.get("MOONCAKE_PACK_POOL_SLOTS", "3"))
+    slots = _PACK_POOL.setdefault(slot_key, [])
+    cur = _PACK_POOL_CURSOR.get(slot_key, 0)
+    _PACK_POOL_CURSOR[slot_key] = cur + 1
+    idx = cur % n_slots
+    while len(slots) <= idx:
+        slots.append(None)
+    if slots[idx] is None:
+        slots[idx] = torch.zeros(
+            (max_len, *ref.shape[1:]), dtype=ref.dtype, device=ref.device
+        )
+    buf = slots[idx]
+    buf.zero_()
+    return buf
 
 
 def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> BatchType:
@@ -248,9 +358,23 @@ def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> Ba
         # One copy per sample: preallocated buffer, hidden states cast during write.
         first = batch[0][key]
         buffer_dtype = dtype if "hidden_states" in key else first.dtype
-        out = torch.zeros(
-            (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
-        )
+        # Direct H2D path: keep NPU tensors on their device. CPU tensors can
+        # optionally reuse rotating packed buffers to avoid repeated large
+        # allocations when MOONCAKE_PACK_POOL=1.
+        if (
+            os.environ.get("MOONCAKE_PACK_POOL", "0") == "1"
+            and first.dim() > 1
+            and first.device.type == "cpu"
+            and max_len * first.shape[1:].numel() * buffer_dtype.itemsize
+            >= 256 * 1024 * 1024
+        ):
+            out = _pooled_packed_buffer(
+                key, first.to(dtype=buffer_dtype), max_len
+            )
+        else:
+            out = torch.zeros(
+                (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
+            )
         offset = 0
         for sample in batch:
             tensor = sample[key]
