@@ -252,16 +252,15 @@ def _resolve_file(
         repo_files = HfApi().list_repo_files(repo_id)
         root_files = [filename for filename in repo_files if "/" not in filename]
 
-        matches = sorted(
-            filename
-            for filename in root_files
-            if fnmatchcase(filename, fallback_glob)
+        remote_matches = sorted(
+            filename for filename in root_files if fnmatchcase(filename, fallback_glob)
         )
-        if len(matches) == 1:
-            return Path(hf_hub_download(repo_id=repo_id, filename=matches[0]))
-        if len(matches) > 1:
+        if len(remote_matches) == 1:
+            return Path(hf_hub_download(repo_id=repo_id, filename=remote_matches[0]))
+        if len(remote_matches) > 1:
             raise ValueError(
                 f"Multiple files matching '{fallback_glob}' found in {repo_id}: "
-                f"{', '.join(matches)}. Multiple matching files are not supported."
-            )
+                f"{', '.join(remote_matches)}. "
+                "Multiple matching files are not supported."
+            ) from error
         raise error
