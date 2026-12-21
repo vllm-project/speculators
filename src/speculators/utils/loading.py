@@ -1,9 +1,10 @@
 import json
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
 import torch
-from huggingface_hub import hf_hub_download
+from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError
 from loguru import logger
 from safetensors import safe_open
@@ -88,8 +89,7 @@ def _resolve_safetensors_source(model_path: str | Path) -> tuple[Path, bool]:
     try:
         return _resolve_file(model_path, "model.safetensors"), False
     except (FileNotFoundError, EntryNotFoundError):
-        if not Path(model_path).is_dir():
-            raise
+        pass
 
     try:
         return (
@@ -100,7 +100,7 @@ def _resolve_safetensors_source(model_path: str | Path) -> tuple[Path, bool]:
             ),
             True,
         )
-    except FileNotFoundError:
+    except (FileNotFoundError, EntryNotFoundError):
         return (
             _resolve_file(
                 model_path,
@@ -204,16 +204,15 @@ def _resolve_file(
     """
     Resolve a file from a local directory or HuggingFace Hub repo.
 
-    For local directories, checks ``file_name`` first and, when absent and
-    ``fallback_glob`` is provided, falls back to matching that glob pattern
-    (requiring a single match; zero matches raise ``FileNotFoundError`` and
-    multiple matches raise ``ValueError``). For HuggingFace Hub repos,
-    downloads ``file_name`` directly so offline cache resolution is preserved.
+    Checks ``file_name`` first. When it is absent and ``fallback_glob`` is
+    provided, falls back to matching that pattern. Standard safetensors
+    filenames also use their corresponding glob when resolving a Hub repo.
+    Matching is limited to root-level files and requires a single match.
 
     :param model_path: local directory or HF repo_id
     :param file_name: exact filename to look for or download
-    :param fallback_glob: optional local-only glob pattern tried when
-        ``file_name`` is missing
+    :param fallback_glob: optional glob pattern tried when ``file_name`` is
+        missing
     :return: local path to the resolved file
     """
     model_path_obj = Path(model_path)
@@ -244,4 +243,25 @@ def _resolve_file(
     # Treat as repo_id on the Hub
     repo_id = str(model_path)
     logger.info(f"Loading from huggingface directory: {repo_id}: {file_name}")
-    return Path(hf_hub_download(repo_id=repo_id, filename=file_name))
+    try:
+        return Path(hf_hub_download(repo_id=repo_id, filename=file_name))
+    except EntryNotFoundError as error:
+        if fallback_glob is None:
+            raise
+
+        repo_files = HfApi().list_repo_files(repo_id)
+        root_files = [filename for filename in repo_files if "/" not in filename]
+
+        matches = sorted(
+            filename
+            for filename in root_files
+            if fnmatchcase(filename, fallback_glob)
+        )
+        if len(matches) == 1:
+            return Path(hf_hub_download(repo_id=repo_id, filename=matches[0]))
+        if len(matches) > 1:
+            raise ValueError(
+                f"Multiple files matching '{fallback_glob}' found in {repo_id}: "
+                f"{', '.join(matches)}. Multiple matching files are not supported."
+            )
+        raise error

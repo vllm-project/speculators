@@ -792,9 +792,15 @@ def test_load_model_layers_hub_single_file_and_sharded_call_counts(tmp_path):
             return str(single_file)
         raise AssertionError(f"Unexpected filename: {filename}")
 
-    with patch(
-        "speculators.utils.loading.hf_hub_download",
-        side_effect=fake_single_download,
+    with (
+        patch(
+            "huggingface_hub.HfApi.list_repo_files",
+            return_value=["model.safetensors"],
+        ),
+        patch(
+            "speculators.utils.loading.hf_hub_download",
+            side_effect=fake_single_download,
+        ),
     ):
         loaded = load_model_layers(
             ["embed_tokens.weight", "lm_head.weight"], "org/remote-single"
@@ -803,8 +809,8 @@ def test_load_model_layers_hub_single_file_and_sharded_call_counts(tmp_path):
     assert torch.equal(loaded["lm_head.weight"], lm_head)
     assert calls == ["model.safetensors.index.json", "model.safetensors"]
 
-    # When both index and single file are missing, propagate the second error
-    # without extra calls.
+    # When both standard filenames and glob fallbacks are missing, preserve the
+    # error from the single-file fallback lookup.
     missing_calls: list[str] = []
 
     def fake_missing_download(*, repo_id: str, filename: str) -> str:
@@ -814,13 +820,22 @@ def test_load_model_layers_hub_single_file_and_sharded_call_counts(tmp_path):
 
     with (
         patch(
+            "huggingface_hub.HfApi.list_repo_files",
+            return_value=[],
+        ),
+        patch(
             "speculators.utils.loading.hf_hub_download",
             side_effect=fake_missing_download,
         ),
         pytest.raises(EntryNotFoundError, match=r"missing: model\.safetensors"),
     ):
         load_model_layers(["embed_tokens.weight"], "org/remote-missing")
-    assert missing_calls == ["model.safetensors.index.json", "model.safetensors"]
+    assert missing_calls == [
+        "model.safetensors.index.json",
+        "model.safetensors",
+        "model.safetensors.index.json",
+        "model.safetensors",
+    ]
 
     # Sharded Hub repo sharing one shard across multiple requested keys resolves
     # the index once and that shard once.
