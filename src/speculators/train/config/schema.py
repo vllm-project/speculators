@@ -242,6 +242,16 @@ class DataArgs(_Group):
         gt=0,
         description="Maximum concurrent hidden-state transfers per dataloader worker.",
     )
+    dataloader: Literal["torch", "streaming"] = Field(
+        default="torch",
+        description="Dataloader implementation. 'streaming' generates samples at "
+        "runtime and requires the vLLM hidden-state source.",
+    )
+    max_queued_batches: int = Field(
+        default=4,
+        ge=2,
+        description="Maximum assembled batches buffered by the streaming dataloader.",
+    )
     max_anchors: int = Field(
         default=512,
         description="Maximum anchor positions for DFlash-family and P-EAGLE training "

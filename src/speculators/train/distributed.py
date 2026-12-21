@@ -160,6 +160,12 @@ def maybe_setup_distributed(sp_size: int = 1) -> None:
 
     _init_sp_process_groups(_rank, _world_size, sp_size)
 
+    # Context parallel groups (CP_SIZE>1 only; inert otherwise). Contiguous
+    # per-node groups — see speculators/train/cp.py (2026-11-23 cp-128k plan).
+    if os.environ.get("CP_SIZE", "1") != "1":
+        from speculators.train.cp import init_cp_groups
+        init_cp_groups()
+
     logger.info(
         f"Started distributed with local_rank={local_rank}, "
         f"dp_size={_dp_size}, sp_size={_sp_size}",

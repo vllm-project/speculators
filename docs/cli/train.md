@@ -255,6 +255,10 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 
 - **`--prefetch-factor`** (int, default: `4`) Number of batches to prefetch per worker.
 
+- **`--dataloader`** (`torch` | `streaming`, default: `torch`) Dataloader implementation. `streaming` generates hidden states at runtime and requires the vLLM generation source.
+
+- **`--max-queued-batches`** (int, default: `4`) Maximum assembled batches buffered by the streaming dataloader. Only used when `--dataloader streaming` is selected.
+
 ### Checkpoint Arguments
 
 - **`--checkpoint-freq`** (int, default: `1`) Save a checkpoint every N epochs. Must be ≥ 1.
