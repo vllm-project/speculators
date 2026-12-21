@@ -588,3 +588,23 @@ def test_validation_and_schema_rules():
             speculator_type="dflash",
             loss=LossArgs(loss_fn="real", loss_implementation="fused_linear"),
         )
+
+
+def test_fused_log_ratio_contract_guards():
+    fused = pytest.importorskip("speculators.losses.fused")
+    assert "log_ratio" not in fused.TERM_SLOTS
+    assert "log_ratio" not in fused.TERM_BITS
+    logits = torch.randn(1, 4, 8)
+    targets = torch.randn(1, 4, 8)
+    with pytest.raises(KeyError, match="log_ratio"):
+        fused.fused_terms(logits, targets, ("log_ratio",))
+    with pytest.raises(KeyError, match="log_ratio"):
+        fused.fused_compound(logits, targets, ("ce",), metric_terms=("log_ratio",))
+    with pytest.raises(ValueError, match="requires token_ids"):
+        fused._FusedLoss.apply(
+            logits, targets, fused._LOG_RATIO_BIT, fused._LOG_RATIO_BIT, None
+        )
+    with pytest.raises(ValueError, match="token_ids must match"):
+        fused.fused_compound(
+            logits, targets, ("ce",), token_ids=torch.zeros(1, 3, dtype=torch.long)
+        )
