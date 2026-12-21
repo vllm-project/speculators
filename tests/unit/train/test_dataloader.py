@@ -134,3 +134,24 @@ def test_loaders_pin_workers_unless_transfer_loads_to_cpu(
     )
 
     assert setup_calls == [expected_pin, expected_pin]
+
+
+def test_threaded_prefetch_loader_yields_all_items():
+    prefetch = dataloader.ThreadedPrefetchLoader([1, 2, 3])
+
+    assert len(prefetch) == 3
+    assert list(prefetch) == [1, 2, 3]
+
+
+def test_threaded_prefetch_loader_reraises_pump_error():
+    class FailingLoader:
+        def __iter__(self):
+            yield 1
+            raise RuntimeError("pump failed")
+
+    prefetch = dataloader.ThreadedPrefetchLoader(FailingLoader())
+    iterator = iter(prefetch)
+
+    assert next(iterator) == 1
+    with pytest.raises(RuntimeError, match="pump failed"):
+        next(iterator)

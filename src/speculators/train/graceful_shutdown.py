@@ -30,7 +30,7 @@ from typing import Any
 logger = logging.getLogger("speculators")
 
 # Default timeout for coordinated shutdown save (seconds)
-DEFAULT_SHUTDOWN_TIMEOUT = 120
+DEFAULT_SHUTDOWN_TIMEOUT = 600  # 120s was too tight for rank-0 save + barrier
 
 
 class TrainingInterruptedError(Exception):
