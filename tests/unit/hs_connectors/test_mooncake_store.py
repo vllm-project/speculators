@@ -464,3 +464,35 @@ def test_setup_exhausts_retries(monkeypatch):
     assert not store.is_setup
     assert len(attempts) == 3
     assert sleeps == [5.0, 10.0]
+
+
+def test_setup_positive_status_raises_after_retries(monkeypatch):
+    import sys
+    import types
+
+    attempts: list[int] = []
+
+    class _FakeStore:
+        def setup(self, *args, **kwargs):
+            attempts.append(1)
+            # Positive non-zero codes pass _check_store_result but must not
+            # be accepted as a successful setup.
+            return 1
+
+    fake_module = types.ModuleType("mooncake.store")
+    fake_module.MooncakeDistributedStore = _FakeStore
+    monkeypatch.setitem(sys.modules, "mooncake", types.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", fake_module)
+    monkeypatch.setattr(mooncake_store, "ensure_accelerator_context", lambda: None)
+    monkeypatch.setenv("MOONCAKE_SETUP_RETRIES", "3")
+    sleeps: list[float] = []
+    monkeypatch.setattr(mooncake_store.time, "sleep", sleeps.append)
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+
+    with pytest.raises(RuntimeError, match="status=1"):
+        store.setup()
+
+    assert not store.is_setup
+    assert len(attempts) == 3
+    assert sleeps == [5.0, 10.0]

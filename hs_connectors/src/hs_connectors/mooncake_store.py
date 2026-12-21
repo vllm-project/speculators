@@ -209,7 +209,13 @@ class MooncakeHiddenStatesStore:
                 max_attempts,
                 result,
             )
-            time.sleep(min(5.0 * attempt, 30.0))
+            # No backoff after the final attempt: there is no setup call left
+            # to retry, so sleeping here only delays the error report.
+            if attempt < max_attempts:
+                time.sleep(min(5.0 * attempt, 30.0))
+        # Negative statuses are reported by _check_store_result. The explicit
+        # error below covers positive non-zero codes, which _check_store_result
+        # accepts but cannot represent a successful store setup.
         _check_store_result("setup", self.config.local_hostname, last_result)
         raise RuntimeError(
             f"Mooncake setup failed for {self.config.local_hostname} "
