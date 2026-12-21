@@ -153,10 +153,11 @@ class MooncakeHiddenStatesStore:
         self._staging: dict[tuple[int, str], torch.Tensor] = {}
 
     def __getstate__(self):
-        # Buffer/lock/store are process-local; DataLoader workers recreate them
-        # via lazy setup().
+        # Store and staging buffers are process-local; DataLoader workers
+        # recreate them via lazy setup().
         state = self.__dict__.copy()
         state["_store"] = None
+        state["_staging"] = {}
         return state
 
     def __setstate__(self, state):
@@ -210,7 +211,10 @@ class MooncakeHiddenStatesStore:
             )
             time.sleep(min(5.0 * attempt, 30.0))
         _check_store_result("setup", self.config.local_hostname, last_result)
-        raise AssertionError("unreachable")  # noqa: RET503
+        raise RuntimeError(
+            f"Mooncake setup failed for {self.config.local_hostname} "
+            f"with status={last_result}"
+        )
 
     def _require_store(self) -> Any:
         if self._store is None:

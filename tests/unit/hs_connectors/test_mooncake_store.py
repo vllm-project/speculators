@@ -358,3 +358,109 @@ def test_failed_growth_does_not_keep_unregistered_buffer(store, monkeypatch):
     assert torch.equal(
         store.get_sample(manifest, timeout=1.0)["hidden_states"], torch.zeros(16)
     )
+
+
+def test_pickle_round_trip_clears_process_local_state(store):
+    import pickle
+
+    # Simulate a registered staging buffer left from a prior put/get.
+    store._staging[(1, "put")] = torch.zeros(16, dtype=torch.uint8)
+    assert store.is_setup
+
+    restored = pickle.loads(pickle.dumps(store))
+
+    assert restored._store is None
+    assert restored._staging == {}
+    assert restored.config == store.config
+    # Original instance is unchanged.
+    assert store.is_setup
+    assert store._staging
+
+
+def test_setup_retries_then_succeeds(monkeypatch):
+    import sys
+    import types
+
+    attempts: list[int] = []
+
+    class _FakeStore:
+        def setup(self, *args, **kwargs):
+            attempts.append(1)
+            return -1 if len(attempts) < 3 else 0
+
+    fake_module = types.ModuleType("mooncake.store")
+    fake_module.MooncakeDistributedStore = _FakeStore
+    monkeypatch.setitem(sys.modules, "mooncake", types.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", fake_module)
+    monkeypatch.setattr(mooncake_store, "ensure_accelerator_context", lambda: None)
+    monkeypatch.setenv("MOONCAKE_SETUP_RETRIES", "5")
+    sleeps: list[float] = []
+    monkeypatch.setattr(mooncake_store.time, "sleep", sleeps.append)
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+    result = store.setup()
+
+    assert result is store
+    assert store.is_setup
+    assert len(attempts) == 3
+    assert sleeps == [5.0, 10.0]
+
+
+def test_setup_retries_on_memory_error(monkeypatch):
+    import sys
+    import types
+
+    attempts: list[int] = []
+
+    class _FakeStore:
+        def setup(self, *args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise MemoryError("oom")
+            return 0
+
+    fake_module = types.ModuleType("mooncake.store")
+    fake_module.MooncakeDistributedStore = _FakeStore
+    monkeypatch.setitem(sys.modules, "mooncake", types.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", fake_module)
+    monkeypatch.setattr(mooncake_store, "ensure_accelerator_context", lambda: None)
+    monkeypatch.setenv("MOONCAKE_SETUP_RETRIES", "3")
+    sleeps: list[float] = []
+    monkeypatch.setattr(mooncake_store.time, "sleep", sleeps.append)
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+    store.setup()
+
+    assert store.is_setup
+    assert len(attempts) == 2
+    assert sleeps == [5.0]
+
+
+def test_setup_exhausts_retries(monkeypatch):
+    import sys
+    import types
+
+    attempts: list[int] = []
+
+    class _FakeStore:
+        def setup(self, *args, **kwargs):
+            attempts.append(1)
+            return -2
+
+    fake_module = types.ModuleType("mooncake.store")
+    fake_module.MooncakeDistributedStore = _FakeStore
+    monkeypatch.setitem(sys.modules, "mooncake", types.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", fake_module)
+    monkeypatch.setattr(mooncake_store, "ensure_accelerator_context", lambda: None)
+    monkeypatch.setenv("MOONCAKE_SETUP_RETRIES", "3")
+    sleeps: list[float] = []
+    monkeypatch.setattr(mooncake_store.time, "sleep", sleeps.append)
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+
+    with pytest.raises(RuntimeError, match="status=-2"):
+        store.setup()
+
+    assert not store.is_setup
+    assert len(attempts) == 3
+    assert sleeps == [5.0, 10.0]
