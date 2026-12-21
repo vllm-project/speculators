@@ -1,22 +1,28 @@
-"""Context Parallel (CP) for DSpark training — anchor-dimension split.
+"""Context Parallel (CP) for DSpark training - anchor-dimension split.
 
-Inert unless CP_SIZE env is set (>1). Design (2026-11-23, cp-128k 方案):
+Inert unless the CP_SIZE env var is set (>1). Design (2026-11-23, cp-128k
+plan):
 
-- CP 组: 连续 rank 对/组, 必须完整落在单节点内 (world % CP == 0 且
-  local_world % CP == 0, 同 chenhao mtp_train_8n 参考约束);
-- 数据分配: 同一 CP 组的成员拿到**同一样本** (dataloader 采样器按
-  rank//CP 分片), 各自只计算 anchor 子集 (i % CP == cp_rank);
-- 精确性: anchor 块彼此独立 (block-diagonal attention), loss 是
-  masked mean — 外组 anchor 在 loss_mask 置零后原 chunk 循环自动跳过;
-  组内 all_reduce(loss*w, w) 后归一 = 全 anchor 精确 loss;
-- DDP: CP 对内梯度互补 (和 = 全样本梯度), DDP 48 rank 均值 == 24 样本
-  均值, 与非 CP 语义一致;
-- 收益: 每 rank 的 fwd/bwd 计算 (含 gradient-checkpointing 重计算) ~减半
-  (实测基线 bwd 占 step 75-80%)。
+- CP groups: contiguous rank pairs/groups, each fully contained within one
+  node (world % CP == 0 and local_world % CP == 0), matching the chenhao
+  mtp_train_8n reference constraint;
+- Data distribution: members of the same CP group receive the **same sample**
+  (the dataloader sampler shards by rank//CP), and each computes only its
+  anchor subset (i % CP == cp_rank);
+- Exactness: anchor blocks are independent (block-diagonal attention) and the
+  loss is a masked mean - anchors outside the group are skipped by the
+  original chunk loop once loss_mask zeroes them. After the in-group
+  all_reduce(loss*w, w), normalization gives the exact loss over all anchors;
+- DDP: gradients within a CP group are complementary (their sum equals the
+  full-sample gradient), so the DDP mean over 48 ranks equals the mean over
+  24 samples, consistent with non-CP semantics;
+- Benefit: per-rank fwd/bwd work (including gradient-checkpointing recompute)
+  is roughly halved (baseline measurements show bwd takes 75-80% of a step).
 
-v1 边界: 每 rank 独立 mooncake get (双份流量, ThreadedPrefetch 可掩蔽);
-fc_output 各 rank 全量计算 (不 sharding)。shared-pack 取数与 fc 分片
-留作 v2 (cp-128k/cp_shared_pack.py 已有原型)。
+v1 boundary: each rank performs its own Mooncake get (double traffic, partly
+hidden by ThreadedPrefetch); fc_output is computed in full on every rank (no
+sharding). Shared-pack fetch and fc sharding are deferred to v2
+(cp-128k/cp_shared_pack.py has a prototype).
 """
 from __future__ import annotations
 

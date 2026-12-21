@@ -368,8 +368,10 @@ class Trainer:
                 "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
             }
             p = self._training_state_path(epoch)
-            # cephfs 元数据挂起守卫 (2026-11-20): mkdir() 对已存在目录会 D 状态挂死,
-            # exist_ok=True 内部仍发 mkdir syscall (EEXIST 路径) 同样挂; is_dir() 走 stat 正常。
+            # CephFS metadata hang guard (2026-11-20): mkdir() on an existing
+            # directory can hang in D state; exist_ok=True still issues the
+            # mkdir syscall (EEXIST path) and can hang too. is_dir() uses stat()
+            # and stays responsive.
             if not p.parent.is_dir():
                 p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(state))
@@ -633,13 +635,20 @@ class Trainer:
             dist.barrier()
 
         # DDP constructor broadcasts rank 0's params to all ranks
-        # 跨节点 DDP 调优 (2026-11-18 双节点排查: bwd+fwd 比 12:1, 跨节点 allreduce
-        # over TCP 吃掉 ~100s/步, 模型前向仅 5-17s):
-        #   DDP_BUCKET_CAP_MB    桶上限 (默认 25MB); TCP 高延迟链路上大桶减少
-        #                        往返次数, 实测瓶颈下建议 200
-        #   DDP_GRADIENT_AS_BUCKET_VIEW=1  梯度直写桶视图, 免一次拷贝
-        #   DDP_STATIC_GRAPH=1   图形状恒定 (本任务每步固定 [1,131072] + 512
-        #                        anchors) 时启用, 允许 DDP 用更激进的重用策略
+        # Cross-node DDP tuning (2026-11-18 two-node investigation: bwd:fwd
+        # ratio 12:1; cross-node allreduce over TCP costs ~100s/step while the
+        # model forward takes only 5-17s):
+        #   DDP_BUCKET_CAP_MB             bucket cap (default 25MB); on
+        #                                 high-latency TCP links a larger
+        #                                 bucket cuts round trips; 200 is
+        #                                 recommended for the observed
+        #                                 bottleneck
+        #   DDP_GRADIENT_AS_BUCKET_VIEW=1  write gradients directly into bucket
+        #                                 views, avoiding one copy
+        #   DDP_STATIC_GRAPH=1            enable when graph shapes are constant
+        #                                 (this task fixes [1,131072] + 512
+        #                                 anchors every step), allowing more
+        #                                 aggressive DDP reuse
         ddp_kwargs: dict = {}
         if os.environ.get("DDP_BUCKET_CAP_MB"):
             ddp_kwargs["bucket_cap_mb"] = int(os.environ["DDP_BUCKET_CAP_MB"])
@@ -1090,7 +1099,7 @@ class Trainer:
                 "global_step": self.global_step,
             }
             p = self.checkpointer.path / "interrupted" / "training_state.json"
-            if not p.parent.is_dir():  # cephfs mkdir 挂起守卫 (2026-11-20)
+            if not p.parent.is_dir():  # CephFS mkdir hang guard (2026-11-20)
                 p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(state))
         root_logger.info(f"Checkpoint saved to {self.checkpointer.path / str(epoch)}")
