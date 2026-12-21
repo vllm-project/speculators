@@ -1,6 +1,8 @@
 import contextlib
+import gc
 import json
 import logging
+import os
 import time
 import warnings
 from collections.abc import Callable
@@ -96,6 +98,38 @@ class _StepTimer:
         if self.enabled:
             torch.accelerator.synchronize()
             self._marks[name] = time.perf_counter()
+            if os.environ.get("TRAIN_PHASE_RSS_LOG") == "1":
+                # Opt-in host-RSS / mapped-GB probe for host-memory leak
+                # bisection. Reads /proc on Linux; silently skipped elsewhere.
+                import threading as _th
+
+                try:
+                    with open(f"/proc/{os.getpid()}/status") as _f:
+                        _rss = next(
+                            int(_l.split()[1])
+                            for _l in _f
+                            if _l.startswith("VmRSS")
+                        ) / 1048576
+                    _fff = 0
+                    _inf = False
+                    with open(f"/proc/{os.getpid()}/smaps") as _f:
+                        for _l in _f:
+                            _h = _l.split()
+                            if _h and _h[0].startswith("fff") and "-" in _h[0]:
+                                _inf = True
+                            elif _inf and _l.startswith("Size:"):
+                                _fff += int(_h[1])
+                                _inf = False
+                    root_logger.info(
+                        "[PHASE] %s pid=%d tid=%d rss=%.2fG fff=%.2fG",
+                        name,
+                        os.getpid(),
+                        _th.get_ident(),
+                        _rss,
+                        _fff / 1048576,
+                    )
+                except Exception:  # noqa: BLE001 - diagnostics only
+                    pass
             if torch.accelerator.is_available():
                 acc = torch.accelerator.current_accelerator()
                 # torch.accelerator.memory_allocated() may raise on backends
@@ -688,6 +722,45 @@ class Trainer:
             )
         return skip_steps, batches_to_discard
 
+    def _log_live_big_tensors(self, tag: str) -> None:
+        """TRAIN_LEAK_DEBUG=1: report live >512MB CPU tensors and referrers.
+
+        Best-effort diagnostic for host-RAM leaks: prints one line per large
+        storage plus the reprs of up to eight referrers. Rank 0 only.
+        """
+        storages: dict[int, tuple[int, torch.Tensor]] = {}
+        for obj in gc.get_objects():
+            try:
+                if isinstance(obj, torch.Tensor):
+                    st = obj.untyped_storage()
+                    nbytes = st.nbytes()
+                    if nbytes > 512 * 1024 * 1024 and st.device.type == "cpu":
+                        storages.setdefault(id(st), (nbytes, obj))
+            except Exception:  # noqa: BLE001 - best-effort heap walk
+                continue
+        total = sum(nb for nb, _ in storages.values())
+        print(
+            f"[LEAK_DEBUG {tag} rank={self.rank}] big_cpu_storages="
+            f"{len(storages)} total={total / 2**30:.2f}G",
+            flush=True,
+        )
+        for nbytes, tensor in sorted(storages.values(), key=lambda v: -v[0])[:5]:
+            print(
+                f"[LEAK_DEBUG {tag} rank={self.rank}] live tensor "
+                f"shape={tuple(tensor.shape)} dtype={tensor.dtype} "
+                f"{nbytes / 2**30:.2f}G",
+                flush=True,
+            )
+            for ref in gc.get_referrers(tensor)[:8]:
+                try:
+                    desc = repr(ref)[:200]
+                except Exception:  # noqa: BLE001 - repr may be exotic
+                    desc = f"<{type(ref).__name__}>"
+                print(
+                    f"[LEAK_DEBUG {tag} rank={self.rank}]   <- {desc}",
+                    flush=True,
+                )
+
     def train_epoch(
         self,
         epoch: int,
@@ -834,6 +907,8 @@ class Trainer:
                     extra={"step": self.global_step},
                 )
             self.global_step += 1
+            if self.rank == 0 and os.environ.get("TRAIN_LEAK_DEBUG") == "1":
+                self._log_live_big_tensors(f"step{self.global_step}")
             if step_callback is not None:
                 step_callback()
 
