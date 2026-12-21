@@ -13,7 +13,6 @@ from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.models.components import BackboneOutput
 from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
 from speculators.models.dspine import DSpineDraftModel, DSpineSpeculatorConfig
-from speculators.models.dspine.model_definitions import Qwen3DSpineDecoderLayer
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 
@@ -174,8 +173,7 @@ def test_all_masked_blocks_have_no_loss_or_acceptance():
     )
 
 
-def test_decoder_layer_matches_explicit_adjacent_injection():
-
+def test_backbone_matches_explicit_adjacent_injection():
     model = make_model()
     batch = make_batch()
     inputs, layout = model.prepare_backbone_inputs(
@@ -186,41 +184,41 @@ def test_decoder_layer_matches_explicit_adjacent_injection():
         batch["position_ids"],
         max_anchors=3,
     )
-    layer = model.backbone.layers[0]
-    assert isinstance(layer, Qwen3DSpineDecoderLayer)
     block_tokens = batch["input_ids"][0, layout.block_positions].view(-1, 4)
-    curriculum = torch.tensor([True, False, True])
-    layer_args = {
-        "hidden_states": inputs.token_embeddings,
-        "target_hidden": model.backbone.hidden_norm(
-            model.backbone.fc(inputs.target_hidden)
-        ),
-        "position_ids": inputs.position_ids,
-        "position_embeddings": model.backbone.rotary_emb(
-            inputs.target_hidden, inputs.position_ids
-        ),
-        "attention_mask": inputs.full_attn_mask,
-        "use_cache": False,
-    }
-    pre_injection = Qwen3DFlashDecoderLayer.forward(layer, **layer_args)
-    expected_hidden, expected_features = model.injection(
-        0,
-        pre_injection,
-        codebook=model.transfer_embeddings,
+    backbone = model.backbone
+    output = backbone(
+        *inputs,
         block_tokens=block_tokens,
-        curriculum_blocks=curriculum,
+        injection=model.injection,
+        transfer_embeddings=model.transfer_embeddings,
+        curriculum_probability=1.0,
+        aux_outputs=model.aux_outputs,
     )
-    injection_args = {
-        "injection": model.injection,
-        "transfer_embeddings": model.transfer_embeddings,
-        "block_tokens": block_tokens,
-        "curriculum_blocks": curriculum,
-    }
-    output = layer(**layer_args, **injection_args, return_injection_state=True)
-    torch.testing.assert_close(layer(**layer_args, **injection_args), expected_hidden)
-    torch.testing.assert_close(output.hidden_states, expected_hidden)
-    torch.testing.assert_close(output.pre_injection, pre_injection)
-    torch.testing.assert_close(output.features, expected_features)
+
+    hidden = inputs.token_embeddings
+    target = backbone.hidden_norm(backbone.fc(inputs.target_hidden))
+    positions = backbone.rotary_emb(inputs.target_hidden, inputs.position_ids)
+    curriculum = torch.ones(len(block_tokens), dtype=torch.bool)
+    for i, layer in enumerate(backbone.layers):
+        assert isinstance(layer, Qwen3DFlashDecoderLayer)
+        pre_injection = layer(
+            hidden_states=hidden,
+            target_hidden=target,
+            position_ids=inputs.position_ids,
+            position_embeddings=positions,
+            attention_mask=inputs.full_attn_mask,
+            use_cache=False,
+        )
+        hidden, features = model.injection(
+            i,
+            pre_injection,
+            codebook=model.transfer_embeddings,
+            block_tokens=block_tokens,
+            curriculum_blocks=curriculum if i == 0 else None,
+        )
+        torch.testing.assert_close(output.aux["layer_features"][i], features)
+    torch.testing.assert_close(output.aux["final_pre_injection"], pre_injection)
+    torch.testing.assert_close(output.hidden, backbone.norm(hidden))
 
 
 def test_checkpoint_recomputation_preserves_explicit_backbone_states():

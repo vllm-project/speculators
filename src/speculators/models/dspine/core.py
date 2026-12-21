@@ -28,7 +28,6 @@ class DSpineDraftModel(DFlashDraftModel):
     """DFlash backbone with causal conditioning propagated through depth."""
 
     config_class: ClassVar[type[DSpineSpeculatorConfig]] = DSpineSpeculatorConfig  # type: ignore[misc,assignment]
-    _no_split_modules = ["Qwen3DSpineDecoderLayer"]
     injection: AdjacentCausalInjection
     transfer_embeddings: torch.Tensor
     aux_outputs: ClassVar[tuple[str, ...]] = (

@@ -1,4 +1,4 @@
-"""DFlash transformer body built from adjacent-injection decoder layers."""
+"""DFlash decoder layers with adjacent causal injection after each layer."""
 
 import torch
 from torch.nn.attention.flex_attention import BlockMask
@@ -6,11 +6,12 @@ from transformers import PretrainedConfig
 
 from speculators.models.components import BackboneOutput
 from speculators.models.dflash.backbone import DFlashBackbone
-from speculators.models.dspine.model_definitions import Qwen3DSpineDecoderLayer
+from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
+from speculators.models.dspine.model_definitions import AdjacentCausalInjection
 
 
 class DSpineBackbone(DFlashBackbone):
-    decoder_layer_class = Qwen3DSpineDecoderLayer
+    decoder_layer_class = Qwen3DFlashDecoderLayer
 
     def __init__(
         self,
@@ -34,7 +35,9 @@ class DSpineBackbone(DFlashBackbone):
         aux_outputs: tuple[str, ...] = (),
         **kwargs,
     ) -> BackboneOutput:
-        block_tokens = kwargs["block_tokens"]
+        injection: AdjacentCausalInjection = kwargs.pop("injection")
+        transfer_embeddings = kwargs.pop("transfer_embeddings")
+        block_tokens = kwargs.pop("block_tokens")
         target_hidden_projected = self.hidden_norm(self.fc(target_hidden))
         position_embeddings = self.rotary_emb(target_hidden, position_ids)
         curriculum_blocks = (
@@ -46,7 +49,7 @@ class DSpineBackbone(DFlashBackbone):
         hidden = token_embeddings
         layer_features = []
         for layer_idx, layer in enumerate(self.layers):
-            output = layer(
+            pre_injection = layer(
                 hidden_states=hidden,
                 target_hidden=target_hidden_projected,
                 attention_mask=sliding_window_attn_mask
@@ -55,19 +58,23 @@ class DSpineBackbone(DFlashBackbone):
                 position_ids=position_ids,
                 use_cache=False,
                 position_embeddings=position_embeddings,
+                **kwargs,
+            )
+            hidden, features = injection(
+                layer_idx,
+                pre_injection,
+                codebook=transfer_embeddings,
+                block_tokens=block_tokens,
                 curriculum_blocks=curriculum_blocks
                 if layer_idx < self.curriculum_layers
                 else None,
-                return_injection_state=True,
-                **kwargs,
             )
-            hidden = output.hidden_states
             if "layer_features" in aux_outputs:
-                layer_features.append(output.features)
+                layer_features.append(features)
 
         available = {
             "projected_context": target_hidden_projected,
-            "final_pre_injection": output.pre_injection,
+            "final_pre_injection": pre_injection,
             "block_tokens": block_tokens,
         }
         if layer_features:

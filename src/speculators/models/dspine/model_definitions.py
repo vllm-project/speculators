@@ -1,19 +1,16 @@
 """Core modules for DSpine adjacent causal injection."""
 
 import math
-from typing import Literal, NamedTuple, cast, overload
+from typing import cast
 
 import torch
 from torch import nn
 from torch.nn import functional
+from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
-
-from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
 
 __all__ = [
     "AdjacentCausalInjection",
-    "DSpineLayerOutput",
-    "Qwen3DSpineDecoderLayer",
     "build_transfer_codebook",
 ]
 
@@ -94,7 +91,7 @@ def build_transfer_codebook(
     return codebook, readout
 
 
-class AdjacentCausalInjection(nn.Module):
+class AdjacentCausalInjection(GradientCheckpointingLayer):
     """Layer-shared gated messages with layer-specific read and write maps."""
 
     def __init__(
@@ -294,45 +291,3 @@ class AdjacentCausalInjection(nn.Module):
         ].gather(-1, candidate_ids[:, :: self.block_size])
         refined_logits.view_as(candidate_blocks)[:, 1:] = successor_logits
         return refined_logits
-
-
-class DSpineLayerOutput(NamedTuple):
-    hidden_states: torch.Tensor
-    pre_injection: torch.Tensor
-    features: torch.Tensor
-
-
-class Qwen3DSpineDecoderLayer(Qwen3DFlashDecoderLayer):
-    """DFlash decoder computation followed by adjacent causal injection.
-
-    The injector is registered once on the draft model. Each layer receives it
-    as an input so the message/gate weights stay shared and checkpoint names
-    remain unchanged. Returned states have no mutable per-forward cache.
-    """
-
-    @overload
-    def forward(
-        self, *, return_injection_state: Literal[True], **kwargs
-    ) -> DSpineLayerOutput: ...
-
-    @overload
-    def forward(
-        self, *args, return_injection_state: Literal[False] = False, **kwargs
-    ) -> torch.Tensor: ...
-
-    def forward(self, *args, return_injection_state=False, **kwargs):
-        injection: AdjacentCausalInjection = kwargs.pop("injection")
-        transfer_embeddings = kwargs.pop("transfer_embeddings")
-        block_tokens = kwargs.pop("block_tokens")
-        curriculum_blocks = kwargs.pop("curriculum_blocks", None)
-        pre_injection = super().forward(*args, **kwargs)
-        hidden_states, features = injection(
-            self.self_attn.layer_idx,
-            pre_injection,
-            codebook=transfer_embeddings,
-            block_tokens=block_tokens,
-            curriculum_blocks=curriculum_blocks,
-        )
-        if return_injection_state:
-            return DSpineLayerOutput(hidden_states, pre_injection, features)
-        return hidden_states
