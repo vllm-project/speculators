@@ -623,6 +623,7 @@ def run_benchmark(bench_args, train_args) -> dict:
         muon_weight_decay=train_args.muon_weight_decay,
         muon_ns_steps=train_args.muon_ns_steps,
         muon_adjust_lr_fn=train_args.muon_adjust_lr_fn,
+        muon_ddp_distributed=train_args.muon_ddp_distributed,
         muon_fsdp_whole_matrix=train_args.muon_fsdp_whole_matrix,
         scheduler_type="none",
         hidden_states_dtype=hidden_states_dtype,
@@ -690,6 +691,8 @@ def run_benchmark(bench_args, train_args) -> dict:
             "hidden_size": hidden_size,
             "num_target_layers": num_target_layers,
             "optimizer": train_args.optimizer,
+            "muon_ddp_distributed": train_args.muon_ddp_distributed,
+            "muon_fsdp_whole_matrix": train_args.muon_fsdp_whole_matrix,
             "lr": train_args.lr,
             "hidden_states_dtype": train_args.hidden_states_dtype,
             "synthetic_data": is_synthetic,
@@ -869,6 +872,8 @@ def compare_benchmarks(baseline_path: str, candidate_path: str) -> None:
         ("config.num_gpus_used", "GPU count"),
         ("config.fsdp_shard", "FSDP shard"),
         ("config.optimizer", "Optimizer"),
+        ("config.muon_ddp_distributed", "Distributed DDP Muon"),
+        ("config.muon_fsdp_whole_matrix", "Whole-matrix FSDP Muon"),
         ("config.hidden_states_dtype", "Dtype"),
     ]
     warnings_found = False
