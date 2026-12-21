@@ -14,6 +14,14 @@ from transformers import (
     ProcessorMixin,
 )
 
+from speculators.data_generation.local_render import (
+    LOCAL_RENDER_ENDPOINT,
+    configure_local_render,
+    ensure_local_render,
+)
+from speculators.data_generation.local_render import (
+    render_conversation as render_conversation_local,
+)
 from speculators.data_generation.logging_utils import PipelineLogger
 from speculators.data_generation.render_client import (
     RenderRouteError,
@@ -226,8 +234,21 @@ def _encode_render(
     max_length: int,
     tools: list[dict] | None = None,
 ) -> list[int]:
-    """Render a conversation prefix via vLLM, bounded to the training window."""
+    """Render a conversation prefix, bounded to the training window.
+
+    ``render_endpoint`` is a vLLM server base URL, or ``local`` to render
+    in-process with the target model's tokenizer instead (see
+    :mod:`speculators.data_generation.local_render`).
+    """
     messages = _adapt_conv_for_vllm(conv_prefix)
+    if render_endpoint == LOCAL_RENDER_ENDPOINT:
+        return render_conversation_local(
+            messages,
+            add_generation_prompt=add_generation_prompt,
+            tools=tools,
+            truncate_prompt_tokens=max_length,
+            truncation_side="right",
+        )
     return render_conversation(
         render_endpoint,
         messages,
@@ -499,8 +520,19 @@ def _preprocess_batch(
     render_endpoint: str | None,
     max_length: int,
     minimum_valid_tokens: int | None = None,
+    local_render_model_path: str | None = None,
+    local_render_trust_remote_code: bool = False,
 ) -> dict[str, list]:
     """Convert on-policy conversations or speculator-format rows for training."""
+
+    # Re-establish the local-render configuration inside this process. Under
+    # the fork start method workers inherit the parent's module state; under
+    # forkserver/spawn they do not, so the (picklable) model path is threaded
+    # through the map closure and applied here. Free no-op when unchanged.
+    if render_endpoint == LOCAL_RENDER_ENDPOINT:
+        ensure_local_render(
+            local_render_model_path, trust_remote_code=local_render_trust_remote_code
+        )
 
     # Speculator-format rows already carry their supervision mask; pass them
     # through instead of re-rendering.
@@ -607,6 +639,8 @@ def build_speculator_training_dataset(
     *,
     render_endpoint: str | None = None,
     minimum_valid_tokens: int | None = None,
+    local_render_model_path: str | None = None,
+    local_render_trust_remote_code: bool = False,
 ) -> HFDataset:
     """Build a speculator training dataset with render-boundary loss masks.
 
@@ -623,8 +657,9 @@ def build_speculator_training_dataset(
         processor: Processor, used to detect multimodal inputs and to decode.
         max_length: Maximum sequence length.
         num_proc: Number of worker processes; each renders concurrently.
-        render_endpoint: Base URL of a vLLM server. Required unless the dataset
-            is already in speculator format.
+        render_endpoint: Base URL of a vLLM server, or ``local`` to render
+            in-process with the target model's tokenizer (no server). Required
+            unless the dataset is already in speculator format.
         minimum_valid_tokens: Minimum supervised tokens for a row to be kept.
     """
     # Unify the conversation and message column right after dataset loading
@@ -662,10 +697,18 @@ def build_speculator_training_dataset(
                 render_endpoint,
                 max_length,
                 minimum_valid_tokens,
+                local_render_model_path,
+                local_render_trust_remote_code,
             ),
             batched=True,
             num_proc=num_proc,
-            batch_size=1000,
+            # Small batches bound worker peak memory: a batched map call holds
+            # ALL rows of every conversation in the batch at once, and at
+            # large max_length (250k) one giant multi-turn conversation alone
+            # yields >1GB of token-id lists. batch_size=1000 at seq_length=
+            # 250000 OOM-killed workers on a 1TB host; 50 keeps the worst
+            # batch in the single-digit GB without changing total work.
+            batch_size=50,
             remove_columns=original_cols,
             keep_in_memory=True,  # skip caching
         )
@@ -890,8 +933,10 @@ def load_and_preprocess_dataset(
         token_freq_path: Path to save token frequency distribution
         cache_dir: Directory to cache HuggingFace datasets (optional)
         render_endpoint: Base URL of a running vLLM server (e.g.
-            ``http://localhost:8000``) used to render conversations. Required
-            unless every dataset is already in speculator format.
+            ``http://localhost:8000``) used to render conversations, or
+            ``local`` to render in-process with the target model's tokenizer
+            (no server; text-only). Required unless every dataset is already
+            in speculator format.
         minimum_valid_tokens: Number of tokens to consider for a valid sample
         allow_empty_output: If True, allow returning an empty dataset instead of
                           raising when no samples survive preprocessing.
@@ -917,7 +962,18 @@ def load_and_preprocess_dataset(
     )
 
     if render_endpoint is not None:
-        log.info(f"Rendering conversations via vLLM endpoint: {render_endpoint}")
+        if render_endpoint == LOCAL_RENDER_ENDPOINT:
+            log.info(
+                "Rendering conversations in-process with the target model's "
+                "tokenizer (no vLLM server)"
+            )
+            # Configure before the dataset map forks workers; each worker
+            # builds its own renderer from the inherited configuration.
+            configure_local_render(
+                target_model_path, trust_remote_code=trust_remote_code
+            )
+        else:
+            log.info(f"Rendering conversations via vLLM endpoint: {render_endpoint}")
 
     processed_datasets = []
     for train_data_path in train_data_paths:
@@ -932,12 +988,14 @@ def load_and_preprocess_dataset(
             raw_dataset = raw_dataset.select(range(3 * max_samples))
 
         pretokenized = {"input_ids", "loss_mask"} <= set(raw_dataset.column_names)
-        # With a render endpoint the chat template is applied server-side, so a
-        # local processor without a chat_template attribute is fine.
+        # With a remote render endpoint the chat template is applied
+        # server-side, so a local processor without a chat_template attribute
+        # is fine. The in-process renderer applies it locally, so there it is
+        # required.
         if (
             not pretokenized
             and not processor_has_chat_template
-            and render_endpoint is None
+            and (render_endpoint is None or render_endpoint == LOCAL_RENDER_ENDPOINT)
         ):
             raise ValueError(
                 f"Processor for {target_model_path} does not support chat templates. "
@@ -955,6 +1013,12 @@ def load_and_preprocess_dataset(
             num_proc=build_dataset_num_proc,
             render_endpoint=render_endpoint,
             minimum_valid_tokens=minimum_valid_tokens,
+            local_render_model_path=(
+                target_model_path
+                if render_endpoint == LOCAL_RENDER_ENDPOINT
+                else None
+            ),
+            local_render_trust_remote_code=trust_remote_code,
         )
         if minimum_valid_tokens is not None:
             log.info(f"Kept {len(preprocessed_dataset)} samples after filtering")
