@@ -93,6 +93,23 @@ def test_malformed_sampling_params_shape_warns_once(caplog, monkeypatch):
     assert len(warns) == 1  # once per shape, not per row
 
 
+@pytest.mark.parametrize("metadata", [{}, {"id": 1}, {"sampling_params": None}])
+def test_missing_sampling_params_does_not_warn(caplog, monkeypatch, metadata):
+    """metadata without sampling_params renders silently like absent metadata."""
+    import logging
+
+    preprocessing._render_params_warned = False
+    with caplog.at_level(logging.WARNING, logger="speculators"):
+        result, calls = _run(
+            monkeypatch,
+            {"conversations": [CONV], "metadata": [metadata]},
+        )
+
+    assert len(result["input_ids"]) == 2
+    assert all(params is None for _, params in calls)
+    assert not any("sampling_params is not a dict" in r.message for r in caplog.records)
+
+
 def test_server_render_omits_settings_without_metadata(monkeypatch):
     """Rows without metadata render with no replayed settings."""
 
