@@ -7,8 +7,9 @@ plan):
   node (world % CP == 0 and local_world % CP == 0), matching the chenhao
   mtp_train_8n reference constraint;
 - Data distribution: members of the same CP group receive the **same sample**
-  (the dataloader sampler shards by rank//CP), and each computes only its
-  anchor subset (i % CP == cp_rank);
+  (the dataloader sampler shards by rank//CP). This v1 implementation keeps
+  correctness by masking anchors owned by other CP ranks (i % CP == cp_rank)
+  and skipping zero-weight chunks; compute halving is not yet implemented.
 - Exactness: anchor blocks are independent (block-diagonal attention) and the
   loss is a masked mean - anchors outside the group are skipped by the
   original chunk loop once loss_mask zeroes them. After the in-group
@@ -16,8 +17,9 @@ plan):
 - DDP: gradients within a CP group are complementary (their sum equals the
   full-sample gradient), so the DDP mean over 48 ranks equals the mean over
   24 samples, consistent with non-CP semantics;
-- Benefit: per-rank fwd/bwd work (including gradient-checkpointing recompute)
-  is roughly halved (baseline measurements show bwd takes 75-80% of a step).
+- Intended benefit: partitioning anchor computation by CP rank can reduce
+  per-rank fwd/bwd work; this v1 path currently prioritizes correctness and
+  does not yet realize that compute split.
 
 v1 boundary: each rank performs its own Mooncake get (double traffic, partly
 hidden by ThreadedPrefetch); fc_output is computed in full on every rank (no

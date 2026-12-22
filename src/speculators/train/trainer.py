@@ -799,6 +799,7 @@ class Trainer:
                 "skips trained records; not replaying steps."
             )
             skip_steps = 0
+            batches_to_discard = 0
         elif skip_steps > 0:
             root_logger.warning(
                 "Sampler lacks fast-skip API; resume will replay "
@@ -1097,11 +1098,16 @@ class Trainer:
                 "epoch": self._current_epoch,
                 "local_step": self._current_local_step,
                 "global_step": self.global_step,
+                "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
             }
             p = self.checkpointer.path / "interrupted" / "training_state.json"
             if not p.parent.is_dir():  # CephFS mkdir hang guard (2026-11-20)
                 p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(state))
+            loader_state = getattr(self.train_loader, "state_dict", None)
+            if callable(loader_state):
+                p = self.checkpointer.path / "interrupted" / "loader_state.json"
+                p.write_text(json.dumps(loader_state()))
         root_logger.info(f"Checkpoint saved to {self.checkpointer.path / str(epoch)}")
 
     def maybe_update_best(self, epoch: int, val_metrics: dict | None):

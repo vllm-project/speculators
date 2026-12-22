@@ -191,6 +191,15 @@ class SpeculatorsDataset(Dataset):
         """Fetch and collate a DataLoader batch into its final representation."""
         records = self.records.__getitems__(indices)
         loaded_hs = self.hidden_states.get_batch(records)
+        return self.collate_loaded(indices, records, loaded_hs)
+
+    def collate_loaded(
+        self,
+        indices: list[int],
+        records: Sequence[DatasetRecord],
+        loaded_hs: Sequence[HiddenStateSample | SampleUnavailable],
+    ) -> BatchType:
+        """Collate pre-loaded hidden states into the final batch."""
         samples = [
             self._build_sample(index, record, hidden_states)
             for index, record, hidden_states in zip(
