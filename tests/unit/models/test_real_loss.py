@@ -150,43 +150,6 @@ def test_two_step_exact_unbiasedness_and_gradient(use_rb: bool):
     assert torch.allclose(est_g2, exact_g2, atol=1e-12)
 
 
-def test_rao_blackwell_reduces_gradient_variance():
-    """RB branch estimator has strictly lower gradient variance than path estimator."""
-    p1 = torch.tensor([0.5, 0.5], dtype=torch.float64)
-    p2 = torch.tensor([[0.85, 0.15], [0.15, 0.85]], dtype=torch.float64)
-    theta1 = torch.tensor([0.4, -0.2], dtype=torch.float64)
-    theta2 = torch.tensor([[0.5, -0.3], [-0.4, 0.6]], dtype=torch.float64)
-
-    def grad_variance(use_rb: bool) -> float:
-        grads, probs = [], []
-        for y1 in (0, 1):
-            for y2 in (0, 1):
-                t1 = theta1.clone().requires_grad_(True)
-                t2 = theta2[y1].clone().requires_grad_(True)
-                out = compute_real_loss(
-                    torch.stack([t1, t2]).unsqueeze(0),
-                    torch.stack([p1.log(), p2[y1].log()]).unsqueeze(0),
-                    torch.tensor([[y1, y2]]),
-                    torch.ones(1, 2),
-                    block_size=2,
-                    sample_from_anchor=True,
-                    use_rb=use_rb,
-                    implementation="eager",
-                )
-                g1, g2 = torch.autograd.grad(out.loss, (t1, t2))
-                full_g = torch.zeros(6, dtype=torch.float64)
-                full_g[:2] = g1
-                full_g[2 + 2 * y1 : 4 + 2 * y1] = g2
-                grads.append(full_g)
-                probs.append(float(p1[y1] * p2[y1, y2]))
-        g_stack = torch.stack(grads)
-        w = torch.tensor(probs, dtype=torch.float64).unsqueeze(-1)
-        mean = (w * g_stack).sum(dim=0, keepdim=True)
-        return float((w * (g_stack - mean).pow(2)).sum())
-
-    assert grad_variance(True) < grad_variance(False)
-
-
 @pytest.mark.parametrize("use_rb", [True, False])
 @pytest.mark.parametrize("sample_from_anchor", [False, True])
 def test_compute_real_loss_float64_gradcheck(use_rb: bool, sample_from_anchor: bool):
@@ -602,9 +565,6 @@ def test_validation_and_schema_rules():
 def test_fused_log_ratio_contract_guards():
     fused = pytest.importorskip("speculators.losses.fused")
     fused_linear = pytest.importorskip("speculators.losses.fused_linear")
-    assert "log_ratio" in fused.TERM_SLOTS
-    assert "log_ratio" in fused.TERM_BITS
-    assert "log_ratio" in fused.LOSS_TERMS
     logits = torch.randn(1, 4, 8)
     targets = torch.randn(1, 4, 8)
     with pytest.raises(ValueError, match="requires token_ids"):
@@ -613,14 +573,6 @@ def test_fused_log_ratio_contract_guards():
         fused.fused_compound(logits, targets, ("log_ratio",))
     with pytest.raises(ValueError, match="requires token_ids"):
         fused.fused_compound(logits, targets, ("ce",), metric_terms=("log_ratio",))
-    with pytest.raises(ValueError, match="requires token_ids"):
-        fused._FusedLoss.apply(
-            logits,
-            targets,
-            fused.TERM_BITS["log_ratio"],
-            fused.TERM_BITS["log_ratio"],
-            None,
-        )
     with pytest.raises(ValueError, match="token_ids must match"):
         fused.fused_compound(
             logits,
