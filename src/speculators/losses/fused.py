@@ -85,25 +85,21 @@ _LOG2 = tl.constexpr(0.6931471805599453)
 # boundary as a plain int bitmask (bit = 1 << slot) -- Dynamo cannot represent
 # a constexpr object as an autograd.Function argument and would graph-break;
 # the ``TERMS: tl.constexpr`` parameter re-wraps it in the kernel.
-TERM_SLOTS = {"kl_div": 0, "rkl": 1, "jsd": 2, "ce": 3, "tv": 4}
-# Internal slot/bit for per-row log q(y) - log p(y), activated only when
-# ``token_ids`` is passed to ``fused_compound`` (never via ``TERM_SLOTS``).
-_LOG_RATIO_SLOT = len(TERM_SLOTS)
-N_TERMS = len(TERM_SLOTS) + 1
+TERM_SLOTS = {"kl_div": 0, "rkl": 1, "jsd": 2, "ce": 3, "tv": 4, "log_ratio": 5}
+N_TERMS = len(TERM_SLOTS)
 TERM_BITS = {name: 1 << slot for name, slot in TERM_SLOTS.items()}
-_LOG_RATIO_BIT = 1 << _LOG_RATIO_SLOT
 _KL = tl.constexpr(TERM_BITS["kl_div"])
 _RKL = tl.constexpr(TERM_BITS["rkl"])
 _JSD = tl.constexpr(TERM_BITS["jsd"])
 _CE = tl.constexpr(TERM_BITS["ce"])
 _TV = tl.constexpr(TERM_BITS["tv"])
-_LOG_RATIO = tl.constexpr(_LOG_RATIO_BIT)
+_LOG_RATIO = tl.constexpr(TERM_BITS["log_ratio"])
 # Terms whose backward needs the target softmax; CE and log_ratio only need
 # draft softmax + one token index in backward, so targets are released early.
 DIST_MASK = TERM_BITS["kl_div"] | TERM_BITS["rkl"] | TERM_BITS["jsd"] | TERM_BITS["tv"]
 _DIST = tl.constexpr(DIST_MASK)
 # Forward terms that need the target log-sum-exp (DIST_MASK plus log_ratio).
-_TARGET_LSE = tl.constexpr(DIST_MASK | _LOG_RATIO_BIT)
+_TARGET_LSE = tl.constexpr(DIST_MASK | TERM_BITS["log_ratio"])
 
 # stats [N_STATS, n_rows], fp32: [0]/[1] draft row max / sum-exp, [2]/[3]
 # the same for targets (distribution terms only), [4] rkl row loss L, [5] jsd
@@ -665,8 +661,13 @@ class _FusedLoss(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, logits, targets, terms, grad_terms, token_ids):
-        if (terms | grad_terms) & _LOG_RATIO_BIT and token_ids is None:
-            raise ValueError("fused log_ratio requires token_ids.")
+        if (terms | grad_terms) & TERM_BITS["log_ratio"] and token_ids is None:
+            raise ValueError("fused 'log_ratio' term requires token_ids.")
+        if token_ids is not None and token_ids.shape != logits.shape[:-1]:
+            raise ValueError(
+                f"token_ids must match logits.shape[:-1] {tuple(logits.shape[:-1])}, "
+                f"got {tuple(token_ids.shape)}."
+            )
         B, T, V = logits.shape
         logits_flat = logits.contiguous().view(B * T, V)
         targets_flat = targets.contiguous().view(B * T, V)
@@ -698,7 +699,7 @@ class _FusedLoss(torch.autograd.Function):
             logits_flat,
             targets_flat if grad_terms & DIST_MASK else None,
             stats,
-            token_ids_flat if grad_terms & _LOG_RATIO_BIT else None,
+            token_ids_flat if grad_terms & TERM_BITS["log_ratio"] else None,
         )
         ctx.mark_non_differentiable(argmax)
         ctx.grad_terms = grad_terms
@@ -741,15 +742,20 @@ def terms_mask(terms: Sequence[str]) -> int:
 
 
 def fused_terms(
-    logits: torch.Tensor, targets: torch.Tensor, terms: Sequence[str]
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    terms: Sequence[str],
+    *,
+    token_ids: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Per-position primitive losses ``[B, T]`` for each name in ``terms``.
 
     One forward kernel pass computes them all and one backward pass writes a
-    single combined gradient. Names are keys of ``TERM_SLOTS``.
+    single combined gradient. Names are keys of ``TERM_SLOTS`` (``"log_ratio"``
+    requires ``token_ids``).
     """
     mask = terms_mask(terms)
-    losses, _ = _FusedLoss.apply(logits, targets, mask, mask, None)
+    losses, _ = _FusedLoss.apply(logits, targets, mask, mask, token_ids)
     return {term: losses[TERM_SLOTS[term]] for term in terms}
 
 
@@ -795,23 +801,19 @@ def fused_compound(
 
     ``names`` are keys of ``LOSS_TERMS``; the union of their primitive terms
     is differentiated. ``metric_terms`` are primitive terms (keys of
-    ``TERM_SLOTS``) that are computed in the same pass but never
-    differentiated, e.g. TV for an acceptance-rate metric; a metric term that
-    is also a loss term reuses that output. When ``token_ids`` (``[B, T]``
-    vocab indices) is provided, the same pass also computes differentiable
-    per-position ``log q(y) - log p(y)`` in ``FusedOutputs.log_ratio``.
+    ``TERM_SLOTS``; ``"log_ratio"`` requires ``token_ids``) that are computed
+    in the same pass but never differentiated, e.g. TV for an acceptance-rate
+    metric; a metric term that is also a loss term reuses that output. When
+    ``token_ids`` (``[B, T]`` vocab indices) is provided, the same pass also
+    computes differentiable per-position ``log q(y) - log p(y)`` in
+    ``FusedOutputs.log_ratio``.
     """
-    if token_ids is not None and token_ids.shape != logits.shape[:-1]:
-        raise ValueError(
-            f"token_ids must match logits.shape[:-1] {tuple(logits.shape[:-1])}, "
-            f"got {tuple(token_ids.shape)}."
-        )
     loss_terms = sorted(
         {t for name in names for t in LOSS_TERMS[name]}, key=lambda t: TERM_BITS[t]
     )
     grad_mask = terms_mask(loss_terms)
     if token_ids is not None:
-        grad_mask |= _LOG_RATIO_BIT
+        grad_mask |= TERM_BITS["log_ratio"]
     losses, argmax = _FusedLoss.apply(
         logits,
         targets,
@@ -825,7 +827,7 @@ def fused_compound(
         metrics={t: losses[TERM_SLOTS[t]].detach() for t in metric_terms},
         pred_ids=argmax[0],
         target_ids=argmax[1],
-        log_ratio=losses[_LOG_RATIO_SLOT] if token_ids is not None else None,
+        log_ratio=losses[TERM_SLOTS["log_ratio"]] if token_ids is not None else None,
     )
 
 

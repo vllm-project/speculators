@@ -513,6 +513,8 @@ def fused_linear_compound(
         raise ValueError(f"grad_mode must be one of {GRAD_MODES}, got {grad_mode!r}")
     if chunk_rows is not None and chunk_rows < 1:
         raise ValueError(f"chunk_rows must be positive, got {chunk_rows}")
+    if "log_ratio" in metric_terms:
+        raise ValueError("fused_linear does not support the 'log_ratio' term.")
     flat_hidden, weight, flat_targets, target_weight = _prepare_inputs(
         hidden, weight, targets, target_weight
     )
