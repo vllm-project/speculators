@@ -327,11 +327,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "fused" if fused_linear else implementation,
             real_rb=kwargs.get("real_rb", True),
         )
-        if fused_linear and "real" in loss_config:
-            raise ValueError(
-                "Loss 'real' does not support loss_implementation='fused_linear'; "
-                "use 'fused' or 'eager'."
-            )
         gamma = kwargs.get("dflash_decay_gamma", 4.0)
         max_anchors = kwargs.get("max_anchors", 512)
         per_position_loss_weight = kwargs.get(
@@ -556,17 +551,11 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         **backbone_kwargs,
     ):
         has_real = loss_config is not None and "real" in loss_config
-        if has_real:
-            if fused_linear:
-                raise ValueError(
-                    "Loss 'real' does not support loss_implementation='fused_linear'; "
-                    "use 'fused' or 'eager'."
-                )
-            if self.use_draft_vocab:
-                raise ValueError(
-                    "Loss 'real' requires the full verifier vocabulary; reduced draft "
-                    "vocabularies are not supported."
-                )
+        if has_real and self.use_draft_vocab:
+            raise ValueError(
+                "Loss 'real' requires the full verifier vocabulary; reduced draft "
+                "vocabularies are not supported."
+            )
         inputs, layout = self.prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
         )
