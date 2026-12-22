@@ -1,5 +1,7 @@
 """Unit tests for conversation preprocessing (server render requests)."""
 
+import logging
+
 import pytest
 
 from speculators.data_generation import preprocessing
@@ -74,9 +76,7 @@ def test_server_render_replays_template_kwargs(monkeypatch):
 
 def test_malformed_sampling_params_shape_warns_once(caplog, monkeypatch):
     """A malformed metadata shape warns once and degrades to defaults."""
-    import logging
-
-    preprocessing._render_params_warned = False
+    preprocessing._render_params_warned.clear()
     with caplog.at_level(logging.WARNING, logger="speculators"):
         for _ in range(3):
             result, calls = _run(
@@ -96,9 +96,7 @@ def test_malformed_sampling_params_shape_warns_once(caplog, monkeypatch):
 @pytest.mark.parametrize("metadata", [{}, {"id": 1}, {"sampling_params": None}])
 def test_missing_sampling_params_does_not_warn(caplog, monkeypatch, metadata):
     """metadata without sampling_params renders silently like absent metadata."""
-    import logging
-
-    preprocessing._render_params_warned = False
+    preprocessing._render_params_warned.clear()
     with caplog.at_level(logging.WARNING, logger="speculators"):
         result, calls = _run(
             monkeypatch,

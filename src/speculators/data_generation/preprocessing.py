@@ -516,14 +516,13 @@ def _passthrough_pretokenized(
     return results
 
 
-_render_params_warned = False
+_render_params_warned: set[str] = set()
 
 
 def _warn_render_param(detail: str) -> None:
     """Warn once for malformed metadata; later rows stay quiet."""
-    global _render_params_warned
-    if not _render_params_warned:
-        _render_params_warned = True
+    if detail not in _render_params_warned:
+        _render_params_warned.add(detail)
         log.warning(f"{detail}; rendering with the template default")
 
 
