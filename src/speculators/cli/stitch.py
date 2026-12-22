@@ -289,7 +289,9 @@ def stitch(
             f"  Skipped [yellow]{frozen_count}[/] frozen key(s) (embed_tokens, lm_head)"
         )
 
-    weights = _unfuse_moe_experts(weights)
+    # Qwen4's native checkpoint already stores packed gate_up/down experts.
+    if "mtp_layers.0.fc_hidden.weight" not in weights:
+        weights = _unfuse_moe_experts(weights)
     native_weights = {_remap_key(k): v for k, v in weights.items()}
     console.print(f"  Remapped [cyan]{len(native_weights)}[/] keys to native format")
 

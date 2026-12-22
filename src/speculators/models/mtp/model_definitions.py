@@ -22,6 +22,7 @@ from speculators.models import base_components
 __all__ = ["MTPLayerMixin", "mtp_model_classes", "resolve_model_type"]
 
 _MIN_TRANSFORMERS_VERSION: dict[str, str] = {
+    "qwen4_moe_text": "5.26.0",
     "qwen3_next": "4.57.0",
     "qwen3_5_text": "5.2.0",
     "qwen3_5_moe_text": "5.2.0",
@@ -155,6 +156,24 @@ mtp_model_classes: dict[str, base_components.ModelComponents] = {
     ),
 }
 
+
+try:
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+        Qwen4MoeTextDecoderLayer,
+        Qwen4MoeTextRMSNorm,
+        Qwen4MoeTextRotaryEmbedding,
+    )
+except ImportError:
+    pass
+else:
+    from .qwen4 import Qwen4MTPLayer
+
+    mtp_model_classes["qwen4_moe_text"] = base_components.ModelComponents(
+        Qwen4MTPLayer,
+        Qwen4MoeTextDecoderLayer,
+        Qwen4MoeTextRMSNorm,
+        Qwen4MoeTextRotaryEmbedding,
+    )
 
 if "qwen3_next" in base_components.model_classes:
     from transformers.models.qwen3_next.modeling_qwen3_next import (

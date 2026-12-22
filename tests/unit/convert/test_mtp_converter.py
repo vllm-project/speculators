@@ -15,6 +15,13 @@ class TestRemapKey:
     @pytest.mark.parametrize(
         ("input_key", "expected"),
         [
+            # Qwen4 remaps
+            ("mtp.fc_embedding.weight", "mtp_layers.0.fc_embedding.weight"),
+            ("mtp.fc_hidden.weight", "mtp_layers.0.fc_hidden.weight"),
+            (
+                "mtp.hyper_connection_mixer.hc_norm.weight",
+                "mtp_layers.0.hyper_connection_mixer.hc_norm.weight",
+            ),
             # Exact remaps
             ("mtp.fc.weight", "mtp_layers.0.input_proj.weight"),
             ("mtp.norm.weight", "mtp_layers.0.final_layernorm.weight"),
@@ -35,6 +42,9 @@ class TestRemapKey:
             ("some.random.key", "some.random.key"),
         ],
         ids=[
+            "qwen4_fc_embedding",
+            "qwen4_fc_hidden",
+            "qwen4_mixer",
             "exact_fc",
             "exact_norm",
             "prefix_hidden_layernorm",

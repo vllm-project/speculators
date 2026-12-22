@@ -769,7 +769,11 @@ def main(cfg: TrainConfig):  # noqa: C901
         maybe_destroy_distributed()
         return
 
-    hidden_size = draft_model.config.transformer_layer_config.hidden_size
+    layer_config = draft_model.config.transformer_layer_config
+    hidden_size = layer_config.hidden_size
+    if args.speculator_type == "mtp" and layer_config.model_type == "qwen4_moe_text":
+        # Empty batches must match the flattened pre-mixer streams on other ranks.
+        hidden_size *= layer_config.hc_count
 
     # Setup dataloaders
     preprocess_fns = {

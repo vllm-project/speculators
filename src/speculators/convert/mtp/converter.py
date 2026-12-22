@@ -33,6 +33,8 @@ __all__ = ["MTPConverter"]
 _MTP_PREFIX = "mtp."
 
 MTP_EXACT_REMAP: dict[str, str] = {
+    "mtp.fc_embedding.weight": "mtp_layers.0.fc_embedding.weight",
+    "mtp.fc_hidden.weight": "mtp_layers.0.fc_hidden.weight",
     "mtp.fc.weight": "mtp_layers.0.input_proj.weight",
     "mtp.norm.weight": "mtp_layers.0.final_layernorm.weight",
 }
@@ -40,8 +42,15 @@ MTP_EXACT_REMAP: dict[str, str] = {
 MTP_PREFIX_REMAP: list[tuple[str, str]] = [
     ("mtp.pre_fc_norm_hidden.", "mtp_layers.0.hidden_layernorm."),
     ("mtp.pre_fc_norm_embedding.", "mtp_layers.0.token_layernorm."),
+    ("mtp.hyper_connection_mixer.", "mtp_layers.0.hyper_connection_mixer."),
     ("mtp.layers.0.", "mtp_layers.0."),
 ]
+
+_MTP_IGNORED_KEYS = frozenset(
+    {
+        "mtp.hyper_connection_mixer.block_inject_weight.weight",
+    }
+)
 
 _EXPERT_PATTERN = re.compile(
     r"^(.+\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$"
@@ -188,7 +197,11 @@ class MTPConverter:
     def _extract_weights(
         self, checkpoint_dir: Path, all_keys: list[str]
     ) -> dict[str, torch.Tensor]:
-        needed = {k for k in all_keys if k.startswith(_MTP_PREFIX)}
+        needed = {
+            k
+            for k in all_keys
+            if k.startswith(_MTP_PREFIX) and k not in _MTP_IGNORED_KEYS
+        }
 
         index_path = checkpoint_dir / "model.safetensors.index.json"
         if index_path.exists():
