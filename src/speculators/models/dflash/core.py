@@ -645,7 +645,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             layout.sample_from_anchor,
         )
         real_metrics: dict[str, torch.Tensor] = {}
-        bound_config = {
+        bound_config: LossConfig = {
             **loss_config,
             "real": (
                 real_fn.bind(
