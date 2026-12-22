@@ -170,10 +170,28 @@ class BaseCheckpointer:
             shutil.copy2(src, self.path / str(epoch) / self.TRAIN_COMMAND_FILENAME)
 
     @_rank0_only
-    def save_val_metrics(self, epoch: int, val_metrics: dict[str, float]):
+    def save_val_metrics(
+        self, epoch: int, val_metrics: dict[str, float], best_metric: str = "loss"
+    ):
         path = self.val_metrics_path(epoch)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(val_metrics))
+        path.write_text(json.dumps({**val_metrics, "best_metric": best_metric}))
+
+    def load_best_metric_name(self) -> str | None:
+        """Return the --best-metric that crowned `checkpoint_best`, if any.
+
+        Files written before the name was stored were always selected by loss.
+        """
+        best_epoch = self.read_best_epoch()
+        if best_epoch is None:
+            return None
+        p = self.val_metrics_path(best_epoch)
+        if not p.exists():
+            return None
+        try:
+            return str(json.loads(p.read_text()).get("best_metric", "loss"))
+        except (json.JSONDecodeError, AttributeError):
+            return None
 
     def load_best_val_loss(self, key: str = "loss_epoch") -> float | None:
         """Return metric ``key`` from the val_metrics.json of `checkpoint_best`."""

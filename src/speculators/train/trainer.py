@@ -452,6 +452,18 @@ class Trainer:
         self.best_val_loss = float("-inf") if higher_is_better else float("inf")
 
         if self.resume_from_checkpoint and self.checkpointer.previous_epoch != -1:
+            stored = self.checkpointer.load_best_metric_name()
+            if stored is not None and stored != self.config.best_metric:
+                # The old best epoch was chosen by another metric, so its value
+                # is not the best of the new one; --save-best could then delete
+                # a better earlier checkpoint.
+                raise ValueError(
+                    f"checkpoint_best in {self.checkpointer.path} was selected by "
+                    f"--best-metric {stored}, but this run uses --best-metric "
+                    f"{self.config.best_metric}. Resume with --best-metric {stored}, "
+                    "or use a new --save-path to select by "
+                    f"{self.config.best_metric}."
+                )
             saved = self.checkpointer.load_best_val_loss(key)
             if saved is not None:
                 self.best_val_loss = saved
@@ -1021,7 +1033,7 @@ class Trainer:
             return
 
         self.best_val_loss = value
-        self.checkpointer.save_val_metrics(epoch, val_metrics)
+        self.checkpointer.save_val_metrics(epoch, val_metrics, self.config.best_metric)
         self.checkpointer.update_best_symlink(epoch)
         root_logger.info(f"Updated checkpoint_best -> {epoch} ({key}={value:.6f})")
         if self.config.save_best:

@@ -387,7 +387,7 @@ def test_best_metric_missing_from_validation_raises(
 def test_best_metric_restored_on_resume(tmp_path: Path):
     (tmp_path / "2").mkdir()
     cp = SingleGPUCheckpointer(str(tmp_path))
-    cp.save_val_metrics(2, {"loss_epoch": 0.6, "eal_epoch": 3.1})
+    cp.save_val_metrics(2, {"loss_epoch": 0.6, "eal_epoch": 3.1}, best_metric="eal")
     cp.update_best_symlink(2)
     assert cp.load_best_val_loss("eal_epoch") == pytest.approx(3.1)
 
@@ -400,3 +400,20 @@ def test_best_metric_restored_on_resume(tmp_path: Path):
     # A later epoch with lower loss but lower eal must not replace it.
     trainer.maybe_update_best(3, {"loss_epoch": 0.4, "eal_epoch": 3.0})
     assert cp.read_best_epoch() == 2
+
+
+def test_resume_with_changed_best_metric_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    # Epoch 0 is crowned by loss; resuming with --best-metric eal must not
+    # treat its eal as the best and later delete a better kept epoch.
+    _run_best_metric_epochs(monkeypatch, tmp_path, "loss", _LOSS_AND_EAL[:1])
+    before = sorted(d.name for d in tmp_path.iterdir())
+
+    trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=1, save_best=True)
+    trainer.config = trainer.config._replace(best_metric="eal")
+    trainer.resume_from_checkpoint = True
+    with pytest.raises(ValueError, match="--best-metric loss.*--best-metric eal"):
+        trainer.setup_trainer()
+    assert sorted(d.name for d in tmp_path.iterdir()) == before
+    assert trainer.checkpointer.read_best_epoch() == 0

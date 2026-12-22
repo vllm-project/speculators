@@ -263,7 +263,7 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 
 - **`--save-best`** (flag) Save a symbolic link to the checkpoint with the lowest validation loss.
 
-- **`--best-metric`** (str, default: `"loss"`) Validation metric that picks `checkpoint_best`. Options: `loss` (lowest `loss_epoch`), `eal` (highest `eal_epoch`, the greedy expected accepted length), `accept_len` (highest `accept_len_epoch`, the accepted length implied by the analytical acceptance rate). Both lengths are teacher-forced estimates from the validation pass, not measured serving acceptance. `eal` is reported by DFlash, DFlash2, DSpark, XPress and LiliCorr; `accept_len` only by DSpark. Other speculator types raise an error at the first validation.
+- **`--best-metric`** (str, default: `"loss"`) Validation metric that picks `checkpoint_best`. Options: `loss` (lowest `loss_epoch`), `eal` (highest `eal_epoch`, the greedy expected accepted length), `accept_len` (highest `accept_len_epoch`, the accepted length implied by the analytical acceptance rate). Both lengths are teacher-forced estimates from the validation pass, not measured serving acceptance. `eal` is reported by DFlash, DFlash2, DSpark, XPress and LiliCorr; `accept_len` only by DSpark. Other speculator types raise an error at the first validation. Resuming with a different `--best-metric` than the run that wrote `checkpoint_best` raises an error.
 
 ### Learning Rate Scheduler Arguments
 
