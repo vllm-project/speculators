@@ -316,35 +316,6 @@ class SpeculatorsDataset(Dataset):
         self.hidden_states.close()
 
 
-# Optional rotating buffers for large packed batches.
-# MOONCAKE_PACK_POOL=1 enables reuse for large CPU keys (>256MB) to reduce
-# repeated torch.zeros allocations and fragmentation during collation.
-# MOONCAKE_PACK_POOL_SLOTS controls the number of rotating slots (default: 3)
-# to cover the current batch plus limited in-flight prefetch depth.
-_PACK_POOL: dict[tuple, list[torch.Tensor]] = {}
-_PACK_POOL_CURSOR: dict[tuple, int] = {}
-
-
-def _pooled_packed_buffer(key: str, ref: torch.Tensor, max_len: int) -> torch.Tensor:
-    """Return a rotating preallocated packed buffer shaped like ref's target."""
-    nbytes = max_len * ref.shape[1:].numel() * ref.element_size()
-    if nbytes < 256 * 1024 * 1024:
-        return torch.zeros((max_len, *ref.shape[1:]), dtype=ref.dtype, device=ref.device)
-    slot_key = (key, str(ref.dtype), tuple(ref.shape[1:]), max_len, ref.device)
-    n_slots = int(os.environ.get("MOONCAKE_PACK_POOL_SLOTS", "3"))
-    slots = _PACK_POOL.setdefault(slot_key, [])
-    cur = _PACK_POOL_CURSOR.get(slot_key, 0)
-    _PACK_POOL_CURSOR[slot_key] = cur + 1
-    idx = cur % n_slots
-    while len(slots) <= idx:
-        slots.append(None)
-    if slots[idx] is None:
-        slots[idx] = torch.zeros(
-            (max_len, *ref.shape[1:]), dtype=ref.dtype, device=ref.device
-        )
-    buf = slots[idx]
-    buf.zero_()
-    return buf
 
 
 def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> BatchType:
@@ -358,23 +329,10 @@ def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> Ba
         # One copy per sample: preallocated buffer, hidden states cast during write.
         first = batch[0][key]
         buffer_dtype = dtype if "hidden_states" in key else first.dtype
-        # Direct H2D path: keep NPU tensors on their device. CPU tensors can
-        # optionally reuse rotating packed buffers to avoid repeated large
-        # allocations when MOONCAKE_PACK_POOL=1.
-        if (
-            os.environ.get("MOONCAKE_PACK_POOL", "0") == "1"
-            and first.dim() > 1
-            and first.device.type == "cpu"
-            and max_len * first.shape[1:].numel() * buffer_dtype.itemsize
-            >= 256 * 1024 * 1024
-        ):
-            out = _pooled_packed_buffer(
-                key, first.to(dtype=buffer_dtype), max_len
-            )
-        else:
-            out = torch.zeros(
-                (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
-            )
+        # Direct H2D path: keep NPU tensors on their device.
+        out = torch.zeros(
+            (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
+        )
         offset = 0
         for sample in batch:
             tensor = sample[key]

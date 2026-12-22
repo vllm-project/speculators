@@ -742,6 +742,9 @@ class Trainer:
                 self._optimizers_zero_grad()
             timer.mark("fetch_start")
             batch = next(batches)
+            from speculators.train.data import batch_from_ipc
+
+            batch = batch_from_ipc(batch)
             will_stop = (
                 is_boundary
                 and self.config.max_steps is not None
