@@ -1,6 +1,6 @@
 # Train a Speculator
 
-This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **LiLiCorr**, and **MTP**, in both online and offline training modes.
+This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **DSpine**, **LiLiCorr**, and **MTP**, in both online and offline training modes.
 
 > ⚠️ **Warning: P-EAGLE is deprecated**
 >
@@ -12,7 +12,7 @@ Pick an algorithm and a training mode below; the rest of the walkthrough is the 
 
 ### 1. Pick an algorithm
 
-All are lossless: they produce output from the same distribution as the target model. See the [Decision Guide](../algorithms/decision_guide.md) if you're unsure.
+All are lossless when paired with their corresponding lossless verification runtime. See the [Decision Guide](../algorithms/decision_guide.md) if you're unsure.
 
 /// tab | Eagle-3
 
@@ -47,6 +47,12 @@ DFlash plus a Markov logit-bias head and a per-position confidence head. ([detai
 /// tab | LiLiCorr
 
 DFlash plus a candidate-lattice reranker that rescores per-slot top-k candidates jointly. ([details](../algorithms/lilicorr.md))
+
+///
+
+/// tab | DSpine
+
+DFlash plus causal adjacent injection throughout the backbone and transition-cached decoding. Use the [DSpine paper recipe](../algorithms/dspine.md) for its additional training flags. ([details](../algorithms/dspine.md))
 
 ///
 
@@ -408,6 +414,28 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
 
 ///
 
+/// tab | DSpine
+
+For the paper-specific configuration, see the [DSpine paper recipe](../algorithms/dspine.md). This example uses the library defaults and the full verifier vocabulary.
+
+```bash
+# in speculators venv
+CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
+  -m speculators.train \
+  --verifier-name-or-path Qwen/Qwen3-8B \
+  --data-path ./output \
+  --save-path ./output/checkpoints \
+  --epochs 5 \
+  --total-seq-len 8192 \
+  --speculator-type dspine \
+  --num-layers 5 \
+  --lr 3e-4 \
+  --vllm-endpoint http://localhost:8000/v1 \
+  --on-missing generate
+```
+
+///
+
 /// tab | LiLiCorr
 
 ```bash
@@ -574,6 +602,28 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
 
 ///
 
+/// tab | DSpine
+
+For the paper-specific configuration, see the [DSpine paper recipe](../algorithms/dspine.md). This example uses the library defaults and the full verifier vocabulary.
+
+```bash
+# in speculators venv
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
+  -m speculators.train \
+  --verifier-name-or-path Qwen/Qwen3-8B \
+  --data-path ./output \
+  --save-path ./output/checkpoints \
+  --epochs 5 \
+  --total-seq-len 8192 \
+  --speculator-type dspine \
+  --num-layers 5 \
+  --lr 3e-4 \
+  --hidden-states-path ./output/hidden_states \
+  --on-missing raise
+```
+
+///
+
 /// tab | LiLiCorr
 
 ```bash
@@ -655,8 +705,6 @@ checkpoints/
 ├── 4/                          # Epoch 4 (final)
 └── checkpoint_best -> 4/       # Symlink to lowest val loss checkpoint
 ```
-
-Each checkpoint is a complete, self-contained speculator model ready for deployment in vLLM. The checkpoints also contain optimizer and learning rate scheduler states for resume training.
 
 ## Step 6: Test Your Model
 
