@@ -1,7 +1,6 @@
 """Training loss implementations and shared utilities."""
 
 from speculators.losses.real import (
-    RealLossFn,
     RealLossOutput,
     compute_real_loss,
     real_loss,
@@ -28,7 +27,6 @@ from speculators.losses.utils import (
 __all__ = [
     "CompoundLossOutput",
     "LossConfig",
-    "RealLossFn",
     "RealLossOutput",
     "ce_loss",
     "compound_loss",

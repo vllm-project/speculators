@@ -6,8 +6,8 @@ from torch import nn
 from torch.nn.attention.flex_attention import create_block_mask, create_mask
 from transformers import PretrainedConfig
 
-from speculators.losses import LossConfig, RealLossFn, resolve_loss_config
-from speculators.losses.real import align_block_targets_for_real
+from speculators.losses import LossConfig, resolve_loss_config
+from speculators.losses.real import RealLossFn, align_block_targets_for_real
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
 from speculators.models.components import BackboneInputs, BackboneOutput, BlockLayout

@@ -9,7 +9,6 @@ from transformers import Qwen3Config
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.losses import (
-    RealLossFn,
     compound_loss,
     compound_loss_from_hidden,
     compute_real_loss,
@@ -19,7 +18,7 @@ from speculators.losses import (
 )
 from speculators.losses.eager import ce_loss as eager_ce_loss
 from speculators.losses.eager import tv_loss as eager_tv_loss
-from speculators.losses.real import align_block_targets_for_real
+from speculators.losses.real import RealLossFn, align_block_targets_for_real
 from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
 from speculators.models.dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
