@@ -1,6 +1,7 @@
 import contextlib
 import json
 import logging
+import os
 import time
 import warnings
 from collections.abc import Callable
@@ -349,6 +350,15 @@ class Trainer:
     def _training_state_path(self, epoch: int) -> Path:
         return self.checkpointer.path / str(epoch) / "training_state.json"
 
+    def _loader_state_path(self, epoch: int) -> Path:
+        # Streaming loader state (consumed-record bitmap) is per-rank, so each
+        # rank snapshots its own file next to the rank-0 training state.
+        return (
+            self.checkpointer.path
+            / str(epoch)
+            / f"loader_state_rank{self.rank}.json"
+        )
+
     def _save_training_state(self, epoch: int, local_step: int) -> None:
         if not self.is_distributed or dist.get_rank() == 0:
             state = {
@@ -358,8 +368,31 @@ class Trainer:
                 "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
             }
             p = self._training_state_path(epoch)
-            p.parent.mkdir(parents=True, exist_ok=True)
+            # CephFS metadata hang guard (2026-11-20): mkdir() on an existing
+            # directory can hang in D state; exist_ok=True still issues the
+            # mkdir syscall (EEXIST path) and can hang too. is_dir() uses stat()
+            # and stays responsive.
+            if not p.parent.is_dir():
+                p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(state))
+        loader_state = getattr(self.train_loader, "state_dict", None)
+        if callable(loader_state):
+            p = self._loader_state_path(epoch)
+            if not p.parent.is_dir():
+                p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(loader_state()))
+
+    def _load_loader_state(self) -> dict:
+        epoch = self.checkpointer.previous_epoch
+        p = self._loader_state_path(epoch)
+        if p.exists():
+            try:
+                return json.loads(p.read_text())
+            except json.JSONDecodeError as e:
+                root_logger.warning(f"Failed to decode loader state {p}: {e}")
+            except (FileNotFoundError, PermissionError, OSError) as e:
+                root_logger.warning(f"Failed to read loader state {p}: {e}")
+        return {}
 
     def _load_training_state(self) -> dict:
         epoch = self.checkpointer.previous_epoch
@@ -414,6 +447,22 @@ class Trainer:
                     root_logger.info(
                         f"Resuming training on epoch {self.current_epoch}."
                     )
+                # Streaming loader resume: restore the per-rank consumed-record
+                # bitmap (no-op for torch loaders, which have no state_dict).
+                # A mid-epoch bitmap prunes already-trained records; an
+                # end-of-epoch one is cleared by the next set_epoch anyway.
+                load_loader_state = getattr(
+                    self.train_loader, "load_state_dict", None
+                )
+                if callable(load_loader_state):
+                    loader_state = self._load_loader_state()
+                    if loader_state:
+                        load_loader_state(loader_state)
+                        root_logger.info(
+                            "Restored streaming loader state: "
+                            f"{len(loader_state.get('consumed', ()))} records "
+                            "marked consumed."
+                        )
             else:
                 root_logger.warning(
                     "`resume_from_checkpoint` is False, starting "
@@ -492,6 +541,27 @@ class Trainer:
                 )
             self.model.gradient_checkpointing_enable()
             root_logger.info("Gradient checkpointing enabled")
+            # TRAIN_UNCHECKPOINTED_LAYERS="1,2": selective checkpointing --
+            # run the listed layer indices WITHOUT checkpointing. The draft
+            # layers' KV projections run over the full packed sequence
+            # (~17.6 TFLOPs/layer at 131072), which is what checkpointing
+            # recomputes; unchecking k of n layers saves ~k/n of the 25%
+            # recompute overhead at the cost of ~4-6G HBM per unchecked layer
+            # (full-length K/V activations stay resident). 2026-11-18.
+            _unc = os.environ.get("TRAIN_UNCHECKPOINTED_LAYERS", "")
+            if _unc.strip():
+                idxs = {int(i) for i in _unc.split(",") if i.strip()}
+                n = 0
+                for _name, _mod in self.model.named_modules():
+                    if getattr(_mod, "gradient_checkpointing", False):
+                        if n in idxs:
+                            _mod.gradient_checkpointing = False
+                        n += 1
+                root_logger.info(
+                    "Selective checkpointing: %d/%d checkpointed modules "
+                    "run unchecked (indices %s)",
+                    len(idxs), n, sorted(idxs),
+                )
 
         load_checkpoint = (
             self.resume_from_checkpoint and self.checkpointer.previous_epoch != -1
@@ -543,6 +613,15 @@ class Trainer:
 
     def _setup_model_ddp(self, load_checkpoint: bool):
         self.model.to(self.local_rank)  # type: ignore[arg-type]
+        # TRAIN_BF16_MASTERS=1: cast params to bf16 like the FSDP path does
+        # (param_dtype=hidden_states_dtype). DDP otherwise keeps fp32 master
+        # weights: weights 4.7G + fp32 grads 4.7G + fp32 adamw states 9.5G =
+        # 18.9G fixed HBM vs 9.5G in bf16 -- the difference that OOMs the
+        # PACK_SEQ_LENGTH=262144 (batch=2 packing) backward by <1G (2026-11-18
+        # smoke: 50.13G allocated + 10.36G request > 61.28G pool). Compute is
+        # already bf16 via autocast, so only optimizer precision changes.
+        if os.environ.get("TRAIN_BF16_MASTERS", "0") == "1":
+            self.model.to(torch.bfloat16)
 
         if load_checkpoint:
             if dist.get_rank() == 0:
@@ -559,7 +638,37 @@ class Trainer:
             # Nothing to reduce: DDP would only add gradient-sized buckets.
             return
         # DDP constructor broadcasts rank 0's params to all ranks
-        self.model = DistributedDataParallel(self.model)  # type: ignore[assignment]
+        # Cross-node DDP tuning (2026-11-18 two-node investigation: bwd:fwd
+        # ratio 12:1; cross-node allreduce over TCP costs ~100s/step while the
+        # model forward takes only 5-17s):
+        #   DDP_BUCKET_CAP_MB             bucket cap (default 25MB); on
+        #                                 high-latency TCP links a larger
+        #                                 bucket cuts round trips; 200 is
+        #                                 recommended for the observed
+        #                                 bottleneck
+        #   DDP_GRADIENT_AS_BUCKET_VIEW=1  write gradients directly into bucket
+        #                                 views, avoiding one copy
+        #   DDP_STATIC_GRAPH=1            enable when graph shapes are constant
+        #                                 (this task fixes [1,131072] + 512
+        #                                 anchors every step), allowing more
+        #                                 aggressive DDP reuse
+        ddp_kwargs: dict = {}
+        if os.environ.get("DDP_BUCKET_CAP_MB"):
+            ddp_kwargs["bucket_cap_mb"] = int(os.environ["DDP_BUCKET_CAP_MB"])
+        if os.environ.get("DDP_GRADIENT_AS_BUCKET_VIEW", "0") == "1":
+            ddp_kwargs["gradient_as_bucket_view"] = True
+        if os.environ.get("DDP_STATIC_GRAPH", "0") == "1":
+            ddp_kwargs["static_graph"] = True
+        # CP (context parallel, anchor split): install CP-aware chunked
+        # forward BEFORE the DDP wrap — DDP dispatches through module.forward
+        # -> patched _forward_chunked. Inert unless CP_SIZE>1.
+        if os.environ.get("CP_SIZE", "1") != "1":
+            from speculators.train.cp import install_cp
+            install_cp(self.model)
+            root_logger.info("CP installed: size=%s", os.environ["CP_SIZE"])
+        self.model = DistributedDataParallel(  # type: ignore[assignment]
+            self.model, **ddp_kwargs
+        )
 
     def setup_optimizer(self):
         # Setup optimizer(s). The "muon" option returns two optimizers (Muon for the
@@ -684,6 +793,16 @@ class Trainer:
                 f"(no vLLM calls for skipped batches). "
                 f"epoch={epoch}, global_step={self.global_step}."
             )
+        elif skip_steps > 0 and hasattr(self.train_loader, "load_state_dict"):
+            # Streaming loader: the restored consumed-record bitmap already
+            # prunes trained records, so there is nothing to step-replay; the
+            # remaining batches are exactly the untrained ones.
+            root_logger.info(
+                "Streaming loader resume: consumed-record bitmap already "
+                "skips trained records; not replaying steps."
+            )
+            skip_steps = 0
+            batches_to_discard = 0
         elif skip_steps > 0:
             root_logger.warning(
                 "Sampler lacks fast-skip API; resume will replay "
@@ -713,6 +832,14 @@ class Trainer:
         opt_steps_per_epoch = _optimizer_steps_per_epoch(num_steps, accum)
         # Sub-epoch checkpoint cadence is measured in optimizer steps so it aligns
         # with accumulation-window boundaries (microbatch counts would rarely match).
+        # TRAIN_PREFETCH=1: fetch the next batch (vLLM generation + mooncake
+        # get + IPC decode, pure host work) on a background thread while the
+        # main thread computes on the current batch. Hides the ~90s/step
+        # gen+fetch serial phase behind fwd+bwd (2026-11-18 PHASE analysis).
+        if os.environ.get("TRAIN_PREFETCH", "0") == "1":
+            from speculators.train.dataloader import ThreadedPrefetchLoader
+
+            train_loader = ThreadedPrefetchLoader(train_loader)
         step_interval = (
             max(1, round(opt_steps_per_epoch * self.config.checkpoint_freq))
             if self.config.checkpoint_freq < 1
@@ -760,8 +887,13 @@ class Trainer:
                 ),
             )
             timer.mark("pre_h2d")
+            # TRAIN_H2D_BLOCKING=1: synchronous H2D. torch_npu's async copy path
+            # appears to keep the pageable source tensor alive at C level long
+            # after the step (2026-11-17 leak: 8G/rank/step, no Python
+            # referrers, 954G/1005G host RAM by step 3 of the 3node-128k run).
+            h2d_non_blocking = os.environ.get("TRAIN_H2D_BLOCKING", "") != "1"
             gpu_batch = {
-                k: v.to(self.local_rank, non_blocking=True)
+                k: v.to(self.local_rank, non_blocking=h2d_non_blocking)
                 if isinstance(v, torch.Tensor)
                 else v
                 for k, v in batch.items()
@@ -837,6 +969,10 @@ class Trainer:
                     extra={"step": self.global_step},
                 )
             self.global_step += 1
+            # Track the last COMPLETED step position so an interrupt-time
+            # checkpoint (see maybe_save_checkpoint) carries a resume state.
+            self._current_epoch = epoch
+            self._current_local_step = local_step
             if step_callback is not None:
                 step_callback()
 
@@ -871,6 +1007,13 @@ class Trainer:
         # move for an unchanged model and checkpoint_best would compare epochs on
         # different batches.
         val_loader = self.val_loader
+        # TRAIN_PREFETCH=1: same host-side overlap for validation -- the val
+        # split of the 45G dataset (~595M tokens) serializes ~10h of
+        # generation behind otherwise idle compute otherwise (2026-11-18).
+        if os.environ.get("TRAIN_PREFETCH", "0") == "1":
+            from speculators.train.dataloader import ThreadedPrefetchLoader
+
+            val_loader = ThreadedPrefetchLoader(val_loader)
         if self.rank == 0:
             val_loader = tqdm(val_loader, desc=f"Epoch {epoch}")  # type: ignore[assignment]
 
@@ -947,6 +1090,27 @@ class Trainer:
                     if old.is_symlink():
                         old.unlink()
                 link_name.symlink_to(target)
+        elif (
+            epoch == "interrupted"
+            and getattr(self, "_current_epoch", None) is not None
+        ):
+            # Mid-epoch interrupt: persist the resume position alongside the
+            # weights so the interrupted dir can be renamed to an epoch number
+            # (e.g. `mv interrupted 0`) and resumed exactly where it stopped.
+            state = {
+                "epoch": self._current_epoch,
+                "local_step": self._current_local_step,
+                "global_step": self.global_step,
+                "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
+            }
+            p = self.checkpointer.path / "interrupted" / "training_state.json"
+            if not p.parent.is_dir():  # CephFS mkdir hang guard (2026-11-20)
+                p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(state))
+            loader_state = getattr(self.train_loader, "state_dict", None)
+            if callable(loader_state):
+                p = self.checkpointer.path / "interrupted" / "loader_state.json"
+                p.write_text(json.dumps(loader_state()))
         root_logger.info(f"Checkpoint saved to {self.checkpointer.path / str(epoch)}")
 
     def maybe_update_best(self, epoch: int, val_metrics: dict | None):
