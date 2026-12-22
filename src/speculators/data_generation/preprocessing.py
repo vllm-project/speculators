@@ -476,7 +476,12 @@ def _passthrough_pretokenized(
     results: dict[str, list] = {"input_ids": [], "loss_mask": [], "seq_len": []}
     num_unsupervised = 0
     num_maybe_truncated = 0
-    for ids, mask in zip(examples["input_ids"], examples["loss_mask"], strict=True):
+    messages = examples.get("messages")
+    if messages is not None:
+        results["messages"] = []
+        results["is_multimodal"] = []
+    pairs = zip(examples["input_ids"], examples["loss_mask"], strict=True)
+    for i, (ids, mask) in enumerate(pairs):
         # A per-row length skew survives strict= column pairing; the collator
         # packs each key independently and would shift the mask silently.
         if len(ids) != len(mask):
@@ -486,6 +491,9 @@ def _passthrough_pretokenized(
             )
         status = _append_row(results, ids, mask, max_length, minimum_valid_tokens)
         num_unsupervised += status == "unsupervised"
+        if status == "kept" and messages is not None:
+            results["messages"].append(messages[i])
+            results["is_multimodal"].append(has_multimodal_content(messages[i] or []))
         # Kept-but-truncated only: a row clipped past its boundary reports as
         # unsupervised above, and would otherwise be counted twice.
         num_maybe_truncated += status == "kept" and len(ids) > max_length
@@ -627,13 +635,14 @@ def build_speculator_training_dataset(
             is already in speculator format.
         minimum_valid_tokens: Minimum supervised tokens for a row to be kept.
     """
-    # Unify the conversation and message column right after dataset loading
-    dataset = _unify_conversation_column(dataset)
-
-    original_cols = dataset.column_names
     # These rows carry their supervision mask, so _preprocess_batch passes them
     # through without rendering or boundary derivation.
-    pretokenized = {"input_ids", "loss_mask"} <= set(original_cols)
+    pretokenized = {"input_ids", "loss_mask"} <= set(dataset.column_names)
+    # Pretokenized messages are already formatted for multimodal hidden-state
+    # extraction. Only raw conversations need column normalization.
+    if not pretokenized:
+        dataset = _unify_conversation_column(dataset)
+    original_cols = dataset.column_names
     # Multimodal rows keep their `messages` so the images survive to hidden-state
     # extraction. Compute once here rather than pickling the heavyweight processor
     # into every map worker just to recheck it.
