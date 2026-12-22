@@ -646,6 +646,21 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
                 tl.store(dz_ptr + DZ_TV * dz_term_stride + offsets, grad, mask=mask)
 
 
+def _validate_token_ids(
+    logits: torch.Tensor,
+    terms: int,
+    grad_terms: int,
+    token_ids: torch.Tensor | None,
+) -> None:
+    if (terms | grad_terms) & TERM_BITS["log_ratio"] and token_ids is None:
+        raise ValueError("fused 'log_ratio' term requires token_ids.")
+    if token_ids is not None and token_ids.shape != logits.shape[:-1]:
+        raise ValueError(
+            f"token_ids must match logits.shape[:-1] {tuple(logits.shape[:-1])}, "
+            f"got {tuple(token_ids.shape)}."
+        )
+
+
 class _FusedLoss(torch.autograd.Function):
     """Shared autograd wrapper over the term bitmasks.
 
@@ -662,13 +677,7 @@ class _FusedLoss(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, logits, targets, terms, grad_terms, token_ids):
-        if (terms | grad_terms) & TERM_BITS["log_ratio"] and token_ids is None:
-            raise ValueError("fused 'log_ratio' term requires token_ids.")
-        if token_ids is not None and token_ids.shape != logits.shape[:-1]:
-            raise ValueError(
-                f"token_ids must match logits.shape[:-1] {tuple(logits.shape[:-1])}, "
-                f"got {tuple(token_ids.shape)}."
-            )
+        _validate_token_ids(logits, terms, grad_terms, token_ids)
         B, T, V = logits.shape
         logits_flat = logits.contiguous().view(B * T, V)
         targets_flat = targets.contiguous().view(B * T, V)
