@@ -321,7 +321,12 @@ def _eager_metrics(
 def _extract_real(
     loss_config: LossConfig,
 ) -> tuple[LossConfig, RealLossFn | None, float]:
-    """Separate and validate an optional ``"real"`` entry from ``loss_config``."""
+    """Separate and validate an optional ``"real"`` entry from ``loss_config``.
+
+    REAL is block-structured and weights slots by prefix survival probabilities
+    rather than ``decay_fn`` (e.g. D-PACE or fixed exponential decay), so it is
+    reduced outside ``_weighted_sum`` while sharing the fused primitive pass.
+    """
     entry = loss_config.get("real")
     if entry is None:
         return loss_config, None, 0.0
