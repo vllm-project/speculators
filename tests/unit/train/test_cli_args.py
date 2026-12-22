@@ -350,3 +350,29 @@ def test_dflash_fused_linear_options(monkeypatch):
     args = _parse(monkeypatch, ["--fused-linear-grad-mode", "recompute"])
     train_kw, _ = DFlashDraftModel.get_trainer_kwargs(**vars(args))
     assert train_kw["fused_linear_grad_mode"] == "recompute"
+
+
+# ---------------------------------------------------------------------------
+# Gradient clipping
+# ---------------------------------------------------------------------------
+
+
+def test_max_grad_norm_default(monkeypatch):
+    args = _parse(monkeypatch, [])
+    assert args.max_grad_norm == 1.0
+
+
+def test_max_grad_norm_explicit(monkeypatch):
+    args = _parse(monkeypatch, ["--max-grad-norm", "0.5"])
+    assert args.max_grad_norm == 0.5
+
+
+def test_max_grad_norm_inf_disables(monkeypatch):
+    args = _parse(monkeypatch, ["--max-grad-norm", "inf"])
+    assert args.max_grad_norm == float("inf")
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_max_grad_norm_rejects_non_positive(monkeypatch, value):
+    with pytest.raises(SystemExit):
+        _parse(monkeypatch, ["--max-grad-norm", value])

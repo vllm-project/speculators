@@ -688,6 +688,7 @@ def build_trainer_config(
         optimizer=optimizer.optimizer,
         optimizer_implementation=optimizer.optimizer_implementation,
         weight_decay=optimizer.weight_decay,
+        max_grad_norm=optimizer.max_grad_norm,
         muon_lr=cast("float", optimizer.muon_lr),  # set to lr by validation
         muon_momentum=optimizer.muon_momentum,
         muon_weight_decay=optimizer.muon_weight_decay,
