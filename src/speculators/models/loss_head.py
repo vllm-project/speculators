@@ -35,11 +35,11 @@ __all__ = [
 
 MODELS = ("dflash", "dspark")
 WEIGHTINGS = ("fixed-exp-decay", "dpace")
-IMPLEMENTATIONS = ("fused", "eager", "fused_linear")
 # Relative noise between the draft and verifier sides in make_inputs.
 DRAFT_NOISE = 0.5
 # Model defaults (models/{dflash,dspark}/config.py).
 SAMPLE_FROM_ANCHOR = {"dflash": False, "dspark": True}
+IMPLEMENTATIONS = ("fused", "eager", "fused_linear")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -124,7 +124,8 @@ def loss_head(cfg: HeadConfig, inputs: HeadInputs) -> tuple[torch.Tensor, dict]:
     """Run the loss head with the model's own ``compute_metrics``.
 
     ``fused`` and ``eager`` project the draft logits with ``lm_head`` first;
-    ``fused_linear`` (DFlash only) never materialises them.
+    ``fused_linear`` (DFlash only) never materialises the draft or target
+    logits: both are projected per chunk from the hidden states.
 
     Eager, without ``torch.autocast`` or ``torch.compile``: inputs are created
     in ``cfg.dtype``, as the trainer precasts the frozen heads. DSpark runs
@@ -135,11 +136,14 @@ def loss_head(cfg: HeadConfig, inputs: HeadInputs) -> tuple[torch.Tensor, dict]:
         cfg.loss, "fused" if fused_linear else cfg.implementation
     )
     n = cfg.num_rows
-    with torch.no_grad():
-        # verifier_lm_head(verifier_norm(h_v[:, idx])); the norm is outside the
-        # head and the rows are already gathered.
-        targets = F.linear(inputs.verifier_hidden, inputs.verifier_weight)
-        targets = targets.unsqueeze(0)
+    if fused_linear:
+        targets = inputs.verifier_hidden.unsqueeze(0)
+    else:
+        with torch.no_grad():
+            # verifier_lm_head(verifier_norm(h_v[:, idx])); the norm is outside
+            # the head and the rows are already gathered.
+            targets = F.linear(inputs.verifier_hidden, inputs.verifier_weight)
+            targets = targets.unsqueeze(0)
     dflash_kwargs: dict[str, Any] = {
         "block_size": cfg.block_size,
         "loss_config": loss_config,
@@ -154,6 +158,7 @@ def loss_head(cfg: HeadConfig, inputs: HeadInputs) -> tuple[torch.Tensor, dict]:
             inputs.weight,
             targets,
             inputs.loss_mask,
+            target_weight=inputs.verifier_weight,
             **dflash_kwargs,
         )
     logits = F.linear(inputs.hidden, inputs.weight)

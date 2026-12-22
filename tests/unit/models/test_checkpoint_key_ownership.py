@@ -39,8 +39,8 @@ def _make_model(model_cls: type, draft_vocab_size: int) -> DFlashDraftModel:
         num_key_value_heads=1,
         head_dim=8,
         vocab_size=VERIFIER_VOCAB,
-        _attn_implementation="eager",  # type: ignore[call-arg]
     )
+    tl_config._attn_implementation = "eager"
     speculators_config = SpeculatorsConfig(
         algorithm="dflash",
         proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],

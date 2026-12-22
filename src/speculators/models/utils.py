@@ -1,9 +1,12 @@
 import logging
 import warnings
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import cache, partial
+from typing import Literal
 
 import torch
+from torch import nn
 from transformers import AutoConfig, PretrainedConfig
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
@@ -34,6 +37,34 @@ GEMMA_STYLE_FINAL_NORM_MODEL_TYPES = frozenset(
         "step3p5",
     )
 )
+
+
+@dataclass(frozen=True)
+class VerifierProperties:
+    final_norm: Literal["rms", "gemma_rms", "identity"] = "rms"
+    aux_hidden_state: str | None = None
+
+
+_DEFAULT = VerifierProperties()
+_GEMMA = VerifierProperties(final_norm="gemma_rms")
+# The final hyper-connection mixer output goes directly to the LM head.
+_QWEN4 = VerifierProperties(final_norm="identity", aux_hidden_state="hc_mix")
+QWEN4_MODEL_TYPES = (
+    "qwen4",
+    "qwen4_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
+)
+_VERIFIER_PROPERTIES = {
+    **dict.fromkeys(GEMMA_STYLE_FINAL_NORM_MODEL_TYPES, _GEMMA),
+    **dict.fromkeys(QWEN4_MODEL_TYPES, _QWEN4),
+}
+
+
+def get_verifier_properties(model_type: str | None) -> VerifierProperties:
+    return _VERIFIER_PROPERTIES.get((model_type or "").lower(), _DEFAULT)
 
 
 @cache
@@ -77,27 +108,21 @@ def _verifier_model_type(name_or_path: str) -> str | None:
     return model_type
 
 
-def uses_gemma_style_final_norm(config) -> bool:
-    """Whether the verifier's final norm applies gain ``1 + w`` (not ``w``)."""
-    verifier = getattr(getattr(config, "speculators_config", None), "verifier", None)
-    name_or_path = getattr(verifier, "name_or_path", None)
-    if not name_or_path:
-        return False
-    model_type = _verifier_model_type(name_or_path)
-    return model_type is not None and model_type in GEMMA_STYLE_FINAL_NORM_MODEL_TYPES
-
-
 def resolve_verifier_norm_class(config) -> type:
-    """The RMSNorm class matching the verifier's final-norm weight convention.
+    """Match the verifier's frozen final norm to its checkpoint convention."""
+    verifier = getattr(getattr(config, "speculators_config", None), "verifier", None)
+    path = getattr(verifier, "name_or_path", None)
+    model_type = _verifier_model_type(path) if path else None
+    return {
+        "rms": Qwen3RMSNorm,
+        "gemma_rms": Gemma3RMSNorm,
+        "identity": nn.Identity,
+    }[get_verifier_properties(model_type).final_norm]
 
-    The frozen ``verifier_norm`` must apply the same gain convention the
-    verifier was trained under (`x * (1 + w)` for the Gemma, Qwen3.5,
-    Qwen3-Next and Step3.5 families, `x * w` otherwise), or the
-    reconstructed verifier targets are silently mis-scaled.
-    """
-    if uses_gemma_style_final_norm(config):
-        return Gemma3RMSNorm
-    return Qwen3RMSNorm
+
+def uses_gemma_style_final_norm(config) -> bool:
+    """Whether the verifier's final norm applies gain 1 + w."""
+    return resolve_verifier_norm_class(config) is Gemma3RMSNorm
 
 
 def conditional_torch_compile(func=None, *args, **kwargs):
@@ -133,10 +158,15 @@ def resolve_target_layer_ids(
     verifier_name_or_path: str,
     trust_remote_code: bool = False,
 ) -> list[int]:
-    num_layers = get_verifier_config(
+    verifier_config = get_verifier_config(
         verifier_name_or_path,
         trust_remote_code=trust_remote_code,
-    ).num_hidden_layers
+    )
+    # Looped Transformers configs expose logical depth separately.
+    num_layers = (
+        getattr(verifier_config, "total_num_hidden_layers", None)
+        or verifier_config.num_hidden_layers
+    )
 
     if target_layer_ids is None:
         explicit = False
@@ -156,12 +186,12 @@ def resolve_target_layer_ids(
         if explicit:
             raise ValueError(
                 f"target_layer_ids must be distinct and within [0, {num_layers}] "
-                f"for a verifier with {num_layers} hidden layers, "
+                f"for a verifier with capture depth {num_layers}, "
                 f"got {target_layer_ids}"
             )
         raise ValueError(
             f"Default target layer ids {target_layer_ids} are invalid for a verifier "
-            f"with {num_layers} hidden layers; pass --target-layer-ids explicitly."
+            f"with capture depth {num_layers}. Pass --target-layer-ids explicitly."
         )
 
     if not explicit:

@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, cast
+from urllib.parse import urlsplit
 
 import aiohttp
 import typer
@@ -352,11 +353,18 @@ def _sample_from_response(
     message = choice["message"]
     content = message.get("content")
     tool_calls = message.get("tool_calls")
+    reasoning = message.get("reasoning")
+    reasoning_cutoff = False
 
     # A tool call legitimately has empty content; only a wholly empty generation
-    # corrupts the next prefix and must fail the conversation.
+    # corrupts the next prefix and must fail the conversation. Thinking-only
+    # output cut off by max_tokens is kept as a valid sample.
     if not content and not tool_calls:
-        raise ValueError(f"empty assistant generation (sample {sample_index})")
+        if reasoning and choice.get("finish_reason") == "length":
+            content = reasoning
+            reasoning_cutoff = True
+        else:
+            raise ValueError(f"empty assistant generation (sample {sample_index})")
 
     prompt_token_ids = data.get("prompt_token_ids")
     completion_token_ids = choice.get("token_ids")
@@ -391,6 +399,7 @@ def _sample_from_response(
         "metadata": {
             "idx": idx,
             "finish_reason": choice.get("finish_reason"),
+            "reasoning_cutoff": reasoning_cutoff,
             "is_tool_call": bool(tool_calls),
             "usage": data.get("usage") or {},
             "endpoint": endpoint,
@@ -894,7 +903,7 @@ def regenerate_responses(
     endpoint: Annotated[
         str,
         typer.Option(
-            help="vLLM OpenAI-compatible Chat Completions endpoint",
+            help="vLLM API base URL (/v1) or Chat Completions endpoint",
         ),
     ] = "http://127.0.0.1:8000/v1/chat/completions",
     model: Annotated[
@@ -1040,6 +1049,11 @@ def regenerate_responses(
         if dist is not None and abs(sum(dist.values()) - 1.0) > weight_tol:
             total = sum(dist.values())
             raise typer.BadParameter(f"{flag} weights must sum to 1.0, got {total}")
+
+    url = urlsplit(endpoint)
+    path = url.path.rstrip("/")
+    if path.endswith("/v1"):
+        endpoint = url._replace(path=f"{path}/chat/completions").geturl()
 
     try:
         asyncio.run(

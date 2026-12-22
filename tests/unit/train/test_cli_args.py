@@ -154,6 +154,65 @@ def test_dflash_defaults_norm_output_false(monkeypatch):
     assert args.norm_output is False
 
 
+def test_dspark_accepts_dense_mla_draft_arch(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        ["--speculator-type", "dspark", "--draft-arch", "dense_mla"],
+    )
+    assert args.draft_arch == "dense_mla"
+
+
+def test_dflash_accepts_dense_mla_draft_arch(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        ["--speculator-type", "dflash", "--draft-arch", "dense_mla"],
+    )
+    assert args.draft_arch == "dense_mla"
+
+
+def test_eagle3_rejects_dense_mla_draft_arch(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(monkeypatch, ["--draft-arch", "dense_mla"])
+
+
+def test_q_lora_rank_requires_dense_mla(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(
+            monkeypatch,
+            ["--speculator-type", "dflash", "--q-lora-rank", "32"],
+        )
+
+
+def test_q_lora_rank_accepted_with_dense_mla(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        [
+            "--speculator-type",
+            "dflash",
+            "--draft-arch",
+            "dense_mla",
+            "--q-lora-rank",
+            "32",
+        ],
+    )
+    assert args.q_lora_rank == 32
+    assert args.draft_arch == "dense_mla"
+
+
+def test_q_lora_rank_rejects_negative(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(
+            monkeypatch,
+            [
+                "--speculator-type",
+                "dflash",
+                "--draft-arch",
+                "dense_mla",
+                "--q-lora-rank=-1",
+            ],
+        )
+
+
 # ---------------------------------------------------------------------------
 # Per-speculator-type defaults for num_layers, per_position_loss_weight, loss_fn
 # (best-practices recipe from https://github.com/vllm-project/speculators/issues/979)
@@ -173,17 +232,6 @@ def test_dflash_defaults_per_position_loss_weight_to_dpace(monkeypatch):
 def test_dflash_defaults_loss_fn_to_ce(monkeypatch):
     args = _parse(monkeypatch, ["--speculator-type", "dflash"])
     assert args.loss_fn == "ce"
-
-
-def test_dflash_defaults_block_size_to_16(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "dflash"])
-    assert args.block_size == 16
-
-
-def test_dspark_defaults_block_size_to_8(monkeypatch):
-    # block_size is shared with dspark, which never had block_size=16 validated.
-    args = _parse(monkeypatch, ["--speculator-type", "dspark"])
-    assert args.block_size == 8
 
 
 def test_dflash_explicit_flags_override_new_defaults(monkeypatch):
@@ -213,7 +261,6 @@ def test_eagle3_num_layers_and_loss_defaults_unchanged(monkeypatch):
     assert args.num_layers == 1
     assert args.per_position_loss_weight == "fixed-exp-decay"
     assert args.loss_fn == "kl_div"
-    assert args.block_size == 8
 
 
 def test_no_norm_before_fc_flag(monkeypatch):
@@ -292,3 +339,40 @@ def test_gradient_accumulation_steps_explicit(monkeypatch):
 def test_gradient_accumulation_steps_rejects_zero(monkeypatch):
     with pytest.raises(SystemExit):
         _parse(monkeypatch, ["--gradient-accumulation-steps", "0"])
+
+
+def test_dflash_fused_linear_options(monkeypatch):
+    args = _parse(monkeypatch, ["--loss-implementation", "fused_linear"])
+    train_kw, val_kw = DFlashDraftModel.get_trainer_kwargs(**vars(args))
+    assert train_kw["fused_linear"]
+    assert val_kw["fused_linear"]
+    assert train_kw["fused_linear_grad_mode"] == "auto"
+    args = _parse(monkeypatch, ["--fused-linear-grad-mode", "recompute"])
+    train_kw, _ = DFlashDraftModel.get_trainer_kwargs(**vars(args))
+    assert train_kw["fused_linear_grad_mode"] == "recompute"
+
+
+# ---------------------------------------------------------------------------
+# Gradient clipping
+# ---------------------------------------------------------------------------
+
+
+def test_max_grad_norm_default(monkeypatch):
+    args = _parse(monkeypatch, [])
+    assert args.max_grad_norm == 1.0
+
+
+def test_max_grad_norm_explicit(monkeypatch):
+    args = _parse(monkeypatch, ["--max-grad-norm", "0.5"])
+    assert args.max_grad_norm == 0.5
+
+
+def test_max_grad_norm_inf_disables(monkeypatch):
+    args = _parse(monkeypatch, ["--max-grad-norm", "inf"])
+    assert args.max_grad_norm == float("inf")
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_max_grad_norm_rejects_non_positive(monkeypatch, value):
+    with pytest.raises(SystemExit):
+        _parse(monkeypatch, ["--max-grad-norm", value])

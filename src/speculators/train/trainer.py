@@ -46,17 +46,23 @@ metric_logger = logging.getLogger("speculators.metrics")
 
 
 def _all_reduce_metrics(metrics: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Sum *metrics* across ranks with a single collective.
+    """Sum packed FP32 values and INT64 counts across ranks.
 
-    Used by both the training and validation metric reductions. Values are
-    returned as float tensors in the same key order.
+    Metric producers must emit the same keys and dtype families on every rank.
     """
-    if not metrics:
-        return {}
-    keys = list(metrics)
-    stacked = torch.stack([metrics[k].float().reshape(()) for k in keys])
-    dist.all_reduce(stacked, op=dist.ReduceOp.SUM)
-    return dict(zip(keys, stacked, strict=True))
+    float_keys: list[str] = []
+    int_keys: list[str] = []
+    for key in sorted(metrics):
+        keys = float_keys if metrics[key].is_floating_point() else int_keys
+        keys.append(key)
+
+    reduced: dict[str, torch.Tensor] = {}
+    for keys, dtype in ((float_keys, torch.float32), (int_keys, torch.int64)):
+        if keys:
+            packed = torch.stack([metrics[k].reshape(()) for k in keys]).to(dtype)
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+            reduced.update(zip(keys, packed, strict=True))
+    return reduced
 
 
 def _accumulate_metrics(
@@ -64,7 +70,7 @@ def _accumulate_metrics(
 ) -> None:
     """Add detached metric sums and counts without retaining computation graphs."""
     for key, value in metrics.items():
-        detached = value.detach().float()
+        detached = value.detach()
         previous = accumulated.get(key)
         accumulated[key] = detached if previous is None else previous + detached
 
@@ -214,11 +220,13 @@ class TrainerConfig(NamedTuple):
     optimizer: Literal["adamw", "muon"] = "adamw"
     optimizer_implementation: Literal["fused", "eager"] = "fused"
     weight_decay: float = 0.01
+    max_grad_norm: float = 1.0
     muon_lr: float = 0.02
     muon_momentum: float = 0.95
     muon_weight_decay: float = 0.1
     muon_ns_steps: int = 5
     muon_adjust_lr_fn: str = "match_rms_adamw"
+    muon_fsdp_whole_matrix: bool = False
     scheduler_type: Literal["linear", "cosine", "none"] = "linear"
     scheduler_warmup_steps: int | None = None
     scheduler_warmup_ratio: float | None = None
@@ -233,6 +241,7 @@ class TrainerConfig(NamedTuple):
     gradient_checkpointing: bool = False
     max_steps: int | None = None
     gradient_accumulation_steps: int = 1
+    total_seq_len: int = 8192
 
 
 def _optimizer_steps_per_epoch(num_batches: int, accum: int) -> int:
@@ -312,15 +321,23 @@ class Trainer:
         self.train_loader = train_loader
         self.val_loader = val_loader
 
+        if config.total_seq_len < 1:
+            raise ValueError(f"total_seq_len must be >= 1, got {config.total_seq_len}.")
         accum = config.gradient_accumulation_steps
         if accum < 1:
             raise ValueError(f"gradient_accumulation_steps must be >= 1, got {accum}.")
-        if _optimizer_steps_per_epoch(len(train_loader), accum) == 0:
+        steps_per_epoch = _optimizer_steps_per_epoch(len(train_loader), accum)
+        if steps_per_epoch == 0:
             raise ValueError(
                 f"gradient_accumulation_steps={accum} exceeds the number of "
                 f"batches per epoch ({len(train_loader)}); no optimizer step would "
                 "ever run. Lower gradient_accumulation_steps or add more data."
             )
+        self._total_training_steps = (
+            config.max_steps
+            or config.scheduler_total_steps
+            or config.num_epochs * steps_per_epoch
+        )
         self.is_distributed = is_distributed()
         self.resume_from_checkpoint = config.resume_from_checkpoint
         acc = torch.accelerator.current_accelerator()
@@ -545,8 +562,22 @@ class Trainer:
                 dist.broadcast(param.data, src=0)
             dist.barrier()
 
-        # DDP constructor broadcasts rank 0's params to all ranks
-        self.model = DistributedDataParallel(self.model)  # type: ignore[assignment]
+        if dist.get_world_size() == 1:
+            # Nothing to reduce: DDP would only add gradient-sized buckets.
+            return
+
+        broadcast_buffers = not getattr(
+            self.model, "disable_ddp_buffer_broadcast", False
+        )
+        if not broadcast_buffers:
+            # Share initialized/restored buffers once, without mutating them per step.
+            for buffer in self.model.buffers():
+                dist.broadcast(buffer, src=0)
+
+        # DDP constructor broadcasts rank 0's params to all ranks.
+        self.model = DistributedDataParallel(  # type: ignore[assignment]
+            self.model, broadcast_buffers=broadcast_buffers
+        )
 
     def setup_optimizer(self):
         # Setup optimizer(s). The "muon" option returns two optimizers (Muon for the
@@ -642,6 +673,13 @@ class Trainer:
         for scheduler in self.schedulers:
             scheduler.step()
 
+    def _model_call_kwargs(self, configured: dict | None) -> dict:
+        return dict(
+            configured or {},
+            global_step=self.global_step,
+            total_training_steps=self._total_training_steps,
+        )
+
     def _prepare_resume_skip(self, epoch: int) -> tuple[int, int]:
         """Return completed microbatches and how many the loader must discard."""
         skip_steps = 0
@@ -696,6 +734,7 @@ class Trainer:
 
         train_loader = self.train_loader
         accum = self.config.gradient_accumulation_steps
+        loss_denominator = self.config.total_seq_len * accum
         opt_steps_per_epoch = _optimizer_steps_per_epoch(num_steps, accum)
         # Sub-epoch checkpoint cadence is measured in optimizer steps so it aligns
         # with accumulation-window boundaries (microbatch counts would rarely match).
@@ -760,22 +799,25 @@ class Trainer:
                     self.device_type, dtype=self.config.hidden_states_dtype
                 ):
                     _draft_tokens, loss, metrics = self.model(
-                        **gpu_batch, **(self.config.train_call_kwargs or {})
+                        **gpu_batch,
+                        **self._model_call_kwargs(self.config.train_call_kwargs),
                     )
                 timer.mark("fwd")
-                (loss / accum).backward()
+                # Scale loss down for numerical stability
+                # Note: FSDP/DDP will take mean of grads during backward
+                (loss / loss_denominator).backward()
 
             timer.mark("backward")
             # pre_clip remains separate so token counting and metric aggregation
             # are excluded from the clipping measurement.
             timer.add_microbatch(gpu_batch["document_ids"])
             metrics["error_records_sum"] = torch.full(
-                (), batch["error_records"], dtype=torch.float32, device=loss.device
+                (), batch["error_records"], dtype=torch.int64, device=loss.device
             )
             metrics["error_records_total"] = torch.full(
                 (),
-                1.0 if self.rank == 0 else 0,
-                dtype=torch.float32,
+                int(self.rank == 0),
+                dtype=torch.int64,
                 device=loss.device,
             )
             _accumulate_metrics(accumulated, metrics)
@@ -785,7 +827,9 @@ class Trainer:
                 continue
 
             timer.mark("pre_clip")
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), self.config.max_grad_norm
+            )
             timer.mark("bwd")
             self._optimizers_step()
             current_lrs = {
@@ -800,9 +844,11 @@ class Trainer:
                 if self.is_distributed:
                     accumulated = _all_reduce_metrics(accumulated)
 
-                metrics = {k: v.item() / accum for k, v in accumulated.items()}
+                metrics = {k: v.item() for k, v in accumulated.items()}
                 world_size = dist.get_world_size() if self.is_distributed else 1
-                metrics = normalize_counted_metrics(metrics, world_size)
+                metrics = normalize_counted_metrics(
+                    metrics, world_size, num_batches=accum
+                )
                 lr_info = (
                     current_lrs
                     if len(current_lrs) > 1
@@ -876,7 +922,7 @@ class Trainer:
                 self.device_type, dtype=self.config.hidden_states_dtype
             ):
                 _draft_tokens, _loss, metrics = self.model(
-                    **gpu_batch, **(self.config.val_call_kwargs or {})
+                    **gpu_batch, **self._model_call_kwargs(self.config.val_call_kwargs)
                 )
 
             _accumulate_metrics(accumulated, metrics)
@@ -888,8 +934,9 @@ class Trainer:
             val_metrics = {k: v.item() for k, v in accumulated.items()}
 
         world_size = dist.get_world_size() if self.is_distributed else 1
-        val_metrics = {k: v / num_batches for k, v in val_metrics.items()}
-        val_metrics = normalize_counted_metrics(val_metrics, world_size)
+        val_metrics = normalize_counted_metrics(
+            val_metrics, world_size, num_batches=num_batches
+        )
         val_metrics = {f"{k}_epoch": v for k, v in val_metrics.items()}
 
         metric_logger.info(

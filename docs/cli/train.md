@@ -46,19 +46,23 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--trust-remote-code`** (flag) Allow executing code from HF Hub when loading the verifier's tokenizer.
 
-- **`--speculator-type`** (str, default: `"eagle3"`) Type of speculator model to train. Options: `eagle3`, `dflash`, `dflash2`, `dspark`, `peagle`, `mtp`. `peagle` is deprecated and scheduled for removal in Speculators 0.11.
+- **`--speculator-type`** (str, default: `"eagle3"`) Type of speculator model to train. Options: `eagle3`, `dflash`, `dflash2`, `dspark`, `xpress`, `lilicorr`, `peagle`, `mtp`. `peagle` is deprecated and scheduled for removal in Speculators 0.11.
 
 - **`--from-pretrained`** (str, default: `""`) Path or HF id of an existing draft checkpoint to load weights from and train — either a previously trained draft or the initialized-but-untrained checkpoint produced by `--dry-run`. May also point to a local directory containing only a `config.json`, in which case a fresh draft is initialized from that full speculator config. Takes precedence over all other model-definition options: it is mutually exclusive with `--draft-config` and the decoder-shaping flags (`--num-layers`, `--draft-arch`, `--draft-hidden-act`, `--sliding-window`, `--full-attention-indices`).
 
-- **`--draft-config`** (str, default: `""`) HF id, directory, or JSON path of a decoder config (`LlamaConfig` for eagle3/peagle, `Qwen3Config` for DFlash-family models) used as the draft `transformer_layer_config`; the rest of the speculator is built from the other CLI args. The draft `hidden_size` must match the verifier (mismatch is not yet supported). If a full speculator config is passed, its nested `transformer_layer_config` is extracted. Mutually exclusive with `--from-pretrained` and with the decoder-shaping flags (`--num-layers`, `--draft-arch`, `--draft-hidden-act`, `--sliding-window`, `--full-attention-indices`).
+- **`--draft-config`** (str, default: `""`) HF id, directory, or JSON path of a decoder config (`LlamaConfig` for eagle3/peagle, `Qwen3Config` for DFlash-family models, `DeepseekV3Config` (`model_type=deepseek_v3`, dense layers only) for the GLM-5 MLA draft on dflash/dspark) used as the draft `transformer_layer_config`; the rest of the speculator is built from the other CLI args. The draft `hidden_size` must match the verifier (mismatch is not yet supported). If a full speculator config is passed, its nested `transformer_layer_config` is extracted. Mutually exclusive with `--from-pretrained` and with the decoder-shaping flags (`--num-layers`, `--draft-arch`, `--draft-hidden-act`, `--sliding-window`, `--full-attention-indices`).
 
 - **`--dry-run`** (flag) Build the speculator, initialize weights, save a checkpoint to `--save-path`, then exit before training. Useful to validate the config/weights in vLLM before launching a full run; the saved checkpoint can be fed straight back via `--from-pretrained`.
 
 - **`--num-layers`** (int, default: `5` for dflash/dspark/dflash2, `1` otherwise) Number of transformer layers in the draft model.
 
-- **`--draft-arch`** (str, default: `"llama"`) Architecture for the synthesized draft decoder layers. Options: `llama`, `qwen3`. Used by Eagle3 and P-EAGLE, which select the decoder layer class from this value; DFlash-family models always use a Qwen3-style decoder regardless. Both are supported in vLLM for inference, and the target and draft architectures do not have to match.
+- **`--draft-arch`** (str, default: `"llama"`) Architecture for the synthesized draft decoder layers. Options: `llama`, `qwen3`, `dense_mla`. Used by Eagle3 and P-EAGLE, which select the decoder layer class from this value; DFlash/DSpark select `qwen3` (GQA) or `dense_mla` (Dense MLA), while `dflash2` and other DFlash-family types always use a Qwen3-style decoder regardless. `dense_mla` is only supported with `--speculator-type dflash` or `dspark` and is meant for GLM-5-family verifiers: the draft shares the verifier's compressed KV page layout (`kv_lora_rank + qk_rope_head_dim`), which is what decode-context parallelism shards. `llama` and `qwen3` are supported in vLLM for inference, and the target and draft architectures do not have to match.
 
 - **`--draft-hidden-act`** (str, default: `"silu"`) Activation function for draft decoder layers. Setting as `None` will inherit activation function from the verifier model.
+
+- **`--q-lora-rank`** (int, optional) Rank of the Q-LoRA projection for the `dense_mla` draft attention. Only valid with `--draft-arch dense_mla` (or a dense `deepseek_v3` `--draft-config`); requires `--speculator-type dflash` or `dspark`. Defaults to the verifier's `q_lora_rank`. Set `0` to disable Q-LoRA and use a full `q_proj` instead of `q_a_proj`/`q_b_proj`.
+
+- **`--kv-lora-rank`** (int, optional) Rank of the KV-LoRA latent for the `dense_mla` draft attention (must be `>= 1`). Only valid with `--draft-arch dense_mla` (or a dense `deepseek_v3` `--draft-config`); requires `--speculator-type dflash` or `dspark`. Defaults to the verifier's `kv_lora_rank`; together with `qk_rope_head_dim` it defines the compressed KV page size the draft shares with the verifier.
 
 ### Data Arguments
 
@@ -99,7 +103,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 ### Distributed Training Arguments
 
-- **`--fsdp-shard`** (flag) Shard model parameters across GPUs with FSDP. By default, parameters are fully replicated (DDP-like). Enable this when the model does not fit in a single GPU's memory.
+- **`--fsdp-shard`** (flag) Shard model parameters across GPUs with FSDP. By default, parameters are fully replicated (DDP-like). Enable this when the model does not fit in a single GPU's memory. With `--optimizer muon`, Muon's Newton-Schulz iterations then run on the parameter shards: they communicate at every iteration, and the update depends on the number of GPUs and can be less precise than on whole matrices; `--muon-fsdp-whole-matrix` avoids both.
 
 - **`--gradient-checkpointing`** (flag) Enable gradient checkpointing on decoder layers to save activation memory at the cost of ~30-50% slower backward. Each decoder layer's forward is checkpointed: only the layer input is saved for backward; intermediate activations (MLP, attention) are recomputed. Saves ~10 GB for a 5-layer DSpark model with 32K sequence length. Recommended for 32K+ sequence lengths or large `--max-anchors`.
 
@@ -141,6 +145,8 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--weight-decay`** (float, default: `0.01`) Weight decay for the AdamW optimizer (and the AdamW group in muon mode).
 
+- **`--max-grad-norm`** (float, default: `1.0`) Clip the total gradient norm to this value before each optimizer step. Must be > 0; pass `inf` to disable clipping.
+
 - **`--muon-lr`** (float, default: `lr`) Learning rate for the Muon (2D weights) group. Only used with `--optimizer muon`. Defaults to the `--lr` value.
 
 - **`--muon-momentum`** (float, default: `0.95`) Momentum for the Muon optimizer. Only used with `--optimizer muon`.
@@ -150,6 +156,8 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 - **`--muon-ns-steps`** (int, default: `5`) Number of Newton-Schulz steps for Muon. Only used with `--optimizer muon`.
 
 - **`--muon-adjust-lr-fn`** (str, default: `"match_rms_adamw"`) Muon LR adjustment strategy. Options: `original`, `match_rms_adamw`. Only used with `--optimizer muon`.
+
+- **`--muon-fsdp-whole-matrix`** (flag) With `--fsdp-shard`, gather each Muon matrix on one GPU, run Newton-Schulz on it there and scatter the result back, instead of running Newton-Schulz on the shards: the update Muon computes on whole matrices, as with DDP, without communication at every iteration. Each GPU gathers at most one whole matrix at a time. Only used with `--optimizer muon`.
 
 ### Eagle3-Specific Arguments
 
@@ -183,7 +191,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--causal-attention` / `--no-causal-attention`** (bool, default: unset) Override causality for every draft layer when building a fresh DFlash-family model. The choice is saved as `transformer_layer_config.is_causal`, which vLLM reads before its legacy causality settings. Without an explicit setting in the decoder config or this flag, full-attention layers remain bidirectional and sliding-window layers follow `--sliding-window-non-causal`. Loading with `--from-pretrained` retains the checkpoint's attention configuration.
 
-- **`--block-size`** (int, default: `16` for dflash, `8` otherwise) Block size for DFlash-family models.
+- **`--block-size`** (int, default: `8`) Block size for DFlash-family models.
 
 - **`--sample-from-anchor`** / **`--no-sample-from-anchor`** (bool, default: algorithm-specific) Whether to sample from the anchor position. `True`: sample from anchor and all mask positions (default for dspark, produces block_size tokens). `False`: anchor is bonus token (default for dflash/dflash2, produces block_size-1 tokens).
 
@@ -194,6 +202,14 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 - **`--per-position-loss-weight`** (str, default: `"dpace"` for dflash, `"fixed-exp-decay"` otherwise) Per-position loss weighting scheme. Options: `fixed-exp-decay`, `dpace`. Applies to DFlash-family models. `dpace` requires `--loss-fn ce`.
 
 - **`--dpace-alpha`** (float, default: `0.5`) Confidence smoothing constant for the D-PACE loss. Only used with `--per-position-loss-weight dpace`.
+
+### LiLiCorr-Specific Arguments
+
+LiLiCorr uses DFlash's backbone settings with five draft layers, block size 8, CE loss, and the full verifier vocabulary by default. Anchor sampling (`--sample-from-anchor`), reduced draft vocabularies, and `--loss-implementation fused_linear` are unsupported.
+
+- **`--lilicorr-w-ce`** (float, default: `0.25`) Weight of the teacher-forced lattice cross-entropy term.
+
+- **`--lilicorr-w-pen`** (float, default: `0.25`) Weight of the distractor penalty.
 
 ### DFlash2-Specific Arguments
 
@@ -209,7 +225,7 @@ DFlash2 builds on DFlash, so all DFlash-specific arguments apply as well. It def
 
 - **`--selector-loss-alpha`** (float, default: `1.0`) Weight of the candidate-selector K-way cross-entropy term.
 
-- **`--selector-miss-policy`** (str, default: `"replace"`) DFlash2 selector target-miss policy. `replace` inserts the gold token into the training candidates when it's missing from the unary top-K; `strict` leaves top-K unchanged and excludes that position from the selector cross-entropy. The unary loss remains active either way. Options: `replace`, `strict`.
+- **`--selector-miss-policy`** (str, default: `"strict"`) DFlash2 selector target-miss policy. `replace` inserts the gold token into the training candidates when it's missing from the unary top-K; `strict` leaves top-K unchanged and excludes that position from the selector cross-entropy. The unary loss remains active either way. Options: `replace`, `strict`.
 
 ### DSpark-Specific Arguments
 

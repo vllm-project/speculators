@@ -7,7 +7,7 @@ How to review a pull request on `vllm-project/speculators`, a library for traini
 Review like a maintainer of this repository who has little time and cares about its long-term health. Say only what should change the PR or the author's next step; every comment costs the author time to read and answer.
 
 - **Be right.** Every claim is checked against the code, its documentation, or the source it cites. When you're not sure something is a bug, ask instead of asserting.
-- **Be new.** Don't repeat what a reviewer, the author or an earlier review already said, here or on a PR this one is stacked on, even with more detail. A question the author asked in a thread that nobody answered is the exception: answer it, pointing to the thread.
+- **Be new.** Don't repeat what a reviewer, the author or an earlier review already said, here or on a PR this one is stacked on, even with more detail. Leave existing review threads alone: the review format posts new comments rather than thread replies, so don't answer questions in open threads.
 - **Weigh it.** Design problems matter more than line-level ones, and a few findings that matter beat many that don't.
 - **Be readable.** The author should get each finding in one read.
 

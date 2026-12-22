@@ -44,6 +44,25 @@ export UV_TORCH_BACKEND=cu130
 export HF_HOME=/model-cache
 uv pip install .[dev]
 
+# Keep the one-hour Hugging Face credential fresh for long-running test jobs.
+export HF_TOKEN_PATH="${TMPDIR:-/tmp}/hf-token-${BUILDKITE_JOB_ID:-$$}"
+unset HF_TOKEN
+.buildkite/scripts/refresh-hf-token.sh once
+.buildkite/scripts/refresh-hf-token.sh loop &
+HF_TOKEN_REFRESH_PID=$!
+
+# shellcheck disable=SC2317  # Invoked indirectly by the EXIT trap.
+cleanup_hf_auth() {
+  kill "${HF_TOKEN_REFRESH_PID}" 2>/dev/null || true
+  wait "${HF_TOKEN_REFRESH_PID}" 2>/dev/null || true
+  rm -f -- "${HF_TOKEN_PATH}" "${HF_TOKEN_PATH}.tmp"
+}
+trap cleanup_hf_auth EXIT
+
+# The refresh process inherited the resource; test processes should use only
+# the rotated token file instead of attempting another exchange themselves.
+unset HF_OIDC_ID_TOKEN HF_OIDC_RESOURCE
+
 if [ -n "${TRANSFORMERS_VERSION:-}" ] && [ "${TRANSFORMERS_VERSION}" != "latest" ]; then
   if [ "${TRANSFORMERS_VERSION}" = "main" ]; then
     uv pip install --reinstall "transformers @ git+https://github.com/huggingface/transformers.git@main"
@@ -62,10 +81,14 @@ if [[ "${TEST_TYPE}" =~ ^(smoke|e2e|regression|multi_gpu)$ ]]; then
     uv pip install --python "${VLLM_VENV_PYTHON}" setuptools
   fi
 
+  # Keep nvcc/cccl aligned with cu130 until vLLM bumps past humming-kernels 0.1.19 (vllm-project/vllm#72692)
+  CUDA_TOOLCHAIN_PIN="cuda-toolkit[cudart,cccl,nvcc,nvrtc]==13.0.*"
   if [ "${VLLM_VERSION:-}" = "latest" ]; then
-    UV_TORCH_BACKEND=cu130 uv pip install --python "${VLLM_VENV_PYTHON}" vllm
+    UV_TORCH_BACKEND=cu130 uv pip install --python "${VLLM_VENV_PYTHON}" vllm \
+      "${CUDA_TOOLCHAIN_PIN}"
   else
     UV_TORCH_BACKEND=cu130 uv pip install --python "${VLLM_VENV_PYTHON}" vllm \
+      "${CUDA_TOOLCHAIN_PIN}" \
       --extra-index-url https://wheels.vllm.ai/nightly/cu130
   fi
 

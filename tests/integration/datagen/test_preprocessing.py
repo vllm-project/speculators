@@ -52,6 +52,20 @@ def test_normalize_conversation_sharegpt_format():
 
 
 @pytest.mark.sanity
+def test_normalize_conversation_null_from_falls_back_to_role():
+    """A ``from`` key holding None falls back to ``role``, not unknown."""
+
+    conv = [
+        {"from": None, "role": "user", "content": "hi"},
+        {"from": None, "role": "system", "content": "policy"},
+    ]
+    result = _normalize_conversation(conv)
+
+    assert result[0] == {"role": "user", "content": "hi"}
+    assert result[1] == {"role": "system", "content": "policy"}
+
+
+@pytest.mark.sanity
 def test_normalize_conversation_with_system():
     """Test normalizing conversation with system messages."""
     conv = [
@@ -532,3 +546,38 @@ def test_normalize_nemotron_builds_conversations():
 
 
 # Tests for load_and_preprocess_dataset
+
+
+def test_unify_conversation_column_renames_messages():
+    """A messages-only dataset is renamed to conversations."""
+
+    ds = HFDataset.from_dict({"messages": [[{"role": "user", "content": "hi"}]]})
+    out = preprocessing._unify_conversation_column(ds)
+    assert out.column_names == ["conversations"]
+    assert out["conversations"] == ds["messages"]
+
+
+def test_unify_conversation_column_row_by_row_precedence():
+    """With both columns, a non-empty messages entry wins per row."""
+
+    conv_a = [{"role": "user", "content": "from messages"}]
+    conv_b = [{"role": "user", "content": "from conversations"}]
+    ds = HFDataset.from_dict(
+        {
+            "conversations": [conv_b, conv_b],
+            "messages": [conv_a, []],
+        }
+    )
+    out = preprocessing._unify_conversation_column(ds)
+    assert "messages" not in out.column_names
+    assert out["conversations"][0] == conv_a
+    assert out["conversations"][1] == conv_b
+
+
+def test_unify_conversation_column_untouched_without_messages():
+    """Datasets without a messages column pass through unchanged."""
+
+    ds = HFDataset.from_dict(
+        {"input_ids": [[1, 2]], "loss_mask": [[0, 1]], "seq_len": [2]}
+    )
+    assert preprocessing._unify_conversation_column(ds) is ds
