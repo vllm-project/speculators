@@ -34,11 +34,9 @@ speculators prepare-data \
 
 Input rows that carry `metadata.sampling_params` have their prompt-affecting settings replayed on every render request: `reasoning_effort` as the top-level request field, and any `sampling_params.chat_template_kwargs` verbatim as the request's template kwargs. The server then applies the same mapping it used at generation time, so templates that encode these settings in the prompt render the exact token stream the target model saw instead of the template default. Rows without the fields render with the template default.
 
-
 ```json
 {"conversations":[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hello! How can I help?"}], "metadata": {"sampling_params": {"reasoning_effort": "high"}}}
 ```
-
 
 ## Arguments
 

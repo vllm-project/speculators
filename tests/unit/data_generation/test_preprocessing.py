@@ -1,6 +1,7 @@
 """Unit tests for conversation preprocessing (server render requests)."""
 
 import logging
+from typing import Any
 
 import pytest
 
@@ -25,7 +26,7 @@ def _capture_render(calls):
 
 
 def _run(monkeypatch, examples):
-    calls = []
+    calls: list[tuple[bool, Any]] = []
     monkeypatch.setattr(preprocessing, "render_conversation", _capture_render(calls))
     result = preprocessing._preprocess_batch(
         examples,
