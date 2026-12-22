@@ -31,6 +31,7 @@ from speculators.losses import eager
 __all__ = [
     "RealLossFn",
     "RealLossOutput",
+    "align_block_targets_for_real",
     "compute_real_loss",
     "real_loss",
 ]
@@ -295,6 +296,59 @@ def _block_eal_from_primitives(
     return (log_prefix_prev.exp() * overlap).sum(dim=-1)
 
 
+def _prefix_valid_mask(
+    slot_mask: torch.Tensor, block_size: int, start_pos: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return prefix-contiguous ``[N, gamma]`` slot mask and ``[B, T]`` full mask."""
+    slot_valid = slot_mask.reshape(-1, block_size)[:, start_pos:].bool()
+    # Cast to float32 before cumprod for accelerator compatibility (e.g. NPU).
+    valid = slot_valid.to(torch.float32).cumprod(dim=-1).bool()
+    full_valid = (
+        torch.cat([torch.zeros_like(valid[:, :start_pos]), valid], dim=-1)
+        if start_pos > 0
+        else valid
+    ).reshape_as(slot_mask)
+    return valid, full_valid
+
+
+def align_block_targets_for_real(
+    anchor_positions: torch.Tensor,
+    block_positions: torch.Tensor,
+    block_loss_mask: torch.Tensor,
+    input_ids: torch.Tensor,
+    seq_loss_mask: torch.Tensor,
+    document_ids: torch.Tensor,
+    *,
+    block_size: int,
+    sample_from_anchor: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return document-safe, prefix-truncated ``(loss_mask, token_ids)`` for blocks."""
+    shift = int(sample_from_anchor)
+    total_seq_len = input_ids.shape[1]
+    raw_target_idx = block_positions + shift
+    in_bounds = raw_target_idx < total_seq_len
+    target_idx = raw_target_idx.clamp(max=total_seq_len - 1)
+    token_ids = input_ids[:, target_idx]
+
+    block_active = (
+        block_loss_mask.view(-1, block_size)
+        .any(dim=-1)
+        .repeat_interleave(block_size)
+        .unsqueeze(0)
+    )
+    anchor_doc = document_ids[:, anchor_positions].repeat_interleave(block_size, dim=1)
+    slot_mask = (
+        seq_loss_mask[:, target_idx].bool()
+        & in_bounds.unsqueeze(0)
+        & (document_ids[:, target_idx] == anchor_doc)
+        & block_active
+    )
+    _, full_valid = _prefix_valid_mask(
+        slot_mask, block_size, 0 if sample_from_anchor else 1
+    )
+    return full_valid.to(block_loss_mask.dtype), token_ids
+
+
 def compute_real_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
@@ -311,7 +365,7 @@ def compute_real_loss(
     """Compute the REAL (or REAL w/o RB) loss on block-aligned draft logits.
 
     Callers should incorporate any document-boundary masking into ``loss_mask``
-    (e.g. via ``BlockLayout.for_real``); this function enforces prefix
+    (e.g. via ``align_block_targets_for_real``); this function enforces prefix
     contiguity within each block.
     """
     start_pos = 0 if sample_from_anchor else 1
@@ -328,16 +382,7 @@ def compute_real_loss(
     )
 
     prediction_length = block_size - start_pos
-    slot_valid = loss_mask.reshape(-1, block_size)[:, start_pos:].bool()
-    # Cast to float32 before cumprod for accelerator compatibility (e.g. NPU).
-    valid = slot_valid.to(torch.float32).cumprod(dim=-1).bool()
-
-    if start_pos > 0:
-        full_valid = torch.cat(
-            [torch.zeros_like(valid[:, :start_pos]), valid], dim=-1
-        ).reshape_as(loss_mask)
-    else:
-        full_valid = valid.reshape_as(loss_mask)
+    valid, full_valid = _prefix_valid_mask(loss_mask, block_size, start_pos)
 
     compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
 

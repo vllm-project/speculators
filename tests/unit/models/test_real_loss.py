@@ -19,7 +19,7 @@ from speculators.losses import (
 )
 from speculators.losses.eager import ce_loss as eager_ce_loss
 from speculators.losses.eager import tv_loss as eager_tv_loss
-from speculators.models.components import BlockLayout
+from speculators.losses.real import align_block_targets_for_real
 from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
 from speculators.models.dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
@@ -287,7 +287,7 @@ def test_identities_truncation_and_ddp_safety(sample_from_anchor: bool):
         assert torch.all(lg.grad == 0)
 
 
-def test_block_layout_for_real_alignment_and_doc_boundaries():
+def test_align_block_targets_for_real_and_doc_boundaries():
     input_ids = torch.arange(10, 22).unsqueeze(0)
     seq_mask = torch.ones(1, 12)
     doc_ids = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]])
@@ -295,22 +295,32 @@ def test_block_layout_for_real_alignment_and_doc_boundaries():
     positions = torch.tensor([1, 2, 3, 4, 4, 5, 6, 7])
 
     # DFlash (sample_from_anchor=False): slot 0 masked, doc boundary at pos 3 truncated.
-    layout_df, ids_df = BlockLayout(
+    mask_df, ids_df = align_block_targets_for_real(
         anchors,
         positions,
         torch.tensor([[0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]]),
-        4,
-        False,
-    ).for_real(input_ids, seq_mask, doc_ids)
+        input_ids,
+        seq_mask,
+        doc_ids,
+        block_size=4,
+        sample_from_anchor=False,
+    )
     assert ids_df.tolist() == [[11, 12, 13, 14, 14, 15, 16, 17]]
-    assert layout_df.loss_mask.tolist() == [[0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]
+    assert mask_df.tolist() == [[0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]
 
     # DSpark (sample_from_anchor=True): predicts p+1..p+4; doc boundary truncates.
-    layout_ds, ids_ds = BlockLayout(
-        anchors, positions, torch.ones(1, 8), 4, True
-    ).for_real(input_ids, seq_mask, doc_ids)
+    mask_ds, ids_ds = align_block_targets_for_real(
+        anchors,
+        positions,
+        torch.ones(1, 8),
+        input_ids,
+        seq_mask,
+        doc_ids,
+        block_size=4,
+        sample_from_anchor=True,
+    )
     assert ids_ds.tolist() == [[12, 13, 14, 15, 15, 16, 17, 18]]
-    assert layout_ds.loss_mask.tolist() == [[1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]]
+    assert mask_ds.tolist() == [[1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]]
 
 
 def test_compound_loss_mixed_ce_real_and_dpace():
