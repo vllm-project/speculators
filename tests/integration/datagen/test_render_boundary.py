@@ -461,6 +461,28 @@ def _build_with_processor(monkeypatch, conversations: list[list[dict]]) -> HFDat
     )
 
 
+def test_pretokenized_messages_follow_kept_rows():
+    audio = {"type": "audio_url", "audio_url": {"url": "file:///sample.wav"}}
+    messages = [{"role": "user", "content": [audio]}]
+    data = HFDataset.from_dict(
+        {
+            "input_ids": [[1, 2], [3, 4], [5, 6]],
+            "loss_mask": [[0, 0], [0, 1], [0, 1]],
+            "messages": [None, messages, None],
+        }
+    )
+    dataset = build_speculator_training_dataset(
+        data, cast("ProcessorLike", _ProcessorMixinStub()), num_proc=1
+    )
+    assert len(dataset) == 2
+    assert "is_multimodal" not in dataset.column_names
+    audio_row, text_row = [
+        DatasetRecord.from_arrow_row(dataset[i], storage_index=i) for i in range(2)
+    ]
+    assert build_client_item(audio_row)["messages"] == messages
+    assert "messages" not in build_client_item(text_row)
+
+
 def test_processor_text_only_rows_do_not_store_messages(monkeypatch):
     # The trainer only forwards `messages` for multimodal rows, so a text-only
     # prep through a processor-based model should not keep the column.
