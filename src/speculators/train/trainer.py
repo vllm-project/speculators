@@ -326,22 +326,18 @@ class Trainer:
         accum = config.gradient_accumulation_steps
         if accum < 1:
             raise ValueError(f"gradient_accumulation_steps must be >= 1, got {accum}.")
-        if _optimizer_steps_per_epoch(len(train_loader), accum) == 0:
+        steps_per_epoch = _optimizer_steps_per_epoch(len(train_loader), accum)
+        if steps_per_epoch == 0:
             raise ValueError(
                 f"gradient_accumulation_steps={accum} exceeds the number of "
                 f"batches per epoch ({len(train_loader)}); no optimizer step would "
                 "ever run. Lower gradient_accumulation_steps or add more data."
             )
-        self._total_training_steps: int | None = None
-        if model.requires_global_step:
-            self._total_training_steps = (
-                config.max_steps
-                or config.scheduler_total_steps
-                or config.num_epochs
-                * _optimizer_steps_per_epoch(
-                    len(train_loader), config.gradient_accumulation_steps
-                )
-            )
+        self._total_training_steps = (
+            config.max_steps
+            or config.scheduler_total_steps
+            or config.num_epochs * steps_per_epoch
+        )
         self.is_distributed = is_distributed()
         self.resume_from_checkpoint = config.resume_from_checkpoint
         acc = torch.accelerator.current_accelerator()
@@ -678,11 +674,8 @@ class Trainer:
             scheduler.step()
 
     def _model_call_kwargs(self, configured: dict | None) -> dict:
-        kwargs = configured or {}
-        if self._total_training_steps is None:
-            return kwargs
         return dict(
-            kwargs,
+            configured or {},
             global_step=self.global_step,
             total_training_steps=self._total_training_steps,
         )

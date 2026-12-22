@@ -35,7 +35,6 @@ class DSpineDraftModel(DFlashDraftModel):
         "layer_features",
         "block_tokens",
     )
-    requires_global_step: ClassVar[bool] = True
     disable_ddp_buffer_broadcast: ClassVar[bool] = True
 
     def _make_backbone(self, config: DFlashSpeculatorConfig) -> DSpineBackbone:
