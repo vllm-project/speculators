@@ -19,13 +19,11 @@ Two packings cooperate:
   boundaries are ignored on receive), so a slow sample never holds up
   already-arrived samples: zero head-of-line blocking where it matters.
 
-Discovery is response-side (``ResponseManifestSource`` wraps
-``VllmHiddenStatesSource.generate``): the vLLM response carries the transfer
-manifest, so any ``HiddenStatesTransfer`` backend works unchanged. Payload
-fetch, validation, and delete-after-read reuse
-``VllmHiddenStatesSource.load_generated``; batch assembly reuses
-``SpeculatorsDataset.collate_loaded``, keeping the yielded ``BatchType``
-field-for-field identical to the torch path.
+Discovery is response-side: when the source provides a generate/load split,
+generation returns a transfer manifest and payload fetch is separate; otherwise
+the loader falls back to ``source.get_one()``. Batch assembly reuses the
+dataset's collate path to keep yielded ``BatchType`` compatible with the
+torch training path.
 
 Resume is sample-level: the loader records which slice records were consumed
 (``state_dict``); batch boundaries depend on response arrival order, so the
@@ -41,7 +39,10 @@ import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from hs_connectors.device import ensure_thread_context
+try:
+    from hs_connectors.device import ensure_thread_context
+except ImportError:  # pragma: no cover - older connector API
+    from hs_connectors.device import ensure_accelerator_context as ensure_thread_context
 from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, Any
@@ -231,11 +232,13 @@ class StreamingDataLoader:
     def _slice_indices(self, epoch: int) -> np.ndarray:
         """Rank slice of the shuffled dataset (same seeding as Multipack)."""
         lengths = np.asarray(self.dataset.approx_lengths)
-        valid = np.nonzero(lengths <= self.batch_max_length)[0]
+        indices = np.arange(len(lengths))
         rng = np.random.default_rng(seed=self.seed + epoch)
-        shuffled = rng.permutation(valid)
+        shuffled = rng.permutation(indices)
         # Multipack balances replicas via LPT; arrival-order packing cannot,
         # so take a strided split, which balances total tokens in expectation.
+        # Keep overlong samples (do not drop): they are packed as their own
+        # batch, matching the torch sampler's truncation/oversize handling.
         return shuffled[self.rank :: self.world_size]
 
     def state_dict(self) -> dict[str, Any]:
@@ -339,6 +342,7 @@ class StreamingDataLoader:
 
     def close(self) -> None:
         """Cancel in-flight work; safe to call repeatedly."""
+        self._closed = True
         loop = self._loop
         if loop is not None and self._thread is not None and self._thread.is_alive():
             loop.call_soon_threadsafe(loop.stop)
@@ -348,6 +352,11 @@ class StreamingDataLoader:
         if self._fetch_executor is not None:
             self._fetch_executor.shutdown(wait=True, cancel_futures=True)
             self._fetch_executor = None
+        # Unblock a consumer waiting on an empty queue.
+        try:
+            self._queue.put_nowait(_SENTINEL)
+        except Full:
+            pass
 
     # -- pipeline internals ---------------------------------------------------
 
@@ -499,10 +508,37 @@ class StreamingDataLoader:
         co-batch this request's send batch on one vLLM instance.
         """
         headers = {"X-Batch-Id": batch_id} if batch_id is not None else None
+        generate = getattr(self.source, "generate", None)
+        if generate is None:
+            try:
+                if self._generation_guard is not None:
+                    result = await self._generation_guard.run_async(
+                        lambda: asyncio.to_thread(self.source.get_one, record),
+                        description=(
+                            "Streaming generation failed for storage index "
+                            f"{record.storage_index}"
+                        ),
+                    )
+                else:
+                    result = await asyncio.to_thread(self.source.get_one, record)
+            except Exception as exc:  # noqa: BLE001
+                if self.on_missing == "raise":
+                    raise
+                if self.on_missing == "warn":
+                    logger.warning(
+                        "Streaming generation failed for storage index %s: %r; skipping",
+                        record.storage_index,
+                        exc,
+                    )
+                return index, record, SampleUnavailable(
+                    reason=f"Streaming generation failed: {exc!r}",
+                    counts_as_failure=True,
+                )
+            return index, record, result
         try:
             if self._generation_guard is not None:
                 result = await self._generation_guard.run_async(
-                    lambda: self.source.generate(record, extra_headers=headers),
+                    lambda: generate(record, extra_headers=headers),
                     description=(
                         "Streaming generation failed for storage index "
                         f"{record.storage_index}"
@@ -511,7 +547,7 @@ class StreamingDataLoader:
                 if isinstance(result, SampleUnavailable):
                     return index, record, result
                 return index, record, result
-            receipt = await self.source.generate(record, extra_headers=headers)
+            receipt = await generate(record, extra_headers=headers)
         except Exception as exc:  # noqa: BLE001 - one sample must not kill the epoch
             if self.on_missing == "raise":
                 raise
@@ -543,6 +579,10 @@ class StreamingDataLoader:
                 # result straight into the collate path.
                 loaded.append(entry.receipt)
                 continue
+            # Fallback path: source.get_one() already returned loaded payload.
+            if not isinstance(entry.receipt, GenerationReceipt):
+                loaded.append(entry.receipt)
+                continue
             # Mirror the generation guard's retry count (baseline retries the
             # whole round trip; here the fetch half gets the same budget).
             attempts = (
@@ -553,9 +593,12 @@ class StreamingDataLoader:
             last_exc: Exception | None = None
             for attempt in range(1, attempts + 1):
                 try:
-                    loaded.append(
-                        self.source.load_generated(entry.record, entry.receipt)
-                    )
+                    load_generated = getattr(self.source, "load_generated", None)
+                    if load_generated is None:
+                        raise AttributeError(
+                            "source does not implement load_generated(); provide a split generate/load source or get_one() source"
+                        )
+                    loaded.append(load_generated(entry.record, entry.receipt))
                     last_exc = None
                     break
                 except Exception as exc:  # noqa: BLE001 - skip, keep the batch
