@@ -21,7 +21,11 @@ from speculators.losses.eager import (
     reverse_kl_div_loss,
     tv_loss,
 )
-from speculators.models.metrics import compute_accuracy_single_step
+from speculators.models.metrics import (
+    compute_accuracy_single_step,
+    compute_analytical_block_acceptance,
+)
+from speculators.train.utils import normalize_counted_metrics
 
 
 @pytest.mark.parametrize(
@@ -369,6 +373,75 @@ class TestComputeAccuracySingleStep:
         assert cond_correct_1.item() == pytest.approx(2, abs=1e-4)
         assert cond_total_1.item() == pytest.approx(3, abs=1e-4)
 
+    @pytest.mark.parametrize("with_prev_correct", [False, True])
+    def test_masked_counts_match_masked_select(self, with_prev_correct):
+        """Masked counts match selecting the masked positions first.
+
+        The mask is applied with a reduction instead of ``masked_select``,
+        whose output size depends on the mask's values. The counts have to be
+        the ones ``masked_select`` would have produced.
+        """
+        torch.manual_seed(0)
+        pred = torch.randint(0, 4, (1, 64))
+        target = torch.randint(0, 4, (1, 64))
+        loss_mask = torch.randint(0, 2, (1, 64), dtype=torch.bool)
+        prev_correct = (
+            torch.randint(0, 2, (1, 64), dtype=torch.bool)
+            if with_prev_correct
+            else None
+        )
+
+        expected_correct = pred == target
+        expected_cond_total = (
+            prev_correct.sum().float().item()
+            if prev_correct is not None
+            else pred.numel()
+        )
+        if prev_correct is not None:
+            expected_correct = torch.logical_and(prev_correct.clone(), expected_correct)
+        expected_sum = torch.masked_select(expected_correct, loss_mask).sum().item()
+
+        full_correct, full_total, cond_correct, cond_total = (
+            compute_accuracy_single_step(pred, target, loss_mask, prev_correct)
+        )
+
+        assert full_correct.item() == pytest.approx(expected_sum)
+        assert full_total.item() == pytest.approx(loss_mask.sum().item())
+        assert cond_correct.item() == pytest.approx(expected_sum)
+        assert cond_total.item() == pytest.approx(expected_cond_total)
+
+    def test_empty_mask_counts_zero(self):
+        """A mask selecting nothing gives zero counted positions, not a crash."""
+        pred = torch.tensor([[1, 2, 3]])
+        target = torch.tensor([[1, 2, 3]])
+        loss_mask = torch.zeros(1, 3, dtype=torch.bool)
+
+        full_correct, full_total, _cond_correct, _cond_total = (
+            compute_accuracy_single_step(pred, target, loss_mask, prev_correct=None)
+        )
+
+        assert full_correct.item() == 0.0
+        assert full_total.item() == 0.0
+
+    def test_totals_are_separate_tensors(self):
+        """``full_total`` and ``cond_total`` are not the same tensor.
+
+        Callers put both in a metrics dict and reduce them; sharing one storage
+        would make a single in-place reduction count twice.
+        """
+        pred = torch.tensor([[1, 2, 3]])
+        target = torch.tensor([[1, 2, 0]])
+
+        _full_correct, full_total, _cond_correct, cond_total = (
+            compute_accuracy_single_step(
+                pred, target, loss_mask=None, prev_correct=None
+            )
+        )
+
+        assert full_total is not cond_total
+        full_total.add_(1)
+        assert cond_total.item() == 3.0
+
 
 class TestDecayFunctions:
     def test_dflash_anchor_zero_and_exp_values(self):
@@ -437,3 +510,66 @@ class TestBf16GradientPrecision:
 
         rel_err = ((actual - exact).norm() / exact.norm()).item()
         assert rel_err < 0.02, f"{loss_fn.__name__} bf16 gradient error {rel_err:.1%}"
+
+
+def test_analytical_acceptance_ignores_empty_batches_when_normalized():
+    probabilities = torch.tensor([[0.5, 0.5]])
+    empty, _, _ = compute_analytical_block_acceptance(
+        probabilities, torch.zeros_like(probabilities), 2, True
+    )
+    populated, _, _ = compute_analytical_block_acceptance(
+        probabilities, torch.ones_like(probabilities), 2, True
+    )
+
+    assert all(value.item() == 0 for value in empty.values())
+    pooled = {key: (value + populated[key]).item() for key, value in empty.items()}
+    assert normalize_counted_metrics(pooled) == {
+        "accept_rate": 0.5,
+        "accept_len": 1.75,
+    }
+
+
+@pytest.mark.parametrize("mask", [[True, False, True], [False, False, False]])
+def test_masked_loss_reporting_stats(mask):
+    logits = torch.tensor([[2.0, 100.0, 6.0]], requires_grad=True)
+    mask = torch.tensor([mask])
+    positions = torch.arange(3).unsqueeze(0)
+
+    def per_token_loss(logits, targets):
+        return logits
+
+    def decay(pos_idx, **kwargs):
+        return pos_idx + 1
+
+    result = losses.compound_loss(
+        logits, logits, mask, positions, {"test": (per_token_loss, 1.0)}, decay
+    )
+    expected_sum = 20.0 if mask.any() else 0.0
+    assert result.token_count.dtype == torch.int64
+    assert result.token_count.item() == mask.sum().item()
+    assert result.loss.item() == expected_sum
+    result.loss.backward()
+    torch.testing.assert_close(logits.grad, (mask * (positions + 1)).float())
+
+    compound = losses.compound_loss(
+        logits,
+        logits,
+        mask,
+        positions,
+        {"first": (per_token_loss, 0.5), "second": (per_token_loss, 2.0)},
+        decay,
+    )
+    assert compound.token_count.item() == result.token_count.item()
+    assert compound.loss.item() == 2.5 * expected_sum
+    assert {k: v.item() for k, v in compound.term_loss_sums.items()} == {
+        "first_loss": expected_sum,
+        "second_loss": expected_sum,
+    }
+
+
+def test_normalize_counted_metrics_only_averages_unpaired_scalars():
+    metrics = {"loss_sum": 240.0, "loss_total": 110.0, "scalar": 18.0}
+    assert normalize_counted_metrics(metrics, world_size=3, num_batches=2) == {
+        "loss": 240.0 / 110.0,
+        "scalar": 3.0,
+    }

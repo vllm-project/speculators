@@ -1,4 +1,4 @@
-import datetime
+import datetime as dt
 import importlib.metadata
 import logging
 import os
@@ -38,24 +38,39 @@ def resolve_mask_token_id(
     )
     tokenizer = get_tokenizer(processor)
 
-    if tokenizer.mask_token_id is not None:
-        logger.info(f"Using tokenizer mask_token_id={tokenizer.mask_token_id}")
-        return tokenizer.mask_token_id
+    # Not every tokenizer backend defines mask_token_id (MistralCommonBackend
+    # raises AttributeError), so read it like the pad/eos/unk fallbacks below.
+    tokenizer_mask_token_id = getattr(tokenizer, "mask_token_id", None)
+    if tokenizer_mask_token_id is not None:
+        logger.info(f"Using tokenizer mask_token_id={tokenizer_mask_token_id}")
+        return tokenizer_mask_token_id
 
     if len(tokenizer) < vocab_size:
-        tokenizer.add_special_tokens({"mask_token": "<|MASK|>"})
-        added_id: int = tokenizer.mask_token_id  # type: ignore[assignment]
-        logger.warning(
-            f"Added <|MASK|> to tokenizer, mask_token_id={added_id} "
-            f"(tokenizer len={len(tokenizer)}, vocab_size={vocab_size})"
-        )
-        return added_id
+        try:
+            tokenizer.add_special_tokens({"mask_token": "<|MASK|>"})
+        except NotImplementedError:
+            # MistralCommonBackend can't add tokens; use the fallbacks below.
+            logger.warning(
+                f"{type(tokenizer).__name__} cannot add a <|MASK|> token; "
+                "falling back to pad/eos/unk."
+            )
+        else:
+            added_id: int = tokenizer.mask_token_id  # type: ignore[assignment]
+            logger.warning(
+                f"Added <|MASK|> to tokenizer, mask_token_id={added_id} "
+                f"(tokenizer len={len(tokenizer)}, vocab_size={vocab_size}). "
+                "This id may map to an untrained embedding row; pass "
+                "--mask-token-id explicitly if the verifier has an unused "
+                "slot that was never trained."
+            )
+            return added_id
 
     for token_name in ("pad_token_id", "eos_token_id", "unk_token_id"):
         token_id = getattr(tokenizer, token_name, None)
         if token_id is not None:
             warnings.warn(
-                f"Tokenizer does not have mask_token and no unused embedding slots. "
+                "Tokenizer has no mask_token and no <|MASK|> token could be added "
+                "(no unused embedding slots, or the tokenizer can't add tokens). "
                 f"Using {token_name}={token_id} as fallback.",
                 stacklevel=2,
             )
@@ -63,12 +78,13 @@ def resolve_mask_token_id(
 
     raise ValueError(
         "Could not resolve mask_token_id: no --mask-token-id provided, tokenizer has "
-        "no mask_token, no unused embedding slots, and no pad/eos/unk fallback tokens."
+        "no mask_token, no <|MASK|> token could be added (no unused embedding slots, "
+        "or the tokenizer can't add tokens), and no pad/eos/unk fallback tokens."
     )
 
 
 def normalize_counted_metrics(
-    metrics: dict[str, float], world_size: int = 1
+    metrics: dict[str, float], world_size: int = 1, *, num_batches: int = 1
 ) -> dict[str, float]:
     """Normalize metrics after ReduceOp.SUM across ranks.
 
@@ -78,7 +94,7 @@ def normalize_counted_metrics(
     The raw sum/total keys are removed.
 
     Any remaining metrics (not part of a sum/total pair) are divided
-    by world_size to compute the average across ranks.
+    by the number of batches and ranks to compute their average.
     """
     normalized_keys: set[str] = set()
     for tk in [k for k in metrics if k.endswith("_total")]:
@@ -91,10 +107,11 @@ def normalize_counted_metrics(
             normalized_keys.add(prefix)
         del metrics[tk]
 
-    if world_size > 1:
+    scalar_count = num_batches * world_size
+    if scalar_count > 1:
         for k in metrics:
             if k not in normalized_keys:
-                metrics[k] /= world_size
+                metrics[k] /= scalar_count
 
     return metrics
 
@@ -104,7 +121,8 @@ def _save_speculators_patch(save_dir: Path, repo_root: Path | None, sha: str) ->
         return
     try:
         diff = git_diff(repo_root)
-        content = f"# repo: {repo_root} ({sha})\n{diff}"
+        body = "# git diff failed" if diff is None else diff
+        content = f"# repo: {repo_root} ({sha})\n{body}"
         atomic_write(save_dir / "speculators.patch", content)
     except OSError:
         logger.warning("Failed to save speculators.patch", exc_info=True)
@@ -130,7 +148,7 @@ def save_train_command(save_path: str, argv: list[str] | None = None) -> None:
 
     header = "\n".join(
         [
-            f"# Timestamp: {datetime.datetime.now(datetime.timezone.utc).isoformat()}",
+            f"# Timestamp: {dt.datetime.now(dt.UTC).isoformat()}",
             f"# Git SHA: {sha}",
             f"# World size: {os.environ.get('WORLD_SIZE', '1')}",
             *pkg_versions,

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -7,17 +8,25 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 from textwrap import indent
 
 import pytest
+from datasets import Dataset as HFDataset
+from datasets import load_dataset
 from loguru import logger
 from PIL import Image
 
-from speculators.data_generation.preprocessing import load_raw_dataset
+from speculators.data_generation.configs import (
+    DATASET_CONFIGS,
+    _normalize_sharegpt4v_coco,
+)
+from speculators.provenance import find_repo_root, git_sha
 
 __all__ = [
     "SCRIPTS_DIR",
@@ -27,6 +36,7 @@ __all__ = [
     "launch_vllm_server",
     "launch_vllm_server_context",
     "purge_newfiles",
+    "run_benchmark",
     "run_data_generation_offline",
     "run_prepare_data",
     "run_stitch_mtp",
@@ -122,7 +132,7 @@ def wait_for_server(
                 "before becoming ready"
             )
         try:
-            with urllib.request.urlopen(url, timeout=5) as resp:  # noqa: S310
+            with urllib.request.urlopen(url, timeout=5) as resp:
                 healthy = resp.status == 200
         except (urllib.error.URLError, ConnectionError, OSError):
             healthy = False
@@ -307,6 +317,14 @@ def launch_mooncake_master_context(port: int):
         stop_mooncake_master(process)
 
 
+def load_sharegpt4v_coco_fixture() -> HFDataset:
+    """Load raw multimodal fixture data for pipeline tests, not on-policy training."""
+    config = DATASET_CONFIGS["sharegpt4v_coco"]
+    return load_dataset(config.hf_path, name=config.subset, split=config.split).filter(
+        config.filter_fn
+    )
+
+
 def setup_dummy_sharegpt4v_coco(coco_dir: Path):
     """Enable ShareGPT4V to be used without downloading the actual COCO dataset."""
     coco_dir.mkdir(parents=True, exist_ok=True)
@@ -315,7 +333,7 @@ def setup_dummy_sharegpt4v_coco(coco_dir: Path):
     dummy_image_path = coco_dir / "dummy.png"
     dummy_image.save(dummy_image_path)
 
-    raw_dataset, normalize_fn = load_raw_dataset("sharegpt4v_coco")
+    raw_dataset = load_sharegpt4v_coco_fixture()
 
     # Use symlinks to avoid copying the image
     for raw_path in raw_dataset["image"]:
@@ -336,10 +354,22 @@ def run_prepare_data(
     render_endpoint: str | None = None,
     skip_token_freq: bool = True,
 ):
-    """Tokenize data using prepare_data.py."""
+    """Tokenize data using the speculators prepare-data command."""
+    if data == "sharegpt4v_coco":
+        # Preserve the existing off-policy multimodal test fixture as an explicit
+        # conversation file. Production preparation no longer resolves presets.
+        fixture = load_sharegpt4v_coco_fixture()
+        fixture = fixture.map(_normalize_sharegpt4v_coco, keep_in_memory=True)
+        fixture_path = data_path.with_suffix(".jsonl")
+        fixture_path.parent.mkdir(parents=True, exist_ok=True)
+        fixture.select_columns(["conversations"]).to_json(str(fixture_path))
+        data = str(fixture_path)
+
     cmd = [
         sys.executable,
-        str(SCRIPTS_DIR / "prepare_data.py"),
+        "-m",
+        "speculators",
+        "prepare-data",
         "--model",
         model,
         "--data",
@@ -359,7 +389,7 @@ def run_prepare_data(
     result = subprocess.run(  # noqa: S603
         cmd, check=False, timeout=timeout
     )
-    assert result.returncode == 0, "prepare_data.py failed"
+    assert result.returncode == 0, "speculators prepare-data failed"
 
 
 def run_data_generation_offline(
@@ -374,7 +404,9 @@ def run_data_generation_offline(
 ):
     datagen_cmd = [
         sys.executable,
-        str(SCRIPTS_DIR / "data_generation_offline.py"),
+        "-m",
+        "speculators",
+        "generate-offline-data",
         "--preprocessed-data",
         str(data_path),
         "--endpoint",
@@ -397,7 +429,7 @@ def run_data_generation_offline(
         datagen_cmd, stderr=subprocess.PIPE, text=True, check=False, timeout=timeout
     )
     assert result.returncode == 0, (
-        f"data_generation_offline.py failed:\n{result.stderr}"
+        f"speculators generate-offline-data failed:\n{result.stderr}"
     )
 
 
@@ -425,7 +457,9 @@ def run_training(
 ):
     train_cmd = [
         sys.executable,
-        str(SCRIPTS_DIR / "train.py"),
+        "-m",
+        "speculators",
+        "train",
         "--verifier-name-or-path",
         model,
         "--data-path",
@@ -475,7 +509,7 @@ def run_training(
     result = subprocess.run(  # noqa: S603
         train_cmd, stderr=subprocess.PIPE, text=True, check=False, timeout=timeout
     )
-    assert result.returncode == 0, f"train.py failed:\n{result.stderr}"
+    assert result.returncode == 0, f"speculators train failed:\n{result.stderr}"
 
 
 def run_stitch_mtp(
@@ -486,7 +520,9 @@ def run_stitch_mtp(
 ):
     cmd = [
         sys.executable,
-        str(SCRIPTS_DIR / "stitch_mtp.py"),
+        "-m",
+        "speculators",
+        "stitch-mtp",
         str(finetuned_checkpoint),
         verifier_path,
         "--output-path",
@@ -496,7 +532,186 @@ def run_stitch_mtp(
     result = subprocess.run(  # noqa: S603
         cmd, capture_output=True, text=True, check=False, timeout=timeout
     )
-    assert result.returncode == 0, f"stitch_mtp.py failed:\n{result.stderr}"
+    assert result.returncode == 0, f"speculators stitch-mtp failed:\n{result.stderr}"
+
+
+_SQUASH_PR_RE = re.compile(r"\(#(\d+)\)\s*$")
+
+
+def _ci_pr_number(commit: str) -> str:
+    """Return the PR number for this build, or ``""`` if unknown.
+
+    PR builds get it from ``BUILDKITE_PULL_REQUEST``.  Builds of ``main``
+    (e.g. nightlies) fall back to the squash-merge subject, which ends in
+    ``(#NNNN)``.
+    """
+    pr = os.environ.get("BUILDKITE_PULL_REQUEST", "")
+    if pr and pr != "false":
+        return pr
+    repo_root = find_repo_root(Path(__file__))
+    if repo_root is None:
+        return ""
+    try:
+        subject = subprocess.run(  # noqa: S603
+            ["git", "log", "-1", "--format=%s", commit or "HEAD"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            cwd=repo_root,
+            timeout=5,
+            check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    match = _SQUASH_PR_RE.search(subject)
+    return match.group(1) if match else ""
+
+
+def _emit_ci_metric(
+    metrics_dict: dict, extra_labels: dict[str, str] | None = None
+) -> None:
+    """Write one ``(metric, value, labels)`` record per numeric metric.
+
+    Activated by the ``SPECULATORS_METRICS_DIR`` env-var.  Labels are
+    auto-populated from the CI environment (Buildkite / GitHub Actions)
+    and the current pytest context.
+    """
+    metrics_dir = os.environ.get("SPECULATORS_METRICS_DIR")
+    if not metrics_dir:
+        return
+    try:
+        test_name = os.environ.get("PYTEST_CURRENT_TEST", "unknown")
+        if " " in test_name:
+            test_name = test_name.rsplit(" ", 1)[0]
+        parts = test_name.split("::")
+        test_id = parts[-1] if len(parts) > 1 else test_name
+        test_file = parts[0] if len(parts) > 1 else ""
+
+        labels = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "git_sha": (
+                os.environ.get("BUILDKITE_COMMIT")
+                or git_sha(find_repo_root(Path(__file__)))
+            ),
+            "git_sha_short": (
+                os.environ.get("BUILDKITE_COMMIT")
+                or git_sha(find_repo_root(Path(__file__)))
+            )[:8],
+            "branch": os.environ.get(
+                "BUILDKITE_BRANCH",
+                os.environ.get("GITHUB_REF_NAME", ""),
+            ),
+            "build_url": os.environ.get(
+                "BUILDKITE_BUILD_URL",
+                os.environ.get("GITHUB_RUN_URL", ""),
+            ),
+            "pr_number": _ci_pr_number(os.environ.get("BUILDKITE_COMMIT", "")),
+            "test_id": test_id,
+            "test_file": test_file,
+            "node_name": os.environ.get("NODE_NAME", ""),
+            "python_version": os.environ.get("PYTHON_VERSION", ""),
+            "vllm_version": os.environ.get("VLLM_VERSION", ""),
+            "transformers_version": os.environ.get("TRANSFORMERS_VERSION", ""),
+        }
+        if extra_labels:
+            labels.update(extra_labels)
+
+        records = [
+            {"metric": key, "value": value, **labels}
+            for key, value in metrics_dict.items()
+            if isinstance(value, (int, float))
+        ]
+
+        out_dir = Path(metrics_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / f"{uuid.uuid4().hex}.json"
+        out_file.write_text(json.dumps(records))
+    except (OSError, ImportError, KeyError):
+        logger.opt(exception=True).debug("Failed to emit CI metric")
+
+
+def run_benchmark(
+    tmp_path: Path,
+    speculator_type: str,
+    verifier: str = "Qwen/Qwen3-8B",
+    total_seq_len: int = 4096,
+    warmup_steps: int = 5,
+    measured_steps: int = 20,
+    extra_train_args: list[str] | None = None,
+    timeout: float = 20 * 60,
+) -> dict[str, float]:
+    """Run ``scripts/benchmark.py`` and emit timing metrics.
+
+    Returns the flat dict of ``{metric_name: mean_value}`` for assertions.
+    """
+    benchmark_script = str(SCRIPTS_DIR / "benchmark.py")
+    output_file = str(tmp_path / "benchmark_results.json")
+
+    cmd = [
+        sys.executable,
+        benchmark_script,
+        "run",
+        "--synthetic",
+        "--warmup-steps",
+        str(warmup_steps),
+        "--measured-steps",
+        str(measured_steps),
+        "--output",
+        output_file,
+        "--",
+        "--speculator-type",
+        speculator_type,
+        "--verifier-name-or-path",
+        verifier,
+        "--total-seq-len",
+        str(total_seq_len),
+    ]
+    if extra_train_args:
+        cmd.extend(extra_train_args)
+
+    logger.info("benchmark command:\n    {}", " ".join(cmd))
+
+    result = subprocess.run(  # noqa: S603
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+    logger.info("benchmark output:\n{}", indent(result.stdout, "    "))
+    assert result.returncode == 0, (
+        f"benchmark.py exited with non-zero return code: {result.returncode}"
+    )
+
+    with Path(output_file).open(encoding="utf-8") as f:
+        results = json.load(f)
+
+    metrics_dict: dict[str, float] = {}
+    for key, stats in results["timing"].items():
+        metrics_dict[f"bench_{key}"] = stats["mean"]
+    agg = results["aggregate"]
+    metrics_dict["bench_effective_tokens_per_s"] = agg["effective_rank0_tokens_per_s"]
+    if results["memory"]["per_rank"]:
+        metrics_dict["bench_peak_allocated_mb"] = results["memory"]["per_rank"][0][
+            "peak_allocated_mb"
+        ]
+
+    prov = results.get("provenance", {})
+    gpu_info = prov.get("gpu_info", [])
+    config = results.get("config", {})
+    _emit_ci_metric(
+        metrics_dict,
+        extra_labels={
+            "gpu_name": gpu_info[0]["name"] if gpu_info else "unknown",
+            "hostname": prov.get("hostname", "unknown"),
+            "speculator_type": config.get("speculator_type", ""),
+            "optimizer": config.get("optimizer", ""),
+            "total_seq_len": str(config.get("total_seq_len", "")),
+            "num_gpus": str(config.get("num_gpus_used", "")),
+        },
+    )
+
+    return metrics_dict
 
 
 def run_vllm_engine(
@@ -582,6 +797,8 @@ def run_vllm_engine(
     logger.info("outputs_token_ids: {}", outputs_token_ids)
     logger.info("metrics_dict: {}", metrics_dict)
 
+    _emit_ci_metric(metrics_dict)
+
     for output_token_ids in outputs_token_ids:
         # If max_tokens is 100 or less, make sure the output length is max_tokens
         assert max_tokens > 100 or len(output_token_ids) == max_tokens
@@ -596,3 +813,5 @@ def run_vllm_engine(
             assert acci >= thresholdi, (
                 f"Acceptance {acci} at token {i} is less than threshold {thresholdi}"
             )
+
+    return metrics_dict

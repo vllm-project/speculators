@@ -1,5 +1,5 @@
 import argparse
-import datetime
+import datetime as dt
 import hashlib
 import json
 import os
@@ -81,6 +81,17 @@ DEFAULT_RENDER_THREAD_ENV = {
 }
 
 
+# The standalone vLLM environment does not import speculators.
+QWEN4_MODEL_TYPES = (
+    "qwen4",
+    "qwen4_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
+)
+
+
 def _usable_cpu_count() -> int:
     """Return the CPUs available to this process, respecting affinity."""
     if hasattr(os, "process_cpu_count"):  # Python 3.13+
@@ -91,7 +102,7 @@ def _usable_cpu_count() -> int:
 
 
 def _preprocessing_workers(cpus: int) -> int:
-    """Mirror prepare_data.py's shared render CPU budget."""
+    """Mirror prepare-data's shared render CPU budget."""
     return max(
         1,
         min(
@@ -214,10 +225,9 @@ def parse_args():
         nargs="+",
         help=(
             "(Optional) Space-separated list of integer layer "
-            "ids. Defaults to "
-            "[2, num_hidden_layers // 2, num_hidden_layers - 3]."
-            " Note: if set, you must also pass the same value "
-            "into the training process"
+            "ids. Defaults to [2, n // 2, n - 3, n], where n is the "
+            "verifier's capture depth. Pass any explicit ids into "
+            "the training process too."
         ),
     )
     train_parser.add_argument(
@@ -225,9 +235,8 @@ def parse_args():
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "Append the last layer (num_hidden_layers) to "
-            "target_layer_ids for verifier hidden states "
-            "extraction. Default: True"
+            "Append the final hidden-state id (the verifier's capture "
+            "depth) to explicit target layer ids. Enabled by default."
         ),
     )
     train_parser.add_argument(
@@ -310,11 +319,14 @@ def _save_vllm_command(
     prov_dir: Path,
     cmd: list[str],
     sha: str,
-    diff: str,
+    diff: str | None,
     vllm_ver: str,
 ) -> None:
-    sha_label = f"{sha} (dirty)" if diff else sha
-    ts = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+    if diff is None:
+        sha_label = f"{sha} (diff unavailable)"
+    else:
+        sha_label = f"{sha} (dirty)" if diff else sha
+    ts = dt.datetime.now(tz=dt.UTC).isoformat()
     header = "\n".join(
         [
             f"# Timestamp: {ts}",
@@ -333,11 +345,12 @@ def _save_vllm_patch(
     prov_dir: Path,
     vllm_repo: str | None,
     sha: str,
-    diff: str,
+    diff: str | None,
     vllm_ver: str,
 ) -> None:
     if vllm_repo:
-        content = f"# repo: {vllm_repo} ({sha})\n{diff}\n"
+        body = "# git diff failed" if diff is None else diff
+        content = f"# repo: {vllm_repo} ({sha})\n{body}\n"
     else:
         content = f"# vllm {vllm_ver} (wheel install, no git repo found)\n"
     atomic_write(prov_dir / "vllm.patch", content)
@@ -450,14 +463,18 @@ def _build_train_cmd(args, vllm_args):
         args.model,
         trust_remote_code=args.trust_remote_code,
     )
+    outer_model_type = getattr(config, "model_type", None)
     if hasattr(config, "text_config"):
         config = config.text_config
-    num_hidden_layers = config.num_hidden_layers
+    # Looped Transformers configs expose logical depth separately.
+    capture_depth = (
+        getattr(config, "total_num_hidden_layers", None) or config.num_hidden_layers
+    )
 
     if args.target_layer_ids:
         target_layer_ids = args.target_layer_ids
-        if args.include_last_layer and num_hidden_layers not in target_layer_ids:
-            target_layer_ids.append(num_hidden_layers)
+        if args.include_last_layer and capture_depth not in target_layer_ids:
+            target_layer_ids.append(capture_depth)
         warnings.warn(
             f"Using custom target layer ids {target_layer_ids}. These "
             "must also be explicitly passed into the training script.",
@@ -466,28 +483,37 @@ def _build_train_cmd(args, vllm_args):
     else:
         target_layer_ids = [
             2,
-            num_hidden_layers // 2,
-            num_hidden_layers - 3,
-            num_hidden_layers,
+            capture_depth // 2,
+            capture_depth - 3,
+            capture_depth,
         ]
-    # Layer id ``num_hidden_layers`` (the final hidden state) is valid: the
+    # Layer id ``capture_depth`` (the final hidden state) is valid: the
     # default above and --include-last-layer both emit it.
     if (
         min(target_layer_ids) < 0
-        or max(target_layer_ids) > num_hidden_layers
+        or max(target_layer_ids) > capture_depth
         or len(set(target_layer_ids)) != len(target_layer_ids)
     ):
         raise ValueError(
             f"Invalid target layer ids {target_layer_ids}; ids must be "
-            f"distinct and within [0, {num_hidden_layers}]."
+            f"distinct and within [0, {capture_depth}]."
         )
+
+    model_type = str(
+        getattr(config, "model_type", None) or outer_model_type or ""
+    ).lower()
+    draft_hf_config: dict[str, object] = {
+        "eagle_aux_hidden_state_layer_ids": target_layer_ids,
+    }
+    if model_type in QWEN4_MODEL_TYPES:
+        # Requires vLLM extraction support for hc_mix. The stream mean is
+        # not the final mixer output consumed by Qwen4's LM head.
+        draft_hf_config["aux_hidden_state"] = "hc_mix"
 
     speculative_config = {
         "method": "extract_hidden_states",
         "num_speculative_tokens": 1,
-        "draft_model_config": {
-            "hf_config": {"eagle_aux_hidden_state_layer_ids": target_layer_ids}
-        },
+        "draft_model_config": {"hf_config": draft_hf_config},
     }
     backend_cls = _backend_registry[args.hidden_states_backend]
     kv_transfer_config = backend_cls.build_kv_transfer_config(args)

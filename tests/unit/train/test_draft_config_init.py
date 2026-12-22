@@ -1,4 +1,4 @@
-"""Tests for the draft-model initialization sources in ``scripts/train.py``.
+"""Tests for the draft-model initialization sources in ``speculators train``.
 
 Covers the three mutually exclusive init paths and their guard rails:
 - ``--draft-config``: decoder ``transformer_layer_config`` loaded from a file,
@@ -19,10 +19,12 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from transformers import DeepseekV3Config
 from transformers.integrations.heterogeneity.configuration_utils import (
     AmbiguousGlobalPerLayerAttributeError,
 )
 from transformers.models.llama.configuration_llama import LlamaConfig
+from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from speculators import SpeculatorsConfig, VerifierConfig
@@ -61,10 +63,10 @@ def _parse(monkeypatch, extra: list[str]) -> argparse.Namespace:
 
 
 def _make_eagle3_config(verifier_name_or_path: str | None = "some-verifier"):
+    tl_config = LlamaConfig(**TINY_LLAMA_KWARGS)
+    tl_config._attn_implementation = "eager"
     return Eagle3SpeculatorConfig(
-        transformer_layer_config=LlamaConfig(
-            **{"_attn_implementation": "eager", **TINY_LLAMA_KWARGS}
-        ),
+        transformer_layer_config=tl_config,
         draft_vocab_size=64,
         norm_before_residual=False,
         embed_requires_grad=False,
@@ -208,7 +210,8 @@ def test_create_layer_config_layer_types(
     enabled unless every layer opts into full attention."""
     verifier = _make_verifier_namespace()
     with patch(
-        "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
+        "speculators.train.cli.AutoConfig.from_pretrained",
+        return_value=verifier,
     ):
         config = create_transformer_layer_config(
             "target",
@@ -228,7 +231,8 @@ def test_create_layer_config_rejects_out_of_range_indices(bad_indices):
     verifier = _make_verifier_namespace()
     with (
         patch(
-            "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
+            "speculators.train.cli.AutoConfig.from_pretrained",
+            return_value=verifier,
         ),
         pytest.raises(ValueError, match="valid draft layer ids"),
     ):
@@ -240,6 +244,62 @@ def test_create_layer_config_rejects_out_of_range_indices(bad_indices):
             sliding_window=2048,
             full_attention_indices=bad_indices,
         )
+
+
+def _layer_config_for(verifier):
+    with patch(
+        "speculators.train.cli.AutoConfig.from_pretrained",
+        return_value=verifier,
+    ):
+        return create_transformer_layer_config(
+            "target",
+            num_layers=1,
+            draft_arch="qwen3",
+            hidden_act="silu",
+            sliding_window=2048,
+            full_attention_indices=[0],
+        )
+
+
+@pytest.mark.parametrize(
+    "attr",
+    ["layer_norm_epsilon", "norm_eps", "layer_norm_eps", "norm_epsilon"],
+)
+def test_create_layer_config_resolves_norm_eps_alias(attr):
+    """Verifiers that name the norm epsilon something other than rms_norm_eps
+    seed the draft rms_norm_eps from that attribute."""
+    verifier = _make_verifier_namespace(**{attr: 3e-5})
+    del verifier.rms_norm_eps
+    assert _layer_config_for(verifier).rms_norm_eps == 3e-5
+
+
+def test_create_layer_config_skips_none_norm_eps():
+    """A ``None`` rms_norm_eps falls through to the next alias."""
+    verifier = _make_verifier_namespace(rms_norm_eps=None, layer_norm_eps=3e-5)
+    assert _layer_config_for(verifier).rms_norm_eps == 3e-5
+
+
+def test_create_layer_config_missing_norm_eps_raises():
+    verifier = _make_verifier_namespace()
+    del verifier.rms_norm_eps
+    with pytest.raises(AttributeError, match="--draft-config"):
+        _layer_config_for(verifier)
+
+
+def test_create_layer_config_nemotron_h_verifier():
+    """NemotronH exposes layer_norm_epsilon and no rms_norm_eps."""
+    verifier = NemotronHConfig(
+        vocab_size=128,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        layer_norm_epsilon=3e-5,
+    )
+    assert not hasattr(verifier, "rms_norm_eps")
+    config = _layer_config_for(verifier)
+    assert config.rms_norm_eps == 3e-5
+    assert config.hidden_act == "silu"
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +435,76 @@ def test_load_draft_config_missing_model_type_raises(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="model_type"):
         load_draft_transformer_layer_config(str(tmp_path), "dummy-verifier")
+
+
+TINY_DENSE_MLA_KWARGS: dict[str, Any] = {
+    "vocab_size": 100,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 8,
+    "max_position_embeddings": 64,
+    "rms_norm_eps": 1e-6,
+    "tie_word_embeddings": False,
+    "q_lora_rank": 16,
+    "kv_lora_rank": 8,
+    "qk_nope_head_dim": 8,
+    "qk_rope_head_dim": 4,
+    "v_head_dim": 8,
+    "rope_interleave": True,
+    "layer_types": ["full_attention", "full_attention"],
+}
+
+
+def test_load_draft_config_rejects_moe(tmp_path):
+    DeepseekV3Config(first_k_dense_replace=0).save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="MoE"):
+        load_draft_transformer_layer_config(
+            str(tmp_path), "dummy", speculator_type="dflash"
+        )
+
+
+def _save_dense_mla_draft_config(tmp_path):
+    DeepseekV3Config(
+        n_routed_experts=0,
+        first_k_dense_replace=TINY_DENSE_MLA_KWARGS["num_hidden_layers"],
+        **TINY_DENSE_MLA_KWARGS,
+    ).save_pretrained(tmp_path)
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark", None])
+def test_load_draft_config_dense_mla_accepted_for_dflash_family(
+    tmp_path, monkeypatch, speculator_type
+):
+    _save_dense_mla_draft_config(tmp_path)
+    _patch_verifier(monkeypatch, hidden_size=64, vocab_size=100)
+
+    out = load_draft_transformer_layer_config(
+        str(tmp_path), "dummy-verifier", speculator_type=speculator_type
+    )
+
+    assert isinstance(out, DeepseekV3Config)
+    assert out.head_dim == out.qk_rope_head_dim == 4
+
+
+@pytest.mark.parametrize(
+    "speculator_type", ["dflash2", "xpress", "eagle3", "peagle", "mtp"]
+)
+def test_load_draft_config_dense_mla_with_wrong_speculator_type_raises(
+    tmp_path, monkeypatch, speculator_type
+):
+    """A dense_mla decoder with non-MLA speculators (e.g. dflash2) would
+    train GQA layers yet save them under model_type deepseek_v3; the
+    combination is rejected."""
+    _save_dense_mla_draft_config(tmp_path)
+    _patch_verifier(monkeypatch, hidden_size=64, vocab_size=100)
+
+    with pytest.raises(ValueError, match="deepseek_v3"):
+        load_draft_transformer_layer_config(
+            str(tmp_path), "dummy-verifier", speculator_type=speculator_type
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +693,10 @@ def _capture_full_attention_indices(
         mask_token_id=None,
         trust_remote_code=False,
         draft_mrope_full_head_hack=True,
+        # production args come from TrainConfig.flatten(), which always
+        # carries the dense_mla LoRA-rank overrides (None when unset).
+        q_lora_rank=None,
+        kv_lora_rank=None,
     )
     build_draft_model(args, _FakeModel, None, None, 128)  # type: ignore[arg-type]
     return captured["full_attention_indices"]
@@ -575,7 +709,6 @@ def _capture_full_attention_indices(
         ("dspark", [], []),
         ("dflash", [1], [1]),
         ("eagle3", [], []),
-        ("peagle", [], []),
         ("eagle3", [0, 2], [0, 2]),
     ],
 )
@@ -597,7 +730,8 @@ def test_build_draft_model_routing(
 
 def _create_layer_config_for(verifier: SimpleNamespace):
     with patch(
-        "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
+        "speculators.train.cli.AutoConfig.from_pretrained",
+        return_value=verifier,
     ):
         return create_transformer_layer_config(
             "target",

@@ -22,20 +22,34 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def wait_for_lock(lock_path: str, timeout: float = 10.0, poll_interval: float = 0.1):
+DEFAULT_LOCK_TIMEOUT = 120.0
+
+
+def wait_for_lock(
+    lock_path: str,
+    timeout: float = DEFAULT_LOCK_TIMEOUT,
+    poll_interval: float = 0.001,
+):
     fd = os.open(lock_path, os.O_RDWR)
     try:
         deadline = time.monotonic() + timeout
+        # The writer holds this lock only for the duration of the hidden-state
+        # file write, which is typically well under a millisecond. Start with a
+        # short spin and back off towards ``poll_interval`` so a released lock is
+        # noticed promptly instead of after a full sleep quantum.
+        delay = min(poll_interval, 0.00005)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise TimeoutError(
-                        f"Timed out waiting for lock: {lock_path}"
+                        f"Timed out after {timeout}s waiting for lock: {lock_path}"
                     ) from None
-                time.sleep(poll_interval)
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 1.5, poll_interval)
     except BaseException:
         os.close(fd)
         raise
@@ -54,8 +68,10 @@ class HiddenStatesTransfer(ABC):
         """Return a previously cached sample, or ``None``."""
 
     @abstractmethod
-    def get_generated(self, handle: str) -> dict[str, torch.Tensor] | None:
-        """Retrieve a freshly generated sample by its vLLM-returned handle."""
+    def get_generated(
+        self, hs_transfer_params: dict[str, Any]
+    ) -> dict[str, torch.Tensor] | None:
+        """Retrieve a sample using vLLM's complete transfer parameters."""
 
     def delete(self, handle: str) -> None:  # noqa: B027
         """Clean up a generated sample (e.g. delete a temp file)."""
@@ -140,7 +156,12 @@ class FileTransfer(HiddenStatesTransfer):
         path = self.hidden_states_path / f"hs_{file_idx}.safetensors"
         return _load_hs_file(path)
 
-    def get_generated(self, handle: str) -> dict[str, torch.Tensor] | None:
+    def get_generated(
+        self, hs_transfer_params: dict[str, Any]
+    ) -> dict[str, torch.Tensor] | None:
+        handle = hs_transfer_params.get("hidden_states_path") or hs_transfer_params.get(
+            "handle"
+        )
         return _load_hs_file(Path(handle))
 
     def delete(self, handle: str) -> None:
@@ -235,8 +256,10 @@ class FP8Transfer(FileTransfer):
     def get_cached(self, file_idx: int) -> dict[str, torch.Tensor] | None:
         return self._dequantize(super().get_cached(file_idx))
 
-    def get_generated(self, handle: str) -> dict[str, torch.Tensor] | None:
-        return self._dequantize(super().get_generated(handle))
+    def get_generated(
+        self, hs_transfer_params: dict[str, Any]
+    ) -> dict[str, torch.Tensor] | None:
+        return self._dequantize(super().get_generated(hs_transfer_params))
 
 
 def _add_argument_if_absent(
@@ -321,8 +344,10 @@ class MooncakeTransfer(HiddenStatesTransfer):
     def get_cached(self, file_idx: int) -> dict[str, torch.Tensor] | None:  # noqa: ARG002
         return None
 
-    def get_generated(self, handle: str) -> dict[str, torch.Tensor] | None:
-        return self.store.get_sample(handle)
+    def get_generated(
+        self, hs_transfer_params: dict[str, Any]
+    ) -> dict[str, torch.Tensor] | None:
+        return self.store.get_sample(hs_transfer_params)
 
     def delete(self, handle: str) -> None:
         self.store.delete_sample(handle)
@@ -354,7 +379,7 @@ class MooncakeBackend(HiddenStatesBackend):
         _add_argument_if_absent(
             parser,
             "--mooncake-protocol",
-            choices=["tcp", "rdma"],
+            choices=["tcp", "rdma", "ascend"],
             default="tcp",
             help="Mooncake transport protocol. Used with backend=mooncake.",
         )

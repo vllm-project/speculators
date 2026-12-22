@@ -8,7 +8,7 @@ This tutorial walks you through regenerating assistant responses in an existing 
 
 **Prerequisites:**
 
-- Python 3.10+
+- Python 3.11+
 - CUDA-capable GPU(s)
 - `vllm` installed (`uv pip install "vllm>=0.19.1"`)
 
@@ -199,4 +199,4 @@ After regenerating your dataset:
 2. **Evaluate performance** - See [Evaluating Performance](evaluating_performance.md)
 3. **Deploy to production** - See [Serve in vLLM](serve_vllm.md)
 
-For the full list of arguments for both scripts, see the [response_regeneration CLI reference](/cli/response_regeneration.md).
+For the full list of arguments for both scripts, see the [response_regeneration CLI reference](../../cli/response_regeneration.md).

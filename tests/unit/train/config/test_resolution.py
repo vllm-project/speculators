@@ -1,7 +1,7 @@
 """Resolution seam tests plus the example-recipe back-compat suite.
 
 The recipe suite is the central backward-compatibility guard: each real
-``examples/train/*.sh`` recipe's ``train.py`` invocation is extracted (bash does
+``examples/train/*.sh`` recipe's training invocation is extracted (bash does
 the variable expansion and word-splitting, exactly as a user's shell would) and
 run through :meth:`TrainConfig.resolve`; the flags it sets must resolve to their
 expected values in the flat dict. A renamed, dropped, or retyped flag breaks a
@@ -278,7 +278,7 @@ def test_mismatched_algorithm_block_warns_via_yaml(tmp_path):
     config_path = _write(tmp_path, "train:\n  dflash:\n    block_size: 16\n")
     with pytest.warns(UserWarning, match="does not use the 'dflash'"):
         TrainConfig.from_sources(
-            cli={"verifier_name_or_path": "m", "speculator_type": "peagle"},
+            cli={"verifier_name_or_path": "m", "speculator_type": "eagle3"},
             config_path=config_path,
             argv=["train.py"],
         )
@@ -402,11 +402,12 @@ def test_resolve_dflash2_flags_and_derived_defaults():
             "12",
             "--selector-loss-alpha",
             "0.3",
+            "--selector-miss-policy",
+            "strict",
         ]
     )
     flat = cfg.flatten()
     assert flat["num_layers"] == 5
-    assert flat["block_size"] == 8
     assert flat["loss_fn"] == "kl_div"
     assert flat["sliding_window_non_causal"] is True
     assert flat["conv_kernel_size"] == 3
@@ -414,6 +415,7 @@ def test_resolve_dflash2_flags_and_derived_defaults():
     assert flat["selector_rank"] == 128
     assert flat["selector_top_k"] == 12
     assert flat["selector_loss_alpha"] == pytest.approx(0.3)
+    assert flat["selector_miss_policy"] == "strict"
 
 
 def test_resolve_dflash2_allows_explicit_causal_override():
@@ -484,6 +486,14 @@ def test_resolve_flag_overrides_config_file(tmp_path):
     assert cfg.flatten()["lr"] == 0.5
 
 
+def test_resolve_max_transfer_workers():
+    cfg = TrainConfig.resolve(
+        ["--verifier-name-or-path", "m", "--max-transfer-workers", "1"]
+    )
+
+    assert cfg.flatten()["max_transfer_workers"] == 1
+
+
 def test_help_is_grouped_by_concern():
     titles = {group.title for group in build_parser()._action_groups}
     assert {
@@ -526,7 +536,7 @@ def _train_invocation_args(lines: list[str]) -> str:
 
 
 def _recipe_argv(path: Path) -> list[str]:
-    """Extract the argv a recipe threads into ``train.py`` via a real shell."""
+    """Extract the argv a recipe threads into training via a real shell."""
     lines = path.read_text().splitlines()
     script = (
         "\n".join(_config_block(lines))
@@ -651,26 +661,6 @@ RECIPES: dict[str, dict] = {
         "epochs": 3,
         "lr": 1e-4,
         "total_seq_len": 8192,
-        "on_missing": "generate",
-    },
-    "peagle_qwen3_8b_ultrachat_online_5k.sh": {
-        "verifier_name_or_path": "Qwen/Qwen3-8B",
-        "data_path": "./output/peagle_qwen3_8b_ultrachat_200k_regen",
-        "vllm_endpoint": "http://localhost:8108/v1",
-        "hidden_states_path": (
-            "./output/peagle_qwen3_8b_ultrachat_200k_regen/hidden_states"
-        ),
-        "save_path": "./output/peagle_qwen3_8b_ultrachat_200k_regen/checkpoints",
-        "epochs": 5,
-        "lr": 6e-4,
-        "total_seq_len": 4096,
-        "speculator_type": "peagle",
-        "num_layers": 4,
-        "num_depths": 4,
-        "down_sample_ratio": 0.7,
-        "down_sample_ratio_min": 0.2,
-        "norm_before_residual": False,
-        "scheduler_type": "cosine",
         "on_missing": "generate",
     },
 }

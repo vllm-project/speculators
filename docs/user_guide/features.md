@@ -32,7 +32,7 @@ Training automatically resumes from the latest checkpoint, restoring model weigh
 
 ## Multi-Node Hidden-States Transfer
 
-The `hs_connectors` package provides a pluggable backend system for transferring hidden states between vLLM and the trainer. The default **filesystem** backend uses safetensors files on a shared filesystem for single-node setups. For multi-node training — where the target model spans multiple nodes or extraction and training run on separate machines — the **Mooncake** backend streams hidden states over TCP or RDMA through a distributed key-value store, with no shared filesystem required. See [Multi-Node Training](tutorials/multi_node_training.md) for setup details.
+The `hs_connectors` package provides a pluggable backend system for transferring hidden states between vLLM and the trainer. The default **filesystem** backend uses safetensors files on a shared filesystem for single-node setups. For multi-node training — where the target model spans multiple nodes or extraction and training run on separate machines — the **Mooncake** backend streams hidden states over TCP, RDMA, or Ascend through a distributed key-value store, with no shared filesystem required. See [Multi-Node Training](tutorials/multi_node_training.md) for setup details.
 
 ## Seamless Integration with vLLM
 
@@ -40,7 +40,7 @@ Trained models are saved in a special speculators format that vLLM can load dire
 
 ## Model Conversion
 
-Speculators can convert pre-trained models from third-party repositories (EAGLE v1/v2/v3, HASS) into Speculators format for direct deployment with vLLM.
+Speculators can convert pre-trained models from third-party repositories (EAGLE v1/v2/v3, HASS) into Speculators format for direct deployment with vLLM. The EAGLE-3 and DFlash converters accept single-file or indexed sharded checkpoints in safetensors and PyTorch `.bin` formats.
 
 ______________________________________________________________________
 

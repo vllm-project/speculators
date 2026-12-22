@@ -1,6 +1,10 @@
 # Algorithm Decision Guide
 
-Speculators currently supports six speculative decoding algorithms: **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, and **MTP**. All are lossless -- they produce output from the same distribution as the target model.
+The [algorithm overview](index.md) lists the supported speculative decoding algorithms. All are lossless -- they produce output from the same distribution as the target model.
+
+> ⚠️ **Warning: P-EAGLE is deprecated**
+>
+> P-EAGLE training is scheduled for removal in Speculators 0.11. Selecting it emits a `FutureWarning`.
 
 ## How They Differ
 
@@ -13,6 +17,8 @@ Speculators currently supports six speculative decoding algorithms: **Eagle-3**,
 **DFlash2** extends DFlash with local dynamic convolutions and a low-rank candidate selector. Its current training objective is experimental because the public inference implementation does not include training code.
 
 **DSpark** extends DFlash with a Markov head, so positions inside a block depend on earlier ones, plus a confidence head that predicts per-position acceptance.
+
+**LiLiCorr** extends DFlash with a candidate-lattice reranker that rescores the backbone's per-slot top-k candidates jointly, so serving commits a consistent path through the block instead of independent top-1 tokens.
 
 **MTP** finetunes the model's native multi-token prediction head on domain-specific data. Unlike the other algorithms, MTP does not train from scratch -- it starts from pre-existing MTP layers and is only available for models with native MTP support.
 
@@ -32,7 +38,7 @@ Eagle-3 has been available longer and has broader support in both Speculators an
 
 ## Which Should I Use?
 
-If you're unsure, start with Eagle-3 -- it has the most mature tooling and documentation. If you want parallel multi-token prediction with an Eagle-3-based architecture, try P-EAGLE. If you want to experiment with DFlash's single-forward-pass block prediction approach, the training workflow is the same. DFlash2 adds local convolution and candidate reranking, while DSpark adds intra-block dependencies and confidence scheduling. If your model already has native MTP layers (e.g. Qwen3-Next, Qwen3.5), MTP finetuning lets you improve the existing MTP head on domain-specific data without training a separate draft model.
+If you're unsure, start with Eagle-3 -- it has the most mature tooling and documentation. P-EAGLE offers parallel multi-token prediction with an Eagle-3-based architecture, but it is **DEPRECATED**; see its [guide](peagle.md) for the removal timeline. DFlash offers single-forward-pass block prediction. DFlash2 adds local convolution and candidate reranking, while DSpark adds intra-block dependencies and confidence scheduling. If your model already has native MTP layers (e.g. Qwen3-Next, Qwen3.5), MTP finetuning lets you improve the existing MTP head on domain-specific data without training a separate draft model.
 
 For more details on each algorithm, see:
 
@@ -41,4 +47,5 @@ For more details on each algorithm, see:
 - [DFlash](dflash.md)
 - [DFlash2](dflash2.md)
 - [DSpark](dspark.md)
+- [LiLiCorr](lilicorr.md)
 - [MTP](mtp.md)

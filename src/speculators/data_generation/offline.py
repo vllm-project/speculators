@@ -2,6 +2,7 @@ import logging
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
 
 logger = logging.getLogger(__name__)
 
@@ -25,32 +26,25 @@ def check_hidden_states(data: dict, tokens: list[int]):
             f" doesn't match num tokens {len(tokens)}"
         )
 
-    nan_count = 0
-    inf_count = 0
-    affected_layers: set[int] = set()
-    rows_per_chunk = 256
-    for start in range(0, hs.shape[0], rows_per_chunk):
-        # Process hidden states in chunks to avoid OOMs
-        chunk = hs[start : start + rows_per_chunk]
-        finite = torch.isfinite(chunk)
-        if finite.all():
-            continue
-        nan_count += int(torch.isnan(chunk).sum().item())
-        inf_count += int(torch.isinf(chunk).sum().item())
-        if hs.ndim >= 3:  # noqa: PLR2004
-            bad_layers = (~finite).flatten(start_dim=2).any(dim=(0, 2))
-            affected_layers.update(
-                bad_layers.nonzero(as_tuple=False).flatten().tolist()
+    # aminmax has no float8 kernel, and the FP8 connector saves float8 files.
+    if hs.dtype == torch.float8_e4m3fn:
+        # float8_e4m3fn has no infinities, so NaN is the only non-finite value.
+        # Checking for it avoids a full-size copy in a wider dtype.
+        if bool(torch.isnan(hs).any()):
+            raise ValueError(
+                "Hidden states contain non-finite values (min=nan, max=nan)"
             )
+        return
 
-    if nan_count or inf_count:
-        details = (
-            f"shape={tuple(hs.shape)}, dtype={hs.dtype}, "
-            f"nan_count={nan_count}, inf_count={inf_count}"
-        )
-        if affected_layers:
-            details += f", affected layer slots={sorted(affected_layers)}"
-        raise ValueError(f"Hidden states contain non-finite values ({details})")
+    if hs.dtype == torch.float8_e5m2:
+        # bfloat16 holds every float8_e5m2 value exactly, including infinities.
+        hs = hs.to(torch.bfloat16)
+
+    lo, hi = torch.aminmax(hs)
+    if bool(torch.isfinite(torch.stack((lo, hi))).all()):
+        return
+
+    raise ValueError(f"Hidden states contain non-finite values (min={lo}, max={hi})")
 
 
 def get_existing_hidden_state_indices(output_path: Path) -> list[int]:
@@ -71,6 +65,36 @@ def get_existing_hidden_state_indices(output_path: Path) -> list[int]:
                 continue
 
     return sorted(existing_file_indices_set)
+
+
+def find_corrupt_hidden_state_indices(
+    output_path: Path, indices: list[int]
+) -> dict[int, str]:
+    """Find cached `hs_i.safetensors` files that cannot be opened.
+
+    Returns a mapping of file index to the reason that file is unreadable.
+
+    ``safe_open`` performs safetensors' own header validation in its constructor
+    -- header length, header JSON, offset contiguity, dtype/shape/offset
+    consistency, and exact buffer coverage -- without reading any tensor data, so
+    the cost scales with the file count rather than the tensor size. Indices
+    whose file is absent are skipped; absence is already handled as "not generated".
+
+    Note that this cannot detect corruption that preserves the file's size: the
+    format carries no checksum, so bit-rot inside the tensor data still requires
+    loading it (see :func:`check_hidden_states`).
+    """
+    corrupt: dict[int, str] = {}
+    for idx in indices:
+        path = output_path / f"hs_{idx}.safetensors"
+        try:
+            with safe_open(path, framework="pt"):
+                pass
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            corrupt[idx] = str(e) or type(e).__name__
+    return corrupt
 
 
 def get_indices_to_process(

@@ -1,7 +1,8 @@
 """Shared loss selection, weighting, and reduction utilities."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 import torch
 
@@ -167,6 +168,12 @@ _FUSED_LOSS_FN_MAP: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tenso
 }
 
 
+def _fused_name(fn: Callable) -> str | None:
+    """Name of ``fn`` if it is a registered fused loss (by identity: custom
+    losses may be unhashable callables)."""
+    return next((n for n, f in _FUSED_LOSS_FN_MAP.items() if f is fn), None)
+
+
 _EAGER_LOSS_FN_MAP: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = {
     "kl_div": eager.kl_div_loss,
     "rkl": eager.reverse_kl_div_loss,
@@ -187,6 +194,13 @@ def resolve_loss_config(spec: str, implementation: str = "fused") -> LossConfig:
     Accepts either a plain loss name (``"kl_div"``) or a JSON dict mapping
     loss names to weights (``'{"ce": 0.1, "tv": 0.9}'``).
     """
+    if implementation == "fused_linear":
+        # Models that support it (DFlash) resolve their config with "fused"
+        # and take the hidden-state path themselves.
+        raise ValueError(
+            "loss_implementation='fused_linear' is only supported by DFlash; "
+            "use 'fused' or 'eager' for this model"
+        )
     try:
         loss_fn_map = _LOSS_FN_MAPS[implementation]
     except KeyError:
@@ -230,6 +244,64 @@ def resolve_loss_config(spec: str, implementation: str = "fused") -> LossConfig:
     return config
 
 
+@dataclass
+class CompoundLossOutput:
+    """``compound_loss`` results plus what the same logits pass can provide."""
+
+    loss: torch.Tensor
+    """Differentiable weighted sum of eligible token losses."""
+    pred_ids: torch.Tensor
+    """``[1, T]`` ``argmax(logits, -1)``, first index on ties; empty unless
+    the fused pass provided it or ``with_ids`` was set."""
+    target_ids: torch.Tensor
+    """``[1, T]`` ``argmax(targets, -1)``, as ``pred_ids``."""
+    metric_terms: dict[str, torch.Tensor]
+    """Requested per-position ``[1, T]`` primitive terms, detached: from the
+    fused pass, or the eager functions on a non-fused config."""
+
+    term_loss_sums: dict[str, torch.Tensor]
+    """Detached unweighted sums keyed by term name with a _loss suffix."""
+    token_count: torch.Tensor
+    """Exact eligible-token count shared by all terms."""
+
+
+@torch.no_grad()
+def _eager_metrics(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    metric_terms: Sequence[str],
+    with_ids: bool,
+    chunk_rows: int,
+) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+    """Compute per-token metrics and IDs in one traversal of the token chunks."""
+    metrics: dict[str, torch.Tensor] = {}
+    pred_ids = target_ids = torch.empty(0, dtype=torch.long)
+    if not metric_terms and not with_ids:
+        return metrics, pred_ids, target_ids
+
+    metric_fns = {name: _EAGER_LOSS_FN_MAP[name] for name in metric_terms}
+    if with_ids:
+        pred_ids = logits.new_empty(logits.shape[:-1], dtype=torch.long)
+        target_ids = targets.new_empty(targets.shape[:-1], dtype=torch.long)
+
+    seq_len = logits.shape[-2]
+    # Run once for empty sequences to preserve each metric's output dtype.
+    for start in range(0, max(seq_len, 1), chunk_rows):
+        rows = slice(start, start + chunk_rows)
+        draft = logits[..., rows, :]
+        target = targets[..., rows, :]
+        for name, metric_fn in metric_fns.items():
+            values = metric_fn(draft, target)
+            if start == 0:
+                metrics[name] = values.new_empty(logits.shape[:-1])
+            metrics[name][..., rows] = values
+        if with_ids:
+            pred_ids[..., rows] = draft.argmax(dim=-1)
+            target_ids[..., rows] = target.argmax(dim=-1)
+
+    return metrics, pred_ids, target_ids
+
+
 def compound_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
@@ -237,33 +309,132 @@ def compound_loss(
     pos_idx: torch.Tensor,
     loss_config: LossConfig,
     decay_fn: Callable[..., torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    metric_terms: Sequence[str] = (),
+    with_ids: bool = False,
+    *,
+    chunk_rows: int = 1024,
+) -> CompoundLossOutput:
     """Compute a weighted sum of loss terms.
 
     Each entry in *loss_config* maps a name to ``(loss_fn, weight)``; the
-    result is ``sum(weight * loss_function(logits, targets, ..., loss_fn))``
-    over all entries.
+    result sums the masked, weighted token losses over all entries.
 
-    Returns the total loss and a dict of per-term (unweighted) scalar losses
-    keyed as ``"{name}_loss"``.  When the config contains a single term the
-    dict is empty (the overall loss already captures it).
+    When every term is a fused loss, all terms come from one kernel call
+    (``fused_compound_losses``): the draft/target softmax statistics are
+    computed once and backward writes a single combined logits gradient.
+    The same pass returns both argmaxes and ``metric_terms`` (primitive terms
+    such as ``"tv"``, never differentiated), so no extra read of the
+    ``[1, T, V]`` tensors happens. A config that mixes fused and eager terms
+    runs each term on its own; there ``metric_terms`` come from the eager
+    functions and share a traversal of up to ``chunk_rows`` token rows at a time
+    with the optional argmaxes.
+
+    ``term_loss_sums`` holds the per-term unweighted loss sums keyed as
+    ``"{name}_loss"``. When the config contains a single term it is empty
+    (the overall loss already captures it).
     """
-    total = torch.tensor(0.0, device=logits.device, dtype=torch.float32)
-    term_losses: dict[str, torch.Tensor] = {}
-    multi = len(loss_config) > 1
-    for name, (fn, weight) in loss_config.items():
-        term = loss_function(
-            logits,
-            targets,
-            loss_mask,
-            pos_idx,
-            loss_fn=fn,
-            decay_fn=decay_fn,
+    if chunk_rows < 1:
+        raise ValueError(f"chunk_rows must be positive, got {chunk_rows}")
+    fused_names = [_fused_name(fn) for fn, _ in loss_config.values()]
+    if fused_names and all(name is not None for name in fused_names):
+        fused = _fused_kernel("fused_compound")(
+            logits, targets, fused_names, metric_terms
         )
+        elementwise = [fused.losses[name] for name in fused_names]
+        pred_ids, target_ids = fused.pred_ids, fused.target_ids
+        metrics = fused.metrics
+    else:
+        elementwise = [fn(logits, targets) for fn, _ in loss_config.values()]
+        metrics, pred_ids, target_ids = _eager_metrics(
+            logits, targets, metric_terms, with_ids, chunk_rows
+        )
+    token_count = loss_mask.count_nonzero()
+    loss_sum, term_loss_sums = _weighted_sum(
+        loss_config, elementwise, loss_mask, pos_idx, decay_fn
+    )
+    return CompoundLossOutput(
+        loss_sum,
+        pred_ids,
+        target_ids,
+        metrics,
+        term_loss_sums,
+        token_count,
+    )
+
+
+def compound_loss_from_hidden(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    loss_mask: torch.Tensor,
+    pos_idx: torch.Tensor,
+    loss_config: LossConfig,
+    decay_fn: Callable[..., torch.Tensor] | None = None,
+    metric_terms: Sequence[str] = (),
+    chunk_rows: int | None = None,
+    target_weight: torch.Tensor | None = None,
+    grad_mode: str = "auto",
+) -> CompoundLossOutput:
+    """``compound_loss`` from hidden states and the ``lm_head``
+    weight, without materializing the ``[1, T, V]`` draft logits.
+
+    The logits are produced chunk by chunk inside ``fused_linear_compound``;
+    every term of ``loss_config`` must be a fused loss. With
+    ``target_weight`` (the verifier ``lm_head``), ``targets`` holds the
+    post-norm verifier hidden states and the target logits are recomputed
+    per chunk too. ``grad_mode`` is passed to ``fused_linear_compound``.
+    """
+    names: list[str] = []
+    for fn, _ in loss_config.values():
+        name = _fused_name(fn)
+        if name is None:
+            raise ValueError(
+                "compound_loss_from_hidden needs a loss config resolved with "
+                "the 'fused' implementation"
+            )
+        names.append(name)
+    try:
+        from speculators.losses import fused_linear  # noqa: PLC0415
+    except ImportError as error:
+        raise RuntimeError("Fused linear losses require Triton.") from error
+    out = fused_linear.fused_linear_compound(
+        hidden,
+        weight,
+        targets,
+        names,
+        metric_terms,
+        chunk_rows=chunk_rows,
+        target_weight=target_weight,
+        grad_mode=grad_mode,
+    )
+    elementwise = [out.losses[name] for name in names]
+    token_count = loss_mask.count_nonzero()
+    loss_sum, term_loss_sums = _weighted_sum(
+        loss_config, elementwise, loss_mask, pos_idx, decay_fn
+    )
+    return CompoundLossOutput(
+        loss_sum,
+        out.pred_ids,
+        out.target_ids,
+        out.metrics,
+        term_loss_sums,
+        token_count,
+    )
+
+
+def _weighted_sum(loss_config, elementwise, loss_mask, pos_idx, decay_fn):
+    """Combine weighted term sums."""
+    loss_sum = torch.zeros((), device=loss_mask.device, dtype=torch.float32)
+    term_loss_sums: dict[str, torch.Tensor] = {}
+    multi = len(loss_config) > 1
+    for (name, (_, weight)), term_elementwise in zip(
+        loss_config.items(), elementwise, strict=True
+    ):
+        term_sum = _sum_elementwise_loss(term_elementwise, loss_mask, pos_idx, decay_fn)
         if multi:
-            term_losses[f"{name}_loss"] = term.detach()
-        total = total + weight * term
-    return total, term_losses
+            term_loss_sums[f"{name}_loss"] = term_sum.detach()
+        loss_sum = loss_sum + weight * term_sum
+    return loss_sum, term_loss_sums
 
 
 def loss_function(
@@ -285,10 +456,22 @@ def loss_function(
         decay_fn: Optional position-dependent decay weighting function.
 
     Returns:
-        Scalar mean loss across the batch.
+        Scalar mean loss over eligible tokens in the packed input.
     """
-    elementwise_loss = loss_fn(logits, targets)  # shape: [1, seq_len]
+    loss_sum = _sum_elementwise_loss(
+        loss_fn(logits, targets), loss_mask, pos_idx, decay_fn
+    )
+    denominator = loss_mask.count_nonzero().to(loss_sum.dtype) + _LOSS_REDUCTION_EPS
+    return loss_sum / denominator
 
+
+def _sum_elementwise_loss(
+    elementwise_loss: torch.Tensor,  # shape: [1, seq_len]
+    loss_mask: torch.Tensor,  # shape: [1, seq_len]
+    pos_idx: torch.Tensor,  # shape: [1, seq_len]
+    decay_fn: Callable[..., torch.Tensor] | None,
+) -> torch.Tensor:
+    """Sum the masked, optionally position-weighted token losses."""
     loss_mask = loss_mask.to(elementwise_loss.dtype)
     elementwise_loss = elementwise_loss * loss_mask
 
@@ -298,7 +481,4 @@ def loss_function(
         )
         elementwise_loss = elementwise_loss * decay_mult
 
-    denominator = loss_mask.sum(dim=1) + _LOSS_REDUCTION_EPS
-
-    batch_loss = torch.sum(elementwise_loss, dim=1) / denominator  # shape: [1]
-    return batch_loss.mean()  # shape: []
+    return elementwise_loss.sum()

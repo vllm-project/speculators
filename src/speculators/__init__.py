@@ -34,12 +34,18 @@ from .models import (
     DFlashSpeculatorConfig,
     DSparkDraftModel,
     DSparkSpeculatorConfig,
+    DSpineDraftModel,
+    DSpineSpeculatorConfig,
     Eagle3DraftModel,
     Eagle3SpeculatorConfig,
+    LiLiCorrDraftModel,
+    LiLiCorrSpeculatorConfig,
     MTPDraftModel,
     MTPSpeculatorConfig,
     PEagleDraftModel,
     PEagleSpeculatorConfig,
+    XPressDraftModel,
+    XPressSpeculatorConfig,
 )
 from .proposals import TokenProposalConfig
 
@@ -50,8 +56,12 @@ __all__ = [
     "DFlashSpeculatorConfig",
     "DSparkDraftModel",
     "DSparkSpeculatorConfig",
+    "DSpineDraftModel",
+    "DSpineSpeculatorConfig",
     "Eagle3DraftModel",
     "Eagle3SpeculatorConfig",
+    "LiLiCorrDraftModel",
+    "LiLiCorrSpeculatorConfig",
     "MTPDraftModel",
     "MTPSpeculatorConfig",
     "PEagleDraftModel",
@@ -61,8 +71,10 @@ __all__ = [
     "SpeculatorsConfig",
     "TokenProposalConfig",
     "VerifierConfig",
+    "XPressDraftModel",
+    "XPressSpeculatorConfig",
     "reload_schemas",
 ]
 
-# base imports complete, run auto loading for base classes
+# Imports have registered built-ins; rebuild the config schemas with those classes.
 reload_schemas()

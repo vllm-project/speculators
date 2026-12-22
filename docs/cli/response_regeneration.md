@@ -117,7 +117,7 @@ Column names such as `instruction`, `question`, and `text` are not inferred. Con
 
 #### Server Arguments
 
-- **`--endpoint`** (str, default: `http://127.0.0.1:8000/v1/chat/completions`) vLLM chat completions endpoint.
+- **`--endpoint`** (str, default: `http://127.0.0.1:8000/v1/chat/completions`) vLLM API base URL ending in `/v1` or the full chat completions endpoint.
 
 - **`--model`** (str, default: `None`) Model name exposed by vLLM. Auto-detected from the server if not specified.
 
@@ -152,7 +152,7 @@ speculators regenerate-responses \
 
 ## Supported Datasets
 
-The text presets from the shared dataset registry (`DATASET_CONFIGS` in `speculators/data_generation/configs.py`) — the same ones `prepare-data` accepts:
+The text presets from the dataset registry (`DATASET_CONFIGS` in `speculators/data_generation/configs.py`) are accepted by `regenerate-responses`. Pass its generated JSONL to `prepare-data`:
 
 | Dataset             | HuggingFace ID                                    | Default Split |
 | ------------------- | ------------------------------------------------- | ------------- |

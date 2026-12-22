@@ -7,6 +7,7 @@ real parser is proven separately by the example-recipe tests, not a golden
 """
 
 import pytest
+from pydantic import ValidationError
 
 from speculators.train.config import TrainConfig
 from speculators.train.config.schema import (
@@ -22,6 +23,27 @@ from speculators.train.config.schema import (
 def test_constructs_from_defaults():
     # The whole point of the schema seam: a config exists with no inputs.
     TrainConfig()
+
+
+@pytest.mark.parametrize("window", [0, -1])
+def test_sliding_window_must_be_positive(window):
+    with pytest.raises(ValueError, match="sliding_window"):
+        DraftArgs(sliding_window=window)
+
+
+@pytest.mark.parametrize(
+    ("flag", "expected"),
+    [("--causal-attention", True), ("--no-causal-attention", False)],
+)
+def test_dflash_causality_flag_round_trips(flag, expected):
+    config = TrainConfig.resolve(
+        ["--verifier-name-or-path", "target", "--speculator-type", "dflash", flag]
+    )
+    assert config.flatten()["causal_attention"] is expected
+    assert (
+        TrainConfig.from_flat(config.flatten()).flatten()["causal_attention"]
+        is expected
+    )
 
 
 def test_flatten_covers_exactly_the_schema_fields():
@@ -52,13 +74,11 @@ def test_flatten_resolves_non_eagle3_derived_defaults():
 
 def test_flatten_resolves_dflash_derived_defaults():
     # Best-practices recipe from https://github.com/vllm-project/speculators/issues/979:
-    # dflash gets 5 draft layers, D-PACE weighting, CE loss, and block_size=16
-    # out of the box.
+    # dflash gets 5 draft layers, D-PACE weighting, and CE loss out of the box.
     flat = TrainConfig(speculator_type="dflash").flatten()
     assert flat["num_layers"] == 5
     assert flat["per_position_loss_weight"] == "dpace"
     assert flat["loss_fn"] == "ce"
-    assert flat["block_size"] == 16
     assert flat["sliding_window_non_causal"] is False
 
 
@@ -67,24 +87,23 @@ def test_flatten_resolves_dflash2_derived_defaults():
     assert flat["num_layers"] == 5
     assert flat["per_position_loss_weight"] == "fixed-exp-decay"
     assert flat["loss_fn"] == "kl_div"
-    assert flat["block_size"] == 8
     assert flat["conv_kernel_size"] == 2
     assert flat["conv_group_size"] == 16
     assert flat["selector_rank"] == 256
     assert flat["selector_top_k"] == 16
     assert flat["selector_loss_alpha"] == pytest.approx(1.0)
+    assert flat["selector_miss_policy"] == "strict"
     assert flat["sliding_window_non_causal"] is True
 
 
 def test_flatten_leaves_non_dflash_derived_defaults_unchanged():
     # DSpark shares only the DFlash layer default; the remaining derived defaults
     # keep their pre-existing behavior.
-    for speculator_type in ("eagle3", "dspark", "peagle", "mtp"):
+    for speculator_type in ("eagle3", "dspark", "mtp"):
         flat = TrainConfig(speculator_type=speculator_type).flatten()
         assert flat["num_layers"] == (5 if speculator_type == "dspark" else 1)
         assert flat["per_position_loss_weight"] == "fixed-exp-decay"
         assert flat["loss_fn"] == "kl_div"
-        assert flat["block_size"] == 8
         assert flat["sliding_window_non_causal"] is False
 
 
@@ -113,6 +132,7 @@ def test_dflash2_explicit_values_override_defaults():
             selector_rank=128,
             selector_top_k=32,
             selector_loss_alpha=0.25,
+            selector_miss_policy="strict",
         ),
     )
     flat = cfg.flatten()
@@ -125,6 +145,7 @@ def test_dflash2_explicit_values_override_defaults():
     assert flat["selector_rank"] == 128
     assert flat["selector_top_k"] == 32
     assert flat["selector_loss_alpha"] == pytest.approx(0.25)
+    assert flat["selector_miss_policy"] == "strict"
 
 
 def test_from_flat_inverts_flatten():
@@ -155,3 +176,54 @@ def test_from_flat_accepts_partial_working_dict():
     assert recovered.draft.num_layers == 6
     # Untouched fields fall back to their schema defaults.
     assert recovered.trainer.epochs == 20
+
+
+def test_dense_mla_draft_arch_accepted_for_dflash_and_dspark():
+    dflash = TrainConfig(
+        speculator_type="dflash",
+        draft=DraftArgs(draft_arch="dense_mla"),
+    )
+    dspark = TrainConfig(
+        speculator_type="dspark",
+        draft=DraftArgs(draft_arch="dense_mla"),
+    )
+    assert dflash.draft.draft_arch == "dense_mla"
+    assert dspark.draft.draft_arch == "dense_mla"
+
+
+def test_dense_mla_draft_arch_rejected_for_eagle3():
+    with pytest.raises(ValidationError, match="only supported"):
+        TrainConfig(draft=DraftArgs(draft_arch="dense_mla"))
+
+
+def test_q_lora_rank_requires_dense_mla_draft_arch():
+    with pytest.raises(ValidationError, match="require --draft-arch dense_mla"):
+        TrainConfig(
+            speculator_type="dflash",
+            draft=DraftArgs(q_lora_rank=32),
+        )
+
+
+def test_q_lora_rank_accepted_with_dense_mla_draft_arch():
+    cfg = TrainConfig(
+        speculator_type="dspark",
+        draft=DraftArgs(draft_arch="dense_mla", q_lora_rank=32, kv_lora_rank=16),
+    )
+    assert cfg.draft.q_lora_rank == 32
+    assert cfg.draft.kv_lora_rank == 16
+
+
+def test_q_lora_rank_rejects_negative():
+    with pytest.raises(ValidationError):
+        TrainConfig(
+            speculator_type="dspark",
+            draft=DraftArgs(draft_arch="dense_mla", q_lora_rank=-1),
+        )
+
+
+def test_kv_lora_rank_rejects_non_positive():
+    with pytest.raises(ValidationError):
+        TrainConfig(
+            speculator_type="dspark",
+            draft=DraftArgs(draft_arch="dense_mla", kv_lora_rank=0),
+        )
