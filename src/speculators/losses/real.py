@@ -229,7 +229,11 @@ def _validate_real_inputs(
             f"log_ratio must match logits.shape[:-1] {tuple(logits.shape[:-1])}, "
             f"got {tuple(log_ratio.shape)}."
         )
-    if not torch.compiler.is_compiling() and token_ids.numel() > 0:
+    if (
+        not torch.compiler.is_compiling()
+        and token_ids.device.type == "cpu"
+        and token_ids.numel() > 0
+    ):
         vocab_size = logits.shape[-1]
         if int(token_ids.min()) < 0 or int(token_ids.max()) >= vocab_size:
             raise ValueError(
