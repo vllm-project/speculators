@@ -115,7 +115,7 @@ class DSpineDraftModel(DFlashDraftModel):
     def get_trainer_kwargs(**kwargs) -> tuple[dict, dict]:
         """Return paper-specific loss and curriculum settings."""
         shared = {
-            "gamma": kwargs.get("dflash_decay_gamma", 7.0),
+            "gamma": kwargs.get("dflash_decay_gamma", 4.0),
             "max_anchors": kwargs.get("max_anchors", 512),
         }
         return dict(shared), dict(shared)
@@ -155,7 +155,7 @@ class DSpineDraftModel(DFlashDraftModel):
         verifier_last_hidden_states: torch.Tensor,
         document_ids: torch.Tensor,
         position_ids: torch.Tensor | None = None,
-        gamma: float = 7.0,
+        gamma: float = 4.0,
         max_anchors: int = 512,
         global_step: int = 0,
         total_training_steps: int = 1,

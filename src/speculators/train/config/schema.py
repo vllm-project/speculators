@@ -537,10 +537,8 @@ class DFlashArgs(_Group):
         description="Sample from the anchor position (all positions predict). "
         "Default: False for dflash/dflash2/dspine, True for dspark.",
     )
-    dflash_decay_gamma: float | None = Field(
-        default=None,
-        description="Decay gamma for DFlash-family loss weighting "
-        "(default: 7 for dspine, 4 otherwise).",
+    dflash_decay_gamma: float = Field(
+        default=4.0, description="Decay gamma for DFlash-family loss weighting."
     )
     per_position_loss_weight: Literal["fixed-exp-decay", "dpace"] | None = Field(
         default=None,
@@ -848,7 +846,7 @@ class TrainConfig(BaseSettings):
     mtp: MTPArgs = Field(default_factory=MTPArgs)
 
     @model_validator(mode="after")
-    def _resolve_derived_defaults(self) -> "TrainConfig":  # noqa: C901
+    def _resolve_derived_defaults(self) -> "TrainConfig":
         """Fill defaults that derive from other fields, mirroring the tail of the
         pre-refactor ``parse_args``: unset ``draft_arch`` -> ``llama`` for eagle3 else
         ``qwen3``; unset ``norm_before_fc`` / ``norm_output`` -> ``True`` for eagle3
@@ -879,7 +877,6 @@ class TrainConfig(BaseSettings):
         """
         is_eagle3 = self.speculator_type == "eagle3"
         is_dflash = self.speculator_type == "dflash"
-        is_dspine = self.speculator_type == "dspine"
         is_dflash_family = self.speculator_type in {
             "dflash",
             "dspark",
@@ -908,8 +905,6 @@ class TrainConfig(BaseSettings):
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
         if self.dflash.block_size is None:
             self.dflash.block_size = 8
-        if self.dflash.dflash_decay_gamma is None:
-            self.dflash.dflash_decay_gamma = 7.0 if is_dspine else 4.0
         return self
 
     @model_validator(mode="after")
