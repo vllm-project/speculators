@@ -196,11 +196,10 @@ _LOSS_FN_MAPS = {"fused": _FUSED_LOSS_FN_MAP, "eager": _EAGER_LOSS_FN_MAP}
 def _loss_fn_for_name(
     name: str, implementation: str, real_rb: bool
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    if name == "real":
-        if real_rb and implementation == "fused":
-            return real_loss
-        return RealLossFn(use_rb=real_rb, implementation=implementation)
-    return _LOSS_FN_MAPS[implementation][name]
+    fn = _LOSS_FN_MAPS[implementation][name]
+    if isinstance(fn, RealLossFn) and not real_rb:
+        return RealLossFn(use_rb=False, implementation=implementation)
+    return fn
 
 
 def resolve_loss_config(
@@ -319,6 +318,23 @@ def _eager_metrics(
     return metrics, pred_ids, target_ids
 
 
+def _extract_real(
+    loss_config: LossConfig,
+) -> tuple[LossConfig, RealLossFn | None, float]:
+    """Separate and validate an optional ``"real"`` entry from ``loss_config``."""
+    entry = loss_config.get("real")
+    if entry is None:
+        return loss_config, None, 0.0
+    real_fn, real_weight = entry
+    if not isinstance(real_fn, RealLossFn) or real_fn.token_ids is None:
+        raise ValueError(
+            "Loss 'real' is block-structured and only supported by DFlash-family "
+            "models (dflash, dspark, dflash2, xpress, lilicorr)."
+        )
+    std_config = {k: v for k, v in loss_config.items() if k != "real"}
+    return std_config, real_fn, real_weight
+
+
 def compound_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
@@ -352,88 +368,70 @@ def compound_loss(
     """
     if chunk_rows < 1:
         raise ValueError(f"chunk_rows must be positive, got {chunk_rows}")
-
-    real_entry = loss_config.get("real")
-    real_fn: RealLossFn | None = None
-    real_weight = 0.0
-    extra_tv = False
-    if real_entry is not None:
-        raw_real_fn, real_weight = real_entry
-        if not isinstance(raw_real_fn, RealLossFn) or raw_real_fn.token_ids is None:
-            raise ValueError(
-                "Loss 'real' is block-structured and only supported by DFlash-family "
-                "models (dflash, dspark, dflash2, xpress, lilicorr)."
-            )
-        real_fn = raw_real_fn
-        std_config = {k: v for k, v in loss_config.items() if k != "real"}
-        extra_tv = real_fn.use_rb and "tv" not in std_config
-        tv_fn = tv_loss if real_fn.implementation == "fused" else eager.tv_loss
-        eval_config = {**std_config, "tv": (tv_fn, 0.0)} if extra_tv else std_config
-    else:
-        std_config = eval_config = loss_config
-
-    fused_names = [_fused_name(fn) for fn, _ in eval_config.values()]
-    real_uses_fused = real_fn is not None and real_fn.implementation == "fused"
-    use_fused = all(name is not None for name in fused_names) and (
-        bool(fused_names) or real_uses_fused
+    std_config, real_fn, real_weight = _extract_real(loss_config)
+    fused_names = [
+        name for fn, _ in std_config.values() if (name := _fused_name(fn)) is not None
+    ]
+    all_std_fused = len(fused_names) == len(std_config)
+    use_fused = (
+        all_std_fused and real_fn.implementation == "fused"
+        if real_fn is not None
+        else bool(fused_names) and all_std_fused
     )
+
+    tv_for_real: torch.Tensor | None = None
     log_ratio_for_real: torch.Tensor | None = None
     if use_fused:
-        need_log_ratio = (
-            real_uses_fused and real_fn is not None and real_fn.needs_log_ratio
+        real_terms = (
+            [
+                *(("tv",) if real_fn.use_rb else ()),
+                *(("log_ratio",) if real_fn.needs_log_ratio else ()),
+            ]
+            if real_fn is not None
+            else []
         )
-        compound_names = [*fused_names, "log_ratio"] if need_log_ratio else fused_names
+        compound_names = list(dict.fromkeys([*fused_names, *real_terms]))
         token_ids = (
-            real_fn.token_ids if real_fn is not None and need_log_ratio else None
+            real_fn.token_ids
+            if real_fn is not None and real_fn.needs_log_ratio
+            else None
         )
         fused = _fused_kernel("fused_compound")(
             logits, targets, compound_names, metric_terms, token_ids=token_ids
         )
         elementwise = [fused.losses[name] for name in fused_names]
-        pred_ids, target_ids = fused.pred_ids, fused.target_ids
-        metrics = fused.metrics
-        log_ratio_for_real = fused.losses["log_ratio"] if need_log_ratio else None
+        pred_ids, target_ids, metrics = fused.pred_ids, fused.target_ids, fused.metrics
+        tv_for_real = fused.losses["tv"] if "tv" in real_terms else None
+        log_ratio_for_real = (
+            fused.losses["log_ratio"] if "log_ratio" in real_terms else None
+        )
     else:
-        elementwise = [fn(logits, targets) for fn, _ in eval_config.values()]
-        tv_pre = (
-            elementwise[list(eval_config).index("tv")]
-            if real_fn is not None and real_fn.use_rb
-            else None
+        elementwise = [fn(logits, targets) for fn, _ in std_config.values()]
+        if real_fn is not None and real_fn.use_rb and "tv" in std_config:
+            tv_for_real = elementwise[list(std_config).index("tv")]
+        metrics, pred_ids, target_ids = _eager_metrics(
+            logits, targets, metric_terms, with_ids, chunk_rows
         )
-        if tv_pre is not None and "tv" in metric_terms:
-            rem_metrics = tuple(m for m in metric_terms if m != "tv")
-            metrics, pred_ids, target_ids = _eager_metrics(
-                logits, targets, rem_metrics, with_ids, chunk_rows
-            )
-            metrics["tv"] = tv_pre.detach()
-        else:
-            metrics, pred_ids, target_ids = _eager_metrics(
-                logits, targets, metric_terms, with_ids, chunk_rows
-            )
 
-    if real_fn is not None:
-        tv_for_real = (
-            elementwise[list(eval_config).index("tv")] if real_fn.use_rb else None
-        )
-        if extra_tv:
-            elementwise = elementwise[:-1]
-        real_out = real_fn.compute(
+    real_out = (
+        real_fn.compute(
             logits, targets, loss_mask, tv=tv_for_real, log_ratio=log_ratio_for_real
         )
-        effective_mask = real_out.valid_mask.to(loss_mask.dtype)
-        token_count = effective_mask.count_nonzero()
-        multi = len(loss_config) > 1
-        loss_sum, term_loss_sums = _weighted_sum(
-            std_config, elementwise, effective_mask, pos_idx, decay_fn, multi=multi
-        )
+        if real_fn is not None
+        else None
+    )
+    effective_mask = (
+        real_out.valid_mask.to(loss_mask.dtype) if real_out is not None else loss_mask
+    )
+    token_count = effective_mask.count_nonzero()
+    multi = len(loss_config) > 1
+    loss_sum, term_loss_sums = _weighted_sum(
+        std_config, elementwise, effective_mask, pos_idx, decay_fn, multi=multi
+    )
+    if real_out is not None:
         if multi:
             term_loss_sums["real_loss"] = real_out.loss.detach()
         loss_sum = loss_sum + real_weight * real_out.loss
-    else:
-        token_count = loss_mask.count_nonzero()
-        loss_sum, term_loss_sums = _weighted_sum(
-            loss_config, elementwise, loss_mask, pos_idx, decay_fn
-        )
     return CompoundLossOutput(
         loss_sum,
         pred_ids,
