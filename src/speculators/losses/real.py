@@ -11,6 +11,10 @@ Implements the unbiased branch estimator (with Rao-Blackwellization,
     J_branch = sum_{k=1}^gamma W_{k-1} * alpha_k    # REAL (use_rb=True)
     J_path   = sum_{k=1}^gamma W_k                  # REAL w/o RB (use_rb=False)
 
+With ``use_rb=False`` and the fused kernel, ``alpha_k = 1 - tv_k`` is not
+differentiated, so target logits are released right after forward to save
+memory (at higher gradient variance).
+
 The per-block loss is returned as a token-scale sum ``sum_b (m_b - J_b)`` over
 valid blocks (where ``m_b`` is the number of valid prediction slots in block
 ``b``), matching Speculators' token-sum loss reduction so ``{"ce": 0.1,

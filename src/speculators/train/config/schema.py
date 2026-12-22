@@ -345,7 +345,8 @@ class LossArgs(_Group):
         default=True,
         description="Enable Rao-Blackwellization in the REAL loss (default: True). "
         "Pass --no-real-rb to use the sampled-path estimator without "
-        "Rao-Blackwellization.",
+        "Rao-Blackwellization; with the fused kernel, this releases target "
+        "logits after forward to save memory at higher gradient variance.",
     )
     ttt_steps: int = Field(
         default=3,

@@ -29,7 +29,7 @@ All losses use the selected implementation; there is no automatic fallback.
 
 - Start with `kl_div`. It is the default and the best-tested option.
 - To optimize acceptance rate directly, use `lk_hybrid` or `nla`. Plain `tv` has the same objective but weak gradients early in training.
-- To optimize multi-step expected acceptance length on temperature-1.0 target-sampled data (DFlash-family models, full vocab), use `real`. When training from scratch, pairing it with an auxiliary `ce` term (e.g. `'{"ce": 0.1, "real": 0.9}'`, optionally with `--per-position-loss-weight dpace`) helps early convergence.
+- To optimize multi-step expected acceptance length on temperature-1.0 target-sampled data (DFlash-family models, full vocab), use `real`. When training from scratch, pairing it with an auxiliary `ce` term (e.g. `'{"ce": 0.1, "real": 0.9}'`, optionally with `--per-position-loss-weight dpace`) helps early convergence. With the fused implementation, `--no-real-rb` omits the per-slot `tv` term so target logits are released after forward, trading higher gradient variance for lower memory.
 - Use `ce` when you want hard-label supervision or D-PACE position weighting.
 
 ## Weighted Combinations
