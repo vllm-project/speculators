@@ -4,12 +4,14 @@ vLLM's render endpoint applies the serving chat template and tokenizes; it
 never runs the model. Its implementation lives in the tokenizer, so the same
 render can be reproduced in-process with ``transformers`` alone: vLLM calls
 ``tokenizer.apply_chat_template(tokenize=True)`` and truncates to
-``truncate_prompt_tokens``, after normalizing the request messages to the
-shape chat templates expect (tool_calls ``arguments`` parsed from their JSON
+``truncate_prompt_tokens``, after normalizing request messages to the shape
+chat templates expect (tool_calls ``arguments`` parsed from their JSON
 string to a dict, empty ``tool_calls`` dropped, tool-role text-part content
 joined to a string). This module applies the same normalization
-(:func:`_normalize_messages`) before rendering, so token parity with the
-served endpoint is exact for text conversations (verified against vLLM 0.30).
+(:func:`_normalize_messages`) before rendering. Token parity with the served
+endpoint is verified for text conversations against vLLM 0.30; newer vLLM
+versions may normalize additional cases (for example non-tool text-part joins
+or role normalization) that this in-process path does not yet mirror.
 
 Pass ``--render-endpoint local`` to ``prepare-data`` to use this instead of a
 running vLLM server. Multimodal conversations still require a server: the
