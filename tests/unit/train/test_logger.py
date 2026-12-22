@@ -241,6 +241,7 @@ def test_profiler_measures_complete_accumulation_windows(monkeypatch):
     trainer.device_type = "cpu"
     trainer.is_distributed = False
     trainer.global_step = 0
+    trainer._total_training_steps = None
     trainer.optimizers = [torch.optim.SGD(trainer.model.parameters(), lr=0.01)]
     trainer.schedulers = []
     optimizer_step = trainer._optimizers_step

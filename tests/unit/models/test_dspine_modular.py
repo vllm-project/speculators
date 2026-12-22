@@ -26,7 +26,6 @@ def make_model(model_class=DSpineDraftModel, *, block_size=4):
             num_key_value_heads=1,
             head_dim=8,
             vocab_size=32,
-            _attn_implementation="eager",  # type: ignore[call-arg]
         ),
         draft_vocab_size=32,
         block_size=block_size,
@@ -45,6 +44,7 @@ def make_model(model_class=DSpineDraftModel, *, block_size=4):
             verifier=VerifierConfig(name_or_path="dummy", architectures=[]),
         ),
     )
+    config.transformer_layer_config._attn_implementation = "eager"
     model = model_class(config).float()
     # Nonzero injection writes exercise the learned path, not just initialization.
     with torch.no_grad():
