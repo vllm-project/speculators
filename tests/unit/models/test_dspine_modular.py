@@ -142,7 +142,7 @@ def test_training_execution_preserves_loss_and_gradients(execution):
     for call in (reference, forward):
         torch.manual_seed(42)
         _, loss, metrics = call(
-            **make_batch(), max_anchors=3, global_step=20, total_training_steps=1000
+            **make_batch(), max_anchors=3, global_step=500, total_training_steps=1000
         )
         loss.backward()
         results.append((loss, metrics))
