@@ -380,6 +380,7 @@ class MooncakeHiddenStatesStore:
                 _host_rss_gib(),
                 os.getpid(),
                 threading.get_ident(),
+                extra={"override_rank0_filter": True},
             )
         if received != size:
             raise MooncakeIntegrityError(
