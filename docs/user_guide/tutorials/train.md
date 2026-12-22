@@ -1,6 +1,6 @@
 # Train a Speculator
 
-This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **DSpine**, **LiLiCorr**, and **MTP**, in both online and offline training modes. DSpine requires a compatible serving runtime; the vLLM serving steps below do not apply to DSpine.
+This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **DSpine**, **LiLiCorr**, and **MTP**, in both online and offline training modes.
 
 > ⚠️ **Warning: P-EAGLE is deprecated**
 >
@@ -706,11 +706,7 @@ checkpoints/
 └── checkpoint_best -> 4/       # Symlink to lowest val loss checkpoint
 ```
 
-Each checkpoint is a complete speculator model. DSpine requires a compatible serving runtime; the other checkpoints can be deployed in vLLM as described below. The checkpoints also contain optimizer and learning rate scheduler states for resume training.
-
 ## Step 6: Test Your Model
-
-For DSpine, use a runtime that explicitly supports the DSpine checkpoint format and proposal selection. The vLLM instructions below do not apply to DSpine.
 
 ### Quick Test with vLLM
 
