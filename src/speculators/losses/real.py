@@ -179,13 +179,17 @@ def _compute_primitives(
     if implementation == "fused":
         from speculators.losses.utils import _fused_kernel  # noqa: PLC0415
 
-        fused = _fused_kernel("fused_compound")(
+        terms = [
+            *(("tv",) if need_tv else ()),
+            *(("log_ratio",) if need_log_ratio else ()),
+        ]
+        out = _fused_kernel("fused_terms")(
             logits,
             targets,
-            ("tv",) if need_tv else (),
+            terms,
             token_ids=token_ids if need_log_ratio else None,
         )
-        return (fused.losses["tv"] if need_tv else None), fused.log_ratio
+        return out.get("tv"), out.get("log_ratio")
     raise ValueError(
         f"Unknown loss implementation '{implementation}'; expected 'fused' or 'eager'."
     )

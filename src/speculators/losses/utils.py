@@ -379,18 +379,20 @@ def compound_loss(
     )
     log_ratio_for_real: torch.Tensor | None = None
     if use_fused:
+        need_log_ratio = (
+            real_uses_fused and real_fn is not None and real_fn.needs_log_ratio
+        )
+        compound_names = [*fused_names, "log_ratio"] if need_log_ratio else fused_names
         token_ids = (
-            real_fn.token_ids
-            if real_uses_fused and real_fn is not None and real_fn.needs_log_ratio
-            else None
+            real_fn.token_ids if real_fn is not None and need_log_ratio else None
         )
         fused = _fused_kernel("fused_compound")(
-            logits, targets, fused_names, metric_terms, token_ids=token_ids
+            logits, targets, compound_names, metric_terms, token_ids=token_ids
         )
         elementwise = [fused.losses[name] for name in fused_names]
         pred_ids, target_ids = fused.pred_ids, fused.target_ids
         metrics = fused.metrics
-        log_ratio_for_real = fused.log_ratio
+        log_ratio_for_real = fused.losses["log_ratio"] if need_log_ratio else None
     else:
         elementwise = [fn(logits, targets) for fn, _ in eval_config.values()]
         tv_pre = (

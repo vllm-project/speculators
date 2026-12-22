@@ -595,10 +595,13 @@ def test_fused_log_ratio_contract_guards():
     fused_linear = pytest.importorskip("speculators.losses.fused_linear")
     assert "log_ratio" in fused.TERM_SLOTS
     assert "log_ratio" in fused.TERM_BITS
+    assert "log_ratio" in fused.LOSS_TERMS
     logits = torch.randn(1, 4, 8)
     targets = torch.randn(1, 4, 8)
     with pytest.raises(ValueError, match="requires token_ids"):
         fused.fused_terms(logits, targets, ("log_ratio",))
+    with pytest.raises(ValueError, match="requires token_ids"):
+        fused.fused_compound(logits, targets, ("log_ratio",))
     with pytest.raises(ValueError, match="requires token_ids"):
         fused.fused_compound(logits, targets, ("ce",), metric_terms=("log_ratio",))
     with pytest.raises(ValueError, match="requires token_ids"):
@@ -611,7 +614,17 @@ def test_fused_log_ratio_contract_guards():
         )
     with pytest.raises(ValueError, match="token_ids must match"):
         fused.fused_compound(
-            logits, targets, ("ce",), token_ids=torch.zeros(1, 3, dtype=torch.long)
+            logits,
+            targets,
+            ("ce", "log_ratio"),
+            token_ids=torch.zeros(1, 3, dtype=torch.long),
+        )
+    with pytest.raises(ValueError, match="log_ratio"):
+        fused_linear.fused_linear_compound(
+            torch.randn(1, 4, 4),
+            torch.randn(8, 4),
+            targets,
+            ("log_ratio",),
         )
     with pytest.raises(ValueError, match="log_ratio"):
         fused_linear.fused_linear_compound(

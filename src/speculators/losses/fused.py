@@ -117,6 +117,7 @@ LOSS_TERMS: dict[str, tuple[str, ...]] = {
     "tv": ("tv",),
     "nla": ("tv",),
     "lk_hybrid": ("kl_div", "tv"),
+    "log_ratio": ("log_ratio",),
 }
 
 
@@ -785,8 +786,6 @@ class FusedOutputs:
     """``[B, T]`` int64 ``argmax(logits, -1)``, first index on ties."""
     target_ids: torch.Tensor
     """``[B, T]`` int64 ``argmax(targets, -1)``, first index on ties."""
-    log_ratio: torch.Tensor | None = None
-    """``[B, T]`` fp32 ``log q(y) - log p(y)`` at ``token_ids``, when supplied."""
 
 
 def fused_compound(
@@ -801,19 +800,16 @@ def fused_compound(
 
     ``names`` are keys of ``LOSS_TERMS``; the union of their primitive terms
     is differentiated. ``metric_terms`` are primitive terms (keys of
-    ``TERM_SLOTS``; ``"log_ratio"`` requires ``token_ids``) that are computed
-    in the same pass but never differentiated, e.g. TV for an acceptance-rate
-    metric; a metric term that is also a loss term reuses that output. When
-    ``token_ids`` (``[B, T]`` vocab indices) is provided, the same pass also
-    computes differentiable per-position ``log q(y) - log p(y)`` in
-    ``FusedOutputs.log_ratio``.
+    ``TERM_SLOTS``) that are computed in the same pass but never
+    differentiated, e.g. TV for an acceptance-rate metric; a metric term that
+    is also a loss term reuses that output. Requesting ``"log_ratio"`` in
+    either ``names`` or ``metric_terms`` requires ``token_ids`` (``[B, T]``
+    vocab indices) and returns per-position ``log q(y) - log p(y)``.
     """
     loss_terms = sorted(
         {t for name in names for t in LOSS_TERMS[name]}, key=lambda t: TERM_BITS[t]
     )
     grad_mask = terms_mask(loss_terms)
-    if token_ids is not None:
-        grad_mask |= TERM_BITS["log_ratio"]
     losses, argmax = _FusedLoss.apply(
         logits,
         targets,
@@ -827,7 +823,6 @@ def fused_compound(
         metrics={t: losses[TERM_SLOTS[t]].detach() for t in metric_terms},
         pred_ids=argmax[0],
         target_ids=argmax[1],
-        log_ratio=losses[TERM_SLOTS["log_ratio"]] if token_ids is not None else None,
     )
 
 
