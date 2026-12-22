@@ -5,6 +5,7 @@ from .dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from .dspark import DSparkDraftModel, DSparkSpeculatorConfig
 from .dspine import DSpineDraftModel, DSpineSpeculatorConfig
 from .eagle3 import Eagle3DraftModel, Eagle3SpeculatorConfig
+from .lilicorr import LiLiCorrDraftModel, LiLiCorrSpeculatorConfig
 from .mtp import MTPDraftModel, MTPSpeculatorConfig
 from .peagle import PEagleDraftModel, PEagleSpeculatorConfig
 from .xpress import XPressDraftModel, XPressSpeculatorConfig
@@ -20,6 +21,8 @@ __all__ = [
     "DSpineSpeculatorConfig",
     "Eagle3DraftModel",
     "Eagle3SpeculatorConfig",
+    "LiLiCorrDraftModel",
+    "LiLiCorrSpeculatorConfig",
     "MTPDraftModel",
     "MTPSpeculatorConfig",
     "PEagleDraftModel",

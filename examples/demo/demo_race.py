@@ -223,12 +223,16 @@ def stats(side):
     steps = side.steps or "-"  # the counters only land once it is over
     per_step = f"{side.tokens_per_step:.2f}" if side.steps else "-"
     return [
-        f"{cell('time', f'{side.seconds:.2f}s')}   "
-        f"{cell('tok/s', f'{side.tokens_per_second:.1f}')}   "
-        f"{cell('ttft', ttft)}",
-        f"{cell('tokens', side.tokens)}   "
-        f"{cell('steps', steps)}   "
-        f"{cell('tok/step', per_step)}",
+        (
+            f"{cell('time', f'{side.seconds:.2f}s')}   "
+            f"{cell('tok/s', f'{side.tokens_per_second:.1f}')}   "
+            f"{cell('ttft', ttft)}"
+        ),
+        (
+            f"{cell('tokens', side.tokens)}   "
+            f"{cell('steps', steps)}   "
+            f"{cell('tok/step', per_step)}"
+        ),
     ]
 
 

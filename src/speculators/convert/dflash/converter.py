@@ -98,8 +98,12 @@ class DFlashConverter:
         }
 
         verifier_config_dict, _ = PretrainedConfig.get_config_dict(base_model)
+        # Multimodal verifiers (e.g. Qwen3.5) nest the text model's dimensions
+        verifier_text_config = (
+            verifier_config_dict.get("text_config") or verifier_config_dict
+        )
         source_hidden = transformer_config.get("hidden_size")
-        target_hidden = verifier_config_dict.get("hidden_size")
+        target_hidden = verifier_text_config.get("hidden_size")
         if source_hidden and target_hidden and source_hidden != target_hidden:
             raise ValueError(
                 f"Architecture mismatch: source DFlash checkpoint has "
@@ -120,7 +124,7 @@ class DFlashConverter:
             # Exclude the last verifier layer — it is always included
             # implicitly by launch_vllm.py (--include-last-layer) and split
             # off as verifier_last_hidden_states during training.
-            num_verifier_layers = verifier_config_dict["num_hidden_layers"]
+            num_verifier_layers = verifier_text_config["num_hidden_layers"]
             aux_hidden_state_layer_ids = [
                 i + 1 for i in target_layer_ids if i + 1 != num_verifier_layers
             ]
@@ -190,7 +194,7 @@ class DFlashConverter:
             elif ".g_proj." in key or key.startswith("aux_hidden_norms."):
                 dropped.append(key)
             elif key == "fc.weight":
-                model_fc_dim = model.fc.in_features
+                model_fc_dim = model.backbone.fc.in_features
                 if tensor.shape[1] > model_fc_dim:
                     logger.info(
                         f"Slicing fc.weight from {tensor.shape[1]} to {model_fc_dim}"
@@ -219,7 +223,9 @@ class DFlashConverter:
 
         body = {k: v for k, v in weights.items() if k not in ("t2d", "d2t")}
         body = self._remap_weights(body, config, model)
-        missing, unexpected = model.load_state_dict(body, strict=False)
+        missing, unexpected = model.load_state_dict(
+            model.remap_checkpoint_keys_for_load(body), strict=False
+        )
         if unexpected:
             raise ValueError(
                 "Unexpected keys in checkpoint -- the structure does not match "

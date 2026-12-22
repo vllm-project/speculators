@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, cast
+from urllib.parse import urlsplit
 
 import aiohttp
 import typer
@@ -23,6 +24,7 @@ from speculators.data_generation.configs import DATASET_CONFIGS, DatasetConfig
 from speculators.data_generation.vllm_client import (
     DEFAULT_MAX_RETRIES,
     InvalidResponseError,
+    is_retryable_status,
     with_retries,
 )
 
@@ -51,15 +53,16 @@ def _conversation_messages(row: dict[str, Any]) -> list:
 
 def _message_role_content(m: dict) -> tuple[str | None, Any]:
     """Canonical ``(role, content)`` for a message across the role/content and
-    from/value schemas. ``role`` collapses ``human`` to ``user``; ``system`` and
-    ``tool`` pass through; anything else (assistant/gpt) returns ``None``."""
+    from/value schemas. ``role`` collapses ``human`` to ``user``; ``system``,
+    ``developer``, and ``tool`` pass through; anything else (assistant/gpt)
+    returns ``None``."""
     role = m.get("role") or m.get("from")
     content = m.get("content")
     if content is None:
         content = m.get("value")
     if role in ("user", "human"):
         return "user", content
-    if role in ("system", "tool"):
+    if role in ("system", "developer", "tool"):
         return role, content
     return None, content
 
@@ -70,13 +73,13 @@ def extract_conversation(
     """Read the regeneration turns and the cached tool results in one pass.
 
     Walks a ``messages``/``conversations`` field (role/content or from/value
-    schema). System and user turns drive regeneration; the original assistant
-    turns are dropped and regenerated. Each tool-result turn is captured as a
+    schema). System, developer, and user turns drive regeneration; the original
+    assistant turns are dropped and regenerated. Each tool-result turn is captured as a
     ``(content, tool_names)`` pair, where ``tool_names`` are the tools that
     result answers (read from its ``<tool_response>`` payload) -- used to guard
     the positional splice against a call for a different tool. Rows without a
-    usable conversation fall back to a single ``prompt_field`` user turn and
-    carry no results.
+    usable user turn retain instruction turns and append a ``prompt_field``
+    user turn when available, carrying no cached tool results.
     """
     turns: list[dict[str, Any]] = []
     results: list[tuple[Any, list[str]]] = []
@@ -84,7 +87,7 @@ def extract_conversation(
         if not isinstance(m, dict):
             continue
         role, content = _message_role_content(m)
-        if role in ("system", "user") and content:
+        if role in ("system", "developer", "user") and content:
             turns.append({"role": role, "content": content})
         elif role == "tool" and content is not None:
             results.append((content, _tool_result_names(content)))
@@ -95,7 +98,7 @@ def extract_conversation(
     # no usable user turn: fall back to the prompt_field
     prompt = row.get(prompt_field) if prompt_field else None
     if isinstance(prompt, str) and prompt:
-        return [{"role": "user", "content": prompt}], []
+        return [*turns, {"role": "user", "content": prompt}], []
     return [], []
 
 
@@ -275,13 +278,6 @@ def build_detokenizer(model: str) -> Callable[[list[int]], str]:
     return detokenize
 
 
-# Transient statuses worth retrying: request timeout, conflict, too-early, and
-# rate limiting, plus all 5xx. Other non-2xx replies (e.g. 400/401/404) are
-# permanent config/client errors and fail fast.
-SERVER_ERROR_STATUS = 500
-RETRYABLE_HTTP_STATUSES = {408, 409, 425, 429}
-
-
 @with_retries
 async def _post_chat(
     session: aiohttp.ClientSession,
@@ -302,10 +298,7 @@ async def _post_chat(
             body = (await response.text())[:500]
             message = f"HTTP {response.status} from {endpoint}: {body}"
             # Retry transient statuses (408/409/425/429/5xx); fail fast otherwise.
-            if (
-                response.status >= SERVER_ERROR_STATUS
-                or response.status in RETRYABLE_HTTP_STATUSES
-            ):
+            if is_retryable_status(response.status):
                 raise RuntimeError(message)
             raise InvalidResponseError(message)
         return await response.json()
@@ -360,11 +353,18 @@ def _sample_from_response(
     message = choice["message"]
     content = message.get("content")
     tool_calls = message.get("tool_calls")
+    reasoning = message.get("reasoning")
+    reasoning_cutoff = False
 
     # A tool call legitimately has empty content; only a wholly empty generation
-    # corrupts the next prefix and must fail the conversation.
+    # corrupts the next prefix and must fail the conversation. Thinking-only
+    # output cut off by max_tokens is kept as a valid sample.
     if not content and not tool_calls:
-        raise ValueError(f"empty assistant generation (sample {sample_index})")
+        if reasoning and choice.get("finish_reason") == "length":
+            content = reasoning
+            reasoning_cutoff = True
+        else:
+            raise ValueError(f"empty assistant generation (sample {sample_index})")
 
     prompt_token_ids = data.get("prompt_token_ids")
     completion_token_ids = choice.get("token_ids")
@@ -399,6 +399,7 @@ def _sample_from_response(
         "metadata": {
             "idx": idx,
             "finish_reason": choice.get("finish_reason"),
+            "reasoning_cutoff": reasoning_cutoff,
             "is_tool_call": bool(tool_calls),
             "usage": data.get("usage") or {},
             "endpoint": endpoint,
@@ -443,8 +444,8 @@ async def regenerate_conversation(
     truncated = False
 
     for turn in turns:
-        if turn["role"] == "system":
-            prefix.append({"role": "system", "content": turn["content"]})
+        if turn["role"] in ("system", "developer"):
+            prefix.append({"role": turn["role"], "content": turn["content"]})
             continue
 
         prefix.append({"role": "user", "content": turn["content"]})
@@ -902,7 +903,7 @@ def regenerate_responses(
     endpoint: Annotated[
         str,
         typer.Option(
-            help="vLLM OpenAI-compatible Chat Completions endpoint",
+            help="vLLM API base URL (/v1) or Chat Completions endpoint",
         ),
     ] = "http://127.0.0.1:8000/v1/chat/completions",
     model: Annotated[
@@ -1048,6 +1049,11 @@ def regenerate_responses(
         if dist is not None and abs(sum(dist.values()) - 1.0) > weight_tol:
             total = sum(dist.values())
             raise typer.BadParameter(f"{flag} weights must sum to 1.0, got {total}")
+
+    url = urlsplit(endpoint)
+    path = url.path.rstrip("/")
+    if path.endswith("/v1"):
+        endpoint = url._replace(path=f"{path}/chat/completions").geturl()
 
     try:
         asyncio.run(

@@ -63,14 +63,9 @@ class DFlashSpeculatorConfig(SpeculatorModelConfig):
 
     sliding_window_non_causal: bool = Field(
         default=False,
-        description="Use non-causal (bidirectional) masking within draft blocks for "
-        "sliding window attention layers. Full attention layers are always "
-        "bidirectional.",
-    )
-
-    block_causal_attention: bool = Field(
-        default=False,
-        description="Use causal attention within every synthetic draft block.",
+        description="Use non-causal (bidirectional) masking in sliding-window layers. "
+        "Full-attention layers remain bidirectional by default. "
+        "Overridden by transformer_layer_config.is_causal when set.",
     )
 
     sample_from_anchor: bool = Field(

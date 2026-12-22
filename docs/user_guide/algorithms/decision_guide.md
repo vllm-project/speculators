@@ -1,6 +1,6 @@
 # Algorithm Decision Guide
 
-Speculators currently supports seven speculative decoding algorithms: **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **DSpine**, and **MTP**. All are lossless -- they produce output from the same distribution as the target model.
+The [algorithm overview](index.md) lists the supported speculative decoding algorithms. When paired with lossless verification, speculative decoding preserves the target model’s output distribution.
 
 > ⚠️ **Warning: P-EAGLE is deprecated**
 >
@@ -17,6 +17,8 @@ Speculators currently supports seven speculative decoding algorithms: **Eagle-3*
 **DFlash2** extends DFlash with local dynamic convolutions and a low-rank candidate selector. Its current training objective is experimental because the public inference implementation does not include training code.
 
 **DSpark** extends DFlash with a Markov head, so positions inside a block depend on earlier ones, plus a confidence head that predicts per-position acceptance.
+
+**LiLiCorr** extends DFlash with a candidate-lattice reranker that rescores the backbone's per-slot top-k candidates jointly, so serving commits a consistent path through the block instead of independent top-1 tokens.
 
 **DSpine** extends DFlash with adjacent causal injection at every backbone layer, output-embedding supervision, and top-K transition-cached decoding. Training and checkpoint support are experimental; serving needs a DSpine-aware runtime.
 
@@ -47,5 +49,6 @@ For more details on each algorithm, see:
 - [DFlash](dflash.md)
 - [DFlash2](dflash2.md)
 - [DSpark](dspark.md)
+- [LiLiCorr](lilicorr.md)
 - [DSpine](dspine.md)
 - [MTP](mtp.md)

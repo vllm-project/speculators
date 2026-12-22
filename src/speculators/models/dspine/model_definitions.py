@@ -1,43 +1,38 @@
 """Core modules for DSpine adjacent causal injection."""
 
 import math
+from typing import cast
 
 import torch
 from torch import nn
 from torch.nn import functional
+from transformers.modeling_layers import GradientCheckpointingLayer
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
 __all__ = [
     "AdjacentCausalInjection",
-    "build_output_embedding_transfer_space",
+    "build_transfer_codebook",
 ]
-
-_MATRIX_NDIM = 2
-
-
-def _scaled_normalize(x: torch.Tensor, dimension: int, eps: float) -> torch.Tensor:
-    normalized = functional.normalize(x.float(), dim=-1, eps=eps)
-    return normalized.to(x.dtype) * math.sqrt(dimension)
 
 
 @torch.no_grad()
-def build_output_embedding_transfer_space(
+def build_transfer_codebook(
     output_embeddings: torch.Tensor,
     transfer_dim: int,
     *,
     eps: float = 1e-6,
     covariance_chunk_size: int = 4096,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build the fixed whitened transfer embeddings and PCA readout initialization.
+    """Build the fixed whitened codebook and PCA readout initialization.
 
     The implementation follows Appendix A of the DSpine paper while accumulating
     the hidden-size covariance in chunks, avoiding a full float32 copy of a large
     vocabulary embedding table.
     """
     vocab_size, hidden_size = output_embeddings.shape
-    if transfer_dim > hidden_size:
-        raise ValueError(
-            f"transfer_dim ({transfer_dim}) cannot exceed hidden_size ({hidden_size})."
-        )
+    assert transfer_dim <= hidden_size, (  # noqa: S101
+        f"transfer_dim ({transfer_dim}) cannot exceed hidden_size ({hidden_size})."
+    )
 
     output_device = output_embeddings.device
     compute_device = output_device
@@ -46,7 +41,7 @@ def build_output_embedding_transfer_space(
         # only the chunked PCA work to the assigned accelerator so a 4096x4096
         # eigendecomposition does not dominate startup time.
         compute_device = torch.device("cuda", torch.cuda.current_device())
-    
+
     # Prepare the unified transfer space C
     mean = torch.zeros(hidden_size, dtype=torch.float32, device=compute_device)
     gram = torch.zeros(
@@ -69,7 +64,11 @@ def build_output_embedding_transfer_space(
     top_values = eigenvalues[-transfer_dim:].clamp_min(eps)
     basis = eigenvectors[:, -transfer_dim:]
 
-    transfer_embeddings_chunks: list[torch.Tensor] = []
+    codebook = torch.empty(
+        (vocab_size, transfer_dim),
+        dtype=output_embeddings.dtype,
+        device=output_device,
+    )
     inv_scale = top_values.rsqrt()
     for start in range(0, vocab_size, covariance_chunk_size):
         rows = functional.normalize(
@@ -80,22 +79,19 @@ def build_output_embedding_transfer_space(
             eps=eps,
         )
         whitened = ((rows - mean) @ basis) * inv_scale
-        transfer_embeddings_chunks.append(
+        codebook[start : start + covariance_chunk_size].copy_(
             functional.normalize(whitened, dim=-1, eps=eps).to(output_device)
         )
 
-    transfer_embeddings = torch.cat(transfer_embeddings_chunks, dim=0).to(
-        output_embeddings.dtype
-    )
     readout = (
         basis.transpose(0, 1)
         .contiguous()
         .to(device=output_device, dtype=output_embeddings.dtype)
     )
-    return transfer_embeddings, readout
+    return codebook, readout
 
 
-class AdjacentCausalInjection(nn.Module):
+class AdjacentCausalInjection(GradientCheckpointingLayer):
     """Layer-shared gated messages with layer-specific read and write maps."""
 
     def __init__(
@@ -111,7 +107,6 @@ class AdjacentCausalInjection(nn.Module):
         super().__init__()
         self.hidden_size = hidden_size
         self.transfer_dim = transfer_dim
-        self.message_dim = message_dim
         self.num_layers = num_layers
         self.block_size = block_size
         self.eps = eps
@@ -131,7 +126,7 @@ class AdjacentCausalInjection(nn.Module):
     def reset_identity_parameters(self) -> None:
         """Make every injection an identity map at initialization."""
         for write in self.writes:
-            nn.init.zeros_(write.weight)
+            nn.init.zeros_(cast("nn.Linear", write).weight)
         nn.init.zeros_(self.predecessor_gate.weight)
         nn.init.zeros_(self.gate_bias)
 
@@ -143,45 +138,71 @@ class AdjacentCausalInjection(nn.Module):
                 f"readout must have shape {expected}, got {tuple(readout.shape)}."
             )
         for layer_readout in self.readouts:
-            layer_readout.weight.copy_(readout.to(layer_readout.weight))
+            weight = cast("nn.Linear", layer_readout).weight
+            weight.copy_(readout.to(weight))
+
+    @staticmethod
+    def rms(states: torch.Tensor) -> torch.Tensor:
+        return (
+            states.float()
+            .square()
+            .mean(-1, keepdim=True)
+            .clamp_min(torch.finfo(torch.float32).tiny)
+            .sqrt()
+        )
 
     def project(self, layer_idx: int, hidden_states: torch.Tensor) -> torch.Tensor:
-        projected = self.readouts[layer_idx](hidden_states)
-        return _scaled_normalize(projected, self.transfer_dim, self.eps)
+        normalized = hidden_states.float() / (self.rms(hidden_states) + self.eps)
+        projected = self.readouts[layer_idx](normalized.to(hidden_states.dtype)).float()
+        features = (
+            math.sqrt(self.transfer_dim)
+            * projected
+            / (projected.norm(dim=-1, keepdim=True) + self.eps)
+        )
+        return features.to(hidden_states.dtype)
 
     def token_features(
-        self, transfer_embeddings: torch.Tensor, token_ids: torch.Tensor
+        self, codebook: torch.Tensor, token_ids: torch.Tensor
     ) -> torch.Tensor:
-        return transfer_embeddings[token_ids.long()].to(
-            self.gate_bias.dtype
-        ) * math.sqrt(self.transfer_dim)
+        return (codebook[token_ids.long()].float() * math.sqrt(self.transfer_dim)).to(
+            codebook.dtype
+        )
 
-    def _write(
+    def write(
         self,
         layer_idx: int,
         receiver_states: torch.Tensor,
         receiver_features: torch.Tensor,
         predecessor_features: torch.Tensor,
+        *,
+        refine: bool = False,
     ) -> torch.Tensor:
-        gate = torch.sigmoid(
-            self.receiver_gate(receiver_features)
-            + self.predecessor_gate(predecessor_features)
-            + self.gate_bias
-        )
-        message = self.message(predecessor_features)
-        update = self.writes[layer_idx](gate * message)
-        rms = receiver_states.float().square().mean(dim=-1, keepdim=True)
-        rms = rms.add(self.eps).sqrt().to(receiver_states.dtype)
-        return receiver_states + rms * update.to(receiver_states.dtype)
+        def linear(layer: nn.Module, features: torch.Tensor) -> torch.Tensor:
+            if refine:
+                with torch.autocast(device_type=features.device.type, enabled=False):
+                    weight = cast("nn.Linear", layer).weight
+                    return functional.linear(features, weight.float())
+            return layer(features).float()
 
-    def inject_layer(
+        gate = torch.sigmoid(
+            self.receiver_gate(receiver_features).float()
+            + linear(self.predecessor_gate, predecessor_features)
+            + self.gate_bias.float()
+        )
+        gated_message = gate * linear(self.message, predecessor_features)
+        if not refine:
+            gated_message = gated_message.to(receiver_states.dtype)
+        update = linear(self.writes[layer_idx], gated_message)
+        result = receiver_states.float() + self.rms(receiver_states) * update
+        return result if refine else result.to(receiver_states.dtype)
+
+    def forward(
         self,
         layer_idx: int,
         pre_injection_states: torch.Tensor,
         *,
-        transfer_embeddings: torch.Tensor | None = None,
-        anchor_token_ids: torch.Tensor | None = None,
-        correct_predecessor_ids: torch.Tensor | None = None,
+        codebook: torch.Tensor,
+        block_tokens: torch.Tensor,
         curriculum_blocks: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Inject every predecessor into its successor without crossing blocks."""
@@ -191,27 +212,20 @@ class AdjacentCausalInjection(nn.Module):
         predecessor = features[:, :-1]
 
         if curriculum_blocks is not None:
-            if transfer_embeddings is None or correct_predecessor_ids is None:
-                raise ValueError(
-                    "curriculum requires transfer embeddings and predecessor IDs"
-                )
-            correct = self.token_features(transfer_embeddings, correct_predecessor_ids)
+            correct = self.token_features(codebook, block_tokens[:, :-1])
             predecessor = torch.where(
                 curriculum_blocks.reshape(-1, 1, 1),
                 correct.to(predecessor.dtype),
                 predecessor,
             )
 
-        if anchor_token_ids is not None:
-            if transfer_embeddings is None:
-                raise ValueError("known-anchor injection requires transfer embeddings")
-            anchor_features = self.token_features(transfer_embeddings, anchor_token_ids)
-            predecessor = torch.cat(
-                (anchor_features.reshape(-1, 1, self.transfer_dim), predecessor[:, 1:]),
-                dim=1,
-            )
+        anchor_features = self.token_features(codebook, block_tokens[:, 0])
+        predecessor = torch.cat(
+            (anchor_features.reshape(-1, 1, self.transfer_dim), predecessor[:, 1:]),
+            dim=1,
+        )
 
-        successors = self._write(
+        successors = self.write(
             layer_idx,
             blocks[:, 1:],
             features[:, 1:],
@@ -229,9 +243,51 @@ class AdjacentCausalInjection(nn.Module):
         layer_idx = self.num_layers - 1
         blocks = pre_injection_states.reshape(-1, self.block_size, self.hidden_size)
         receiver_features = self.project(layer_idx, blocks[:, 1:])
-        return self._write(
+        return self.write(
             layer_idx,
             blocks[:, 1:],
             receiver_features,
-            predecessor_features,
+            predecessor_features.float(),
+            refine=True,
         )
+
+    def refine_candidates(
+        self,
+        unary_logits: torch.Tensor,
+        candidate_ids: torch.Tensor,
+        pre_injection_states: torch.Tensor,
+        block_tokens: torch.Tensor,
+        *,
+        transfer_embeddings: torch.Tensor,
+        norm: Qwen3RMSNorm,
+        lm_head: nn.Linear,
+    ) -> torch.Tensor:
+        """Refine successor candidates using ground-truth training predecessors."""
+        predecessor_features = transfer_embeddings[block_tokens[:, :-1]].float()
+        predecessor_features = predecessor_features * math.sqrt(self.transfer_dim)
+        successors = self.last_write(pre_injection_states, predecessor_features)
+        candidate_blocks = candidate_ids.view(
+            block_tokens.shape[0], self.block_size, candidate_ids.shape[-1]
+        )
+        # Preserve FP32 last-write normalization and selected-row scoring.
+        with torch.autocast(device_type=successors.device.type, enabled=False):
+            hidden = (
+                successors
+                / (
+                    successors.square().mean(-1, keepdim=True) + norm.variance_epsilon
+                ).sqrt()
+                * norm.weight.float()
+            )
+            candidate_weights = lm_head.weight[candidate_blocks[:, 1:]].float()
+            successor_logits = torch.einsum(
+                "...h,...kh->...k", hidden.float(), candidate_weights
+            )
+
+        refined_logits = unary_logits.new_zeros(
+            candidate_ids.shape, dtype=torch.float32
+        )
+        refined_logits[:, :: self.block_size] = unary_logits[
+            :, :: self.block_size
+        ].gather(-1, candidate_ids[:, :: self.block_size])
+        refined_logits.view_as(candidate_blocks)[:, 1:] = successor_logits
+        return refined_logits

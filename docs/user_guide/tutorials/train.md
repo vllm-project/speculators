@@ -1,6 +1,6 @@
 # Train a Speculator
 
-This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **DSpine**, and **MTP**, in both online and offline training modes. DSpine serving still requires a runtime integration; the current implementation covers training, checkpoints, and transition-cache scoring.
+This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **DSpine**, **LiLiCorr**, and **MTP**, in both online and offline training modes. DSpine requires a compatible serving runtime; the vLLM serving steps below do not apply to DSpine.
 
 > ⚠️ **Warning: P-EAGLE is deprecated**
 >
@@ -12,7 +12,7 @@ Pick an algorithm and a training mode below; the rest of the walkthrough is the 
 
 ### 1. Pick an algorithm
 
-All seven are lossless when paired with their corresponding lossless verification runtime. See the [Decision Guide](../algorithms/decision_guide.md) if you're unsure.
+All are lossless when paired with their corresponding lossless verification runtime. See the [Decision Guide](../algorithms/decision_guide.md) if you're unsure.
 
 /// tab | Eagle-3
 
@@ -41,6 +41,12 @@ DFlash plus local dynamic convolutions and a candidate selector. The public trai
 /// tab | DSpark
 
 DFlash plus a Markov logit-bias head and a per-position confidence head. ([details](../algorithms/dspark.md))
+
+///
+
+/// tab | LiLiCorr
+
+DFlash plus a candidate-lattice reranker that rescores per-slot top-k candidates jointly. ([details](../algorithms/lilicorr.md))
 
 ///
 
@@ -119,7 +125,8 @@ speculators prepare-data \
   --data ./target_responses.jsonl \
   --output ./output \
   --max-samples 5000 \
-  --seq-length 8192
+  --seq-length 8192 \
+  --no-skip-token-freq
 ```
 
 If your generation pipeline saves natural-language conversations instead, start the target model's vLLM server as described in Step 2, then use its render endpoint to convert those responses into speculator format:
@@ -133,7 +140,8 @@ speculators prepare-data \
   --render-endpoint http://localhost:8000 \
   --output ./output \
   --max-samples 5000 \
-  --seq-length 8192
+  --seq-length 8192 \
+  --no-skip-token-freq
 ```
 
 The render endpoint applies the serving chat template, tokenizes each turn, and derives its loss mask. It does not generate responses or make a dataset on-policy, so the assistant responses must already come from the same target model and generation configuration used for training.
@@ -146,6 +154,7 @@ The render endpoint applies the serving chat template, tokenizes each turn, and 
 - `--output` - Where to save preprocessed data
 - `--max-samples` - Limit samples (optional, good for testing/getting started)
 - `--seq-length` - Maximum sequence length
+- `--no-skip-token-freq` - Write `token_freq.pt`, which `speculators train --draft-vocab-size` needs to build the reduced draft vocab. Omit it if you train with the full verifier vocabulary.
 
 **Expected output:**
 
@@ -160,7 +169,7 @@ output/
 
 **Time:** ~15 seconds to ~2 minutes for 5K samples, depending on dataset and tokenizer.
 
-**Note:** This step sets up the dataset used to train your model and is the same for every algorithm and mode. It's important that any data configuration choices are made at this stage. For example, limiting the data sample length, filtering out samples with limited assistant response tokens, handling multi-turn conversation responses, etc. For more information please see the [prepare-data CLI reference](/cli/prepare_data.md).
+**Note:** This step sets up the dataset used to train your model and is the same for every algorithm and mode. It's important that any data configuration choices are made at this stage. For example, limiting the data sample length, filtering out samples with limited assistant response tokens, handling multi-turn conversation responses, etc. For more information please see the [prepare-data CLI reference](../../cli/prepare_data.md).
 
 ## Step 2: Launch vLLM Server
 
@@ -208,7 +217,7 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete
 ```
 
-**Note:** This stage is also when you decide which layer ids to extract from vLLM. If you don't pass `--target-layer-ids`, this script uses sensible defaults. If you do pass custom layers, you must also pass the matching auxiliary layers to the training script. For more information on usage, please see the [launch_vllm.py cli reference](/cli/launch_vllm.md).
+**Note:** This stage is also when you decide which layer ids to extract from vLLM. If you don't pass `--target-layer-ids`, this script uses sensible defaults. If you do pass custom layers, you must also pass the matching auxiliary layers to the training script. For more information on usage, please see the [launch_vllm.py cli reference](../../cli/launch_vllm.md).
 
 ## Step 3: Get Hidden States
 
@@ -288,7 +297,7 @@ speculators generate-offline-data \
 # Press Ctrl+C in the vLLM terminal
 ```
 
-**Note:** For more information on usage, please see the [generate-offline-data cli reference](/cli/data_generation_offline.md).
+**Note:** For more information on usage, please see the [generate-offline-data cli reference](../../cli/data_generation_offline.md).
 
 ///
 
@@ -399,6 +408,48 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
   --num-layers 5 \
   --lr 3e-4 \
   --loss-fn '{"ce": 0.1, "tv": 0.9}' \
+  --vllm-endpoint http://localhost:8000/v1 \
+  --on-missing generate
+```
+
+///
+
+/// tab | DSpine
+
+For the paper-specific configuration, see the [DSpine paper recipe](../algorithms/dspine.md). This example uses the library defaults and the full verifier vocabulary.
+
+```bash
+# in speculators venv
+CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
+  -m speculators.train \
+  --verifier-name-or-path Qwen/Qwen3-8B \
+  --data-path ./output \
+  --save-path ./output/checkpoints \
+  --epochs 5 \
+  --total-seq-len 8192 \
+  --speculator-type dspine \
+  --num-layers 5 \
+  --lr 3e-4 \
+  --vllm-endpoint http://localhost:8000/v1 \
+  --on-missing generate
+```
+
+///
+
+/// tab | LiLiCorr
+
+```bash
+# in speculators venv
+CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
+  -m speculators.train \
+  --verifier-name-or-path Qwen/Qwen3-8B \
+  --data-path ./output \
+  --save-path ./output/checkpoints \
+  --epochs 5 \
+  --total-seq-len 8192 \
+  --speculator-type lilicorr \
+  --num-layers 5 \
+  --lr 3e-4 \
   --vllm-endpoint http://localhost:8000/v1 \
   --on-missing generate
 ```
@@ -551,6 +602,48 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
 
 ///
 
+/// tab | DSpine
+
+For the paper-specific configuration, see the [DSpine paper recipe](../algorithms/dspine.md). This example uses the library defaults and the full verifier vocabulary.
+
+```bash
+# in speculators venv
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
+  -m speculators.train \
+  --verifier-name-or-path Qwen/Qwen3-8B \
+  --data-path ./output \
+  --save-path ./output/checkpoints \
+  --epochs 5 \
+  --total-seq-len 8192 \
+  --speculator-type dspine \
+  --num-layers 5 \
+  --lr 3e-4 \
+  --hidden-states-path ./output/hidden_states \
+  --on-missing raise
+```
+
+///
+
+/// tab | LiLiCorr
+
+```bash
+# in speculators venv
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
+  -m speculators.train \
+  --verifier-name-or-path Qwen/Qwen3-8B \
+  --data-path ./output \
+  --save-path ./output/checkpoints \
+  --epochs 5 \
+  --total-seq-len 8192 \
+  --speculator-type lilicorr \
+  --num-layers 5 \
+  --lr 3e-4 \
+  --hidden-states-path ./output/hidden_states \
+  --on-missing raise
+```
+
+///
+
 /// tab | MTP
 
 ```bash
@@ -588,13 +681,13 @@ speculators stitch-mtp \
 
 **Shared parameters:**
 
-- `--draft-vocab-size 32000` - Reduced vocabulary size. MTP omits it and uses the full verifier vocabulary.
+- `--draft-vocab-size 32000` - Reduced vocabulary size. DFlash2, LiLiCorr, and MTP omit it and use the full verifier vocabulary.
 - `--epochs` - Number of training epochs (the default is 20)
 - `--total-seq-len 8192` - Maximum sequence length for training
 
 **Single GPU:** drop the `torchrun` wrapper and call `speculators train` directly with the same arguments.
 
-**Note:** There are a lot of configuration options available at this stage. We've attempted to set sensible defaults but please see the [train cli reference](/cli/train.md) to see all available options.
+**Note:** There are a lot of configuration options available at this stage. We've attempted to set sensible defaults but please see the [train cli reference](../../cli/train.md) to see all available options.
 
 ## Step 5: Inspect Checkpoints
 
@@ -613,9 +706,11 @@ checkpoints/
 └── checkpoint_best -> 4/       # Symlink to lowest val loss checkpoint
 ```
 
-Each checkpoint is a complete, self-contained speculator model ready for deployment in vLLM. The checkpoints also contain optimizer and learning rate scheduler states for resume training.
+Each checkpoint is a complete speculator model. DSpine requires a compatible serving runtime; the other checkpoints can be deployed in vLLM as described below. The checkpoints also contain optimizer and learning rate scheduler states for resume training.
 
 ## Step 6: Test Your Model
+
+For DSpine, use a runtime that explicitly supports the DSpine checkpoint format and proposal selection. The vLLM instructions below do not apply to DSpine.
 
 ### Quick Test with vLLM
 
@@ -783,7 +878,6 @@ Each of these runs the full pipeline end to end:
 
 - [`eagle3_qwen3_8b_ultrachat_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/eagle3_qwen3_8b_ultrachat_online_5k.sh) -- Eagle-3, online
 - [`eagle3_llama3_8b_ultrachat_offline_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/eagle3_llama3_8b_ultrachat_offline_5k.sh) -- Eagle-3, offline
-- [`peagle_qwen3_8b_ultrachat_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/peagle_qwen3_8b_ultrachat_online_5k.sh) -- P-EAGLE
 - [`dflash_qwen3_8b_ultrachat_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dflash_qwen3_8b_ultrachat_online_5k.sh) -- DFlash, online
 - [`dflash_qwen3_8b_ultrachat_online_5k_bestpractices.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dflash_qwen3_8b_ultrachat_online_5k_bestpractices.sh) -- DFlash, online, with the [best-practices recipe](https://github.com/vllm-project/speculators/issues/979) (D-PACE, block_size=16)
 - [`dflash2_qwen3_8b_ultrachat_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dflash2_qwen3_8b_ultrachat_online_5k.sh) -- DFlash2, online

@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field
+from pydantic import BaseModel, Field, model_validator
 
 from speculators import SpeculatorModelConfig
 from speculators.models.dflash.config import DFlashSpeculatorConfig
@@ -10,27 +10,9 @@ __all__ = [
 ]
 
 
-@SpeculatorModelConfig.register("dspine")
-class DSpineSpeculatorConfig(DFlashSpeculatorConfig):
-    """DFlash configuration with depth-wise adjacent causal injection."""
+class DSpineSettings(BaseModel):
+    """Injection, refinement, and supervision settings."""
 
-    speculators_model_type: Literal["dspine"] = "dspine"  # type: ignore[assignment]
-    architectures: list[str] = Field(
-        default_factory=lambda: ["DSpineDraftModel"],
-        description="Model architectures that can load these weights",
-    )
-    block_causal_attention: bool = Field(
-        default=True,
-        description="Use causal attention inside every synthetic draft block.",
-    )
-    known_anchor_injection: bool = Field(
-        default=False,
-        description=(
-            "Use the known anchor's transfer embedding in every injection layer. "
-            "False preserves checkpoints created before this field was introduced; "
-            "new training defaults to True."
-        ),
-    )
     transfer_dim: int = Field(
         default=1024,
         ge=1,
@@ -96,3 +78,21 @@ class DSpineSpeculatorConfig(DFlashSpeculatorConfig):
         gt=0.0,
         description="Numerical floor used by PCA whitening and normalization.",
     )
+
+
+@SpeculatorModelConfig.register("dspine")
+class DSpineSpeculatorConfig(DSpineSettings, DFlashSpeculatorConfig):
+    """DFlash configuration with depth-wise adjacent causal injection."""
+
+    speculators_model_type: Literal["dspine"] = "dspine"  # type: ignore[assignment]
+    architectures: list[str] = Field(
+        default_factory=lambda: ["DSpineDraftModel"],
+        description="Model architectures that can load these weights",
+    )
+
+    @model_validator(mode="after")
+    def _require_causal_attention(self) -> Self:
+        if getattr(self.transformer_layer_config, "is_causal", None) is False:
+            raise ValueError("DSpine requires causal attention.")
+        self.transformer_layer_config.is_causal = True
+        return self
