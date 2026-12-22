@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import sys
@@ -12,14 +13,19 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from hs_connectors import HiddenStatesBackend
+from speculators.train.config import TrainConfig
+
 # Add scripts/ to the import path the same way the benchmark script does.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 
+import benchmark  # type: ignore[import-not-found]
 from benchmark import (  # type: ignore[import-not-found]
     BENCHMARK_VERSION,
     _aggregate_kernel_rows,
     _aggregate_timing,
     _build_kernel_pie,
+    _build_train_loader,
     _fmt_welch,
     _gather_per_rank,
     _get_phase_means,
@@ -29,6 +35,7 @@ from benchmark import (  # type: ignore[import-not-found]
     _report_paths,
     _run_training,
     _SyntheticLoader,
+    _trainer_config,
     _welch_test,
     collect_provenance,
     compare_benchmarks,
@@ -439,6 +446,62 @@ class TestSyntheticLoader:
         loader.batch_sampler.set_epoch(5)
 
 
+def _train_config(*flags: str) -> TrainConfig:
+    return TrainConfig.resolve(["--verifier-name-or-path", "dummy", *flags])
+
+
+def test_trainer_config_follows_training_flags_and_pins_the_run():
+    honored = {
+        "fsdp_replicate_frozen": True,
+        "gradient_checkpointing": True,
+        "gradient_accumulation_steps": 4,
+        "optimizer_implementation": "eager",
+        "max_grad_norm": 0.5,
+    }
+    pinned = {
+        "num_epochs": 1,
+        "max_steps": 60,
+        "save_path": "benchmark_unused",
+        "resume_from_checkpoint": False,
+        "checkpoint_freq": 1,
+        "scheduler_type": "none",
+        "log_freq": 1,
+    }
+    cfg = _train_config(
+        *("--fsdp-replicate-frozen", "--gradient-checkpointing"),
+        *("--gradient-accumulation-steps", "4", "--optimizer-implementation", "eager"),
+        *("--max-grad-norm", "0.5"),
+        *("--epochs", "3", "--max-steps", "7", "--save-path", "elsewhere"),
+        *("--checkpoint-freq", "0.1", "--scheduler-type", "cosine", "--log-freq", "10"),
+    )
+    config = _trainer_config(cfg, train_call_kwargs={}, total_steps=60)
+
+    assert {key: getattr(config, key) for key in honored} == honored
+    assert {key: getattr(config, key) for key in pinned} == pinned
+
+
+@pytest.mark.parametrize("synthetic", [True, False])
+def test_loader_feeds_every_accumulation_microbatch(monkeypatch, synthetic):
+    def fake_loaders(**kwargs):
+        return _SyntheticLoader({}, kwargs["max_train_batches"]), None
+
+    monkeypatch.setattr(benchmark, "create_train_val_loaders", fake_loaders)
+    monkeypatch.setitem(HiddenStatesBackend.registry, "file", MagicMock())
+    cfg = _train_config("--gradient-accumulation-steps", "4", "--total-seq-len", "128")
+
+    loader, _ = _build_train_loader(
+        types.SimpleNamespace(synthetic=synthetic),
+        argparse.Namespace(**cfg.flatten()),
+        hidden_size=4,
+        num_target_layers=1,
+        vocab_size=16,
+        hidden_states_dtype=torch.float32,
+        total_steps=5,
+    )
+
+    assert len(loader) == 20
+
+
 # ---------------------------------------------------------------------------
 # Warmup / measured split
 # ---------------------------------------------------------------------------
@@ -720,6 +783,25 @@ class TestCompareBenchmarks:
         output = capsys.readouterr().out
         assert "Speculator type" in output
 
+    @pytest.mark.parametrize(("steps", "is_warned"), [(4, True), (1, False)])
+    def test_comparability_warning_later_config_key(
+        self, tmp_path, capsys, steps, is_warned
+    ):
+        """Warn on a newer flag; a result without the key ran its default."""
+        baseline = _make_result()
+        candidate = _make_result()
+        candidate["config"]["gradient_accumulation_steps"] = steps
+
+        baseline_path = tmp_path / "b.json"
+        candidate_path = tmp_path / "c.json"
+        baseline_path.write_text(json.dumps(baseline))
+        candidate_path.write_text(json.dumps(candidate))
+
+        compare_benchmarks(str(baseline_path), str(candidate_path))
+
+        output = capsys.readouterr().out
+        assert ("Gradient accumulation" in output) is is_warned
+
     def test_memory_delta(self, tmp_path, capsys):
         baseline = _make_result(peak_alloc=2000.0)
         candidate = _make_result(peak_alloc=1800.0)
@@ -749,7 +831,7 @@ def _make_per_step(n=4):
             "step": i,
             "fetch_ms": 7.0,
             "fwd_ms": 30.0,
-            "bwd_ms": 62.0,  # includes clip_ms, as the trainer reports it
+            "bwd_ms": 60.0,  # backward excludes the separately measured clip
             "opt_ms": 8.0,
             "step_ms": 107.0,
             "tokens_per_s": 1000.0 + i,
@@ -843,17 +925,25 @@ class TestReportPaths:
 
 
 class TestPhaseMeans:
-    def test_clip_is_subtracted_from_backward(self):
+    def test_backward_and_clip_are_separate_phases(self):
         means = {
             label: mean for _, label, mean, _ in _get_phase_means(_make_per_step())
         }
-        assert means["Backward"] == pytest.approx(60.0)  # 62 reported - 2 clip
+        assert means["Backward"] == pytest.approx(60.0)
         assert means["Grad clip"] == pytest.approx(2.0)
+        assert means["Other"] == pytest.approx(0.0)
 
-    def test_phases_sum_to_the_step(self):
+    @pytest.mark.parametrize("overhead_ms", [0.0, 3.0])
+    def test_phases_sum_to_the_step(self, overhead_ms):
         per_step = _make_per_step()
-        total = sum(mean for _, _, mean, _ in _get_phase_means(per_step))
+        for step in per_step:
+            step["step_ms"] += overhead_ms
+        phases = _get_phase_means(per_step)
+        total = sum(mean for _, _, mean, _ in phases)
         assert total == pytest.approx(per_step[0]["step_ms"])
+        assert next(mean for _, label, mean, _ in phases if label == "Other") == (
+            pytest.approx(overhead_ms)
+        )
 
 
 class TestKernelPie:

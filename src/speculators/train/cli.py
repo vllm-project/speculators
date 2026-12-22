@@ -7,20 +7,21 @@ import random
 import warnings
 from copy import deepcopy
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import transformers
 from packaging import version
-from transformers import LlamaConfig, PretrainedConfig
+from transformers import DeepseekV3Config, LlamaConfig, PretrainedConfig, Qwen3Config
 from transformers.models.auto.configuration_auto import AutoConfig
-from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from hs_connectors import HiddenStatesBackend
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
+from speculators.models.mla import mla_kwargs_from_verifier
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import (
     get_verifier_config,
@@ -52,6 +53,7 @@ logger = logging.getLogger(__name__)
 DRAFT_ARCH_CONFIGS: dict[str, type] = {
     "llama": LlamaConfig,
     "qwen3": Qwen3Config,
+    "dense_mla": DeepseekV3Config,
 }
 MROPE_INVERSE_TOLERANCE = 1e-6
 
@@ -108,6 +110,29 @@ def _maybe_apply_mrope_full_head_hack(
             f"{inherited_partial} < 1.0 can cause HF trainer / vLLM "
             "partial-rotation mismatch."
         )
+
+
+# Verifier config attribute names for the final-norm epsilon, in lookup order.
+# NemotronH and Falcon use ``layer_norm_epsilon``; Nemotron and LFM2 ``norm_eps``;
+# Cohere, Phi, StableLM and GPT-NeoX ``layer_norm_eps``; Starcoder2 ``norm_epsilon``.
+_NORM_EPS_ATTRS = (
+    "rms_norm_eps",
+    "layer_norm_epsilon",
+    "norm_eps",
+    "layer_norm_eps",
+    "norm_epsilon",
+)
+
+
+def _resolve_norm_eps(verifier_config: PretrainedConfig) -> float:
+    for attr in _NORM_EPS_ATTRS:
+        eps = getattr(verifier_config, attr, None)
+        if eps is not None:
+            return float(eps)
+    raise AttributeError(
+        f"{type(verifier_config).__name__} has none of {list(_NORM_EPS_ATTRS)}; "
+        "pass --draft-config to set the draft rms_norm_eps explicitly."
+    )
 
 
 def create_transformer_layer_config(  # noqa: C901
@@ -183,7 +208,12 @@ def create_transformer_layer_config(  # noqa: C901
     num_key_value_heads = verifier_config.num_key_value_heads
     resolved_hidden_size = verifier_config.hidden_size
 
-    if (
+    mla_kwargs = {}
+    if config_class is DeepseekV3Config:
+        mla_kwargs = mla_kwargs_from_verifier(verifier_config, num_layers)
+        head_dim = mla_kwargs["qk_rope_head_dim"]
+        num_key_value_heads = num_attention_heads
+    elif (
         head_dim
         and resolved_hidden_size % num_attention_heads != 0
         and resolved_hidden_size % head_dim == 0
@@ -223,12 +253,13 @@ def create_transformer_layer_config(  # noqa: C901
         hidden_act=hidden_act,
         max_position_embeddings=verifier_config.max_position_embeddings,
         initializer_range=verifier_config.initializer_range,
-        rms_norm_eps=verifier_config.rms_norm_eps,
+        rms_norm_eps=_resolve_norm_eps(verifier_config),
         head_dim=head_dim,
         tie_word_embeddings=False,
         sliding_window=sliding_window,
         use_sliding_window="sliding_attention" in layer_types,
         layer_types=layer_types,
+        **mla_kwargs,
     )
 
     # New rope parameters definition introduced in transformers 5.0
@@ -286,23 +317,44 @@ def create_transformer_layer_config(  # noqa: C901
     return config
 
 
+def apply_lora_rank_overrides(
+    config: PretrainedConfig, q_lora_rank: int | None, kv_lora_rank: int | None
+) -> None:
+    if isinstance(config, DeepseekV3Config):
+        if q_lora_rank is not None:
+            config.q_lora_rank = q_lora_rank or None
+        if kv_lora_rank is not None:
+            config.kv_lora_rank = kv_lora_rank
+    elif q_lora_rank is not None or kv_lora_rank is not None:
+        raise ValueError(
+            "--q-lora-rank / --kv-lora-rank require --draft-arch dense_mla "
+            "(or a dense deepseek_v3 --draft-config)."
+        )
+
+
 def load_draft_transformer_layer_config(
     draft_config: str,
     verifier_name_or_path: str,
     trust_remote_code: bool = False,
+    speculator_type: str | None = None,
 ) -> PretrainedConfig:
     """Load the draft decoder ``transformer_layer_config`` from a config source.
 
     ``draft_config`` may be a HF hub id, a local directory containing a
     ``config.json``, or a path to a config JSON file. It is expected to hold a
-    plain decoder config (``LlamaConfig`` for eagle3/peagle, ``Qwen3Config`` for
-    dflash). If a full speculator config is given instead, its nested
-    ``transformer_layer_config`` is extracted as a convenience.
+    plain decoder config (``LlamaConfig`` for eagle3, ``Qwen3Config`` or
+    ``DeepseekV3Config`` for dflash/dspark). If a full speculator config
+    is given instead, its nested ``transformer_layer_config`` is extracted as a
+    convenience.
 
     The decoder is reconciled against the verifier: ``hidden_size`` must match
     (draft/verifier hidden-size mismatch is not yet supported) and ``vocab_size``
     is aligned to the verifier's target vocabulary. The pruned draft vocabulary
     is controlled separately via ``--draft-vocab-size``.
+
+    A dense_mla (MLA) decoder is only usable from dflash/dspark; passing
+    ``speculator_type`` guards against silent mismatch (e.g. dflash2 would
+    train GQA layers yet save them under model_type deepseek_v3).
     """
     config_dict, _ = PretrainedConfig.get_config_dict(draft_config)
     if "transformer_layer_config" in config_dict:
@@ -313,11 +365,24 @@ def load_draft_transformer_layer_config(
     if not model_type:
         raise ValueError(
             "--draft-config must define a 'model_type' (e.g. 'llama' for "
-            "eagle3/peagle, 'qwen3' for dflash); none was found in the config "
-            f"loaded from '{draft_config}'."
+            "eagle3, 'qwen3' or 'deepseek_v3' for dflash/dspark); none was "
+            f"found in the config loaded from '{draft_config}'."
         )
     config_class: type[PretrainedConfig] = type(AutoConfig.for_model(model_type))
     draft_config_obj = config_class.from_dict(config_dict)
+    if isinstance(draft_config_obj, DeepseekV3Config):
+        if speculator_type not in (None, "dflash", "dspark"):
+            raise ValueError(
+                "deepseek_v3 drafts require --speculator-type dflash or dspark."
+            )
+        dense_layers = draft_config_obj.first_k_dense_replace or 0
+        if (
+            draft_config_obj.n_routed_experts
+            and dense_layers < draft_config_obj.num_hidden_layers
+        ):
+            raise ValueError("DeepSeek drafts support only dense layers, not MoE.")
+        # Only the rotary slice of each MLA head receives RoPE.
+        draft_config_obj.head_dim = draft_config_obj.qk_rope_head_dim
 
     verifier_config = get_verifier_config(
         verifier_name_or_path,
@@ -395,6 +460,51 @@ def _generate_vocab_mappings(args: argparse.Namespace, data_path: Path):
     return d2t, t2d, draft_vocab_size
 
 
+def _resolve_vocab_mappings(args: argparse.Namespace):
+    """Resolve ``(d2t, t2d, draft_vocab_size)`` on one rank.
+
+    Returns ``(result, error)``. A missing mapping is returned as an error
+    message rather than raised, so the caller can share it with every rank.
+    """
+    if args.d2t_path or args.t2d_path:
+        return _load_mappings(args.d2t_path, args.t2d_path, args.draft_vocab_size), None
+
+    data_path = Path(args.data_path)
+    if args.draft_vocab_size is not None:
+        default_t2d_path = data_path / f"t2d-{args.draft_vocab_size}.npy"
+        default_d2t_path = data_path / f"d2t-{args.draft_vocab_size}.npy"
+        if default_t2d_path.exists() and default_d2t_path.exists():
+            result = _load_mappings(
+                default_d2t_path, default_t2d_path, args.draft_vocab_size
+            )
+            return result, None
+
+        result = _generate_vocab_mappings(args, data_path)
+        if result is not None:
+            return result, None
+
+        # Falling back to the full vocab here would silently train a different
+        # model than the one asked for.
+        token_freq_path = args.token_freq_path or data_path / "token_freq.pt"
+        return None, (
+            f"--draft-vocab-size {args.draft_vocab_size} needs a vocab mapping, "
+            f"but neither '{default_d2t_path}' / '{default_t2d_path}' nor the "
+            f"token frequencies at '{token_freq_path}' exist. Re-run "
+            "`speculators prepare-data` with --no-skip-token-freq, or pass "
+            "--token-freq-path or --d2t-path/--t2d-path. Omit --draft-vocab-size "
+            "to train with the full verifier vocab."
+        )
+
+    logger.info("No --draft-vocab-size given; using the full verifier vocab")
+    verifier_config = AutoConfig.from_pretrained(
+        args.verifier_name_or_path,
+        trust_remote_code=args.trust_remote_code,
+    )
+    if hasattr(verifier_config, "text_config"):
+        verifier_config = verifier_config.text_config
+    return (None, None, verifier_config.vocab_size), None
+
+
 def parse_vocab_mappings(args: argparse.Namespace):
     if (args.d2t_path or args.t2d_path) and not (args.d2t_path and args.t2d_path):
         raise ValueError(
@@ -403,44 +513,19 @@ def parse_vocab_mappings(args: argparse.Namespace):
             f"d2t={'provided' if args.d2t_path is not None else 'not provided'}"
         )
 
-    result = None
+    result, error = None, None
     if not is_distributed() or get_rank() == 0:
-        if args.d2t_path or args.t2d_path:
-            result = _load_mappings(args.d2t_path, args.t2d_path, args.draft_vocab_size)
-        else:
-            data_path = Path(args.data_path)
-            if args.draft_vocab_size is not None:
-                default_t2d_path = data_path / f"t2d-{args.draft_vocab_size}.npy"
-                default_d2t_path = data_path / f"d2t-{args.draft_vocab_size}.npy"
-                if default_t2d_path.exists() and default_d2t_path.exists():
-                    result = _load_mappings(
-                        default_d2t_path, default_t2d_path, args.draft_vocab_size
-                    )
-                else:
-                    result = _generate_vocab_mappings(args, data_path)
+        result, error = _resolve_vocab_mappings(args)
 
-            if result is None:
-                token_freq_path = args.token_freq_path or data_path / "token_freq.pt"
-                token_freq_path = Path(token_freq_path)
-
-                logger.warning(
-                    "No vocab mappings found, and can't generate new ones because "
-                    f"either token_freq_path='{token_freq_path}' doesn't exist or "
-                    "--draft-vocab-size is None. Using full verifier vocab"
-                )
-                # When vocab mapping is not provided, use the full verifier vocab
-                verifier_config = AutoConfig.from_pretrained(
-                    args.verifier_name_or_path,
-                    trust_remote_code=args.trust_remote_code,
-                )
-                if hasattr(verifier_config, "text_config"):
-                    verifier_config = verifier_config.text_config
-                result = None, None, verifier_config.vocab_size
-
+    # Only rank 0 resolves the mapping, so its error is broadcast and raised on
+    # every rank; raising on rank 0 alone would leave the others blocked here.
     if is_distributed():
-        payload = [result]
+        payload = [result, error]
         dist.broadcast_object_list(payload, src=0)
-        result = payload[0]
+        result, error = payload
+
+    if error is not None:
+        raise ValueError(error)
     return result
 
 
@@ -513,26 +598,15 @@ def build_draft_model(
                 t2d=t2d,
                 d2t=d2t,
                 verifier_name_or_path=args.verifier_name_or_path,
-                draft_attn_impl=(
-                    args.draft_attn_impl if args.speculator_type != "mtp" else None
-                ),
+                draft_attn_impl=args.draft_attn_impl,
             )
-        if args.speculator_type != "mtp":
-            # _attn_implementation is never serialized by HF configs, so re-apply
-            # the CLI selection before construction -- mirroring from_training_args.
-            # MTP is skipped: its from_training_args never sets the field and its
-            # __init__ resolves its own default ("sdpa") when it is absent.
-            config = model_class.config_class.from_pretrained(args.from_pretrained)
-            config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
-            return model_class.from_pretrained(
-                args.from_pretrained,
-                config=config,
-                t2d=t2d,
-                d2t=d2t,
-                verifier=args.verifier_name_or_path,
-            )
+        # _attn_implementation is never serialized by HF configs, so re-apply
+        # the CLI selection before construction -- mirroring from_training_args.
+        config = model_class.config_class.from_pretrained(args.from_pretrained)
+        config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
         return model_class.from_pretrained(
             args.from_pretrained,
+            config=config,
             t2d=t2d,
             d2t=d2t,
             verifier=args.verifier_name_or_path,
@@ -553,6 +627,7 @@ def build_draft_model(
                 args.draft_config,
                 args.verifier_name_or_path,
                 trust_remote_code=args.trust_remote_code,
+                speculator_type=args.speculator_type,
             )
         else:
             full_attention_indices = args.full_attention_indices
@@ -576,6 +651,10 @@ def build_draft_model(
                 trust_remote_code=args.trust_remote_code,
             )
 
+        apply_lora_rank_overrides(
+            transformer_layer_config, args.q_lora_rank, args.kv_lora_rank
+        )
+
         args.mask_token_id = resolve_mask_token_id(
             args.verifier_name_or_path,
             transformer_layer_config.vocab_size,
@@ -592,7 +671,50 @@ def build_draft_model(
     )
 
 
+def build_trainer_config(
+    cfg: TrainConfig,
+    train_call_kwargs: dict | None,
+    val_call_kwargs: dict | None,
+) -> TrainerConfig:
+    """Build the trainer's configuration from the resolved training configuration."""
+    trainer, optimizer, scheduler = cfg.trainer, cfg.optimizer, cfg.scheduler
+    return TrainerConfig(
+        num_epochs=trainer.epochs,
+        save_path=trainer.save_path,
+        lr=optimizer.lr,
+        resume_from_checkpoint=not trainer.no_resume_from_checkpoint,
+        train_call_kwargs=train_call_kwargs,
+        val_call_kwargs=val_call_kwargs,
+        optimizer=optimizer.optimizer,
+        optimizer_implementation=optimizer.optimizer_implementation,
+        weight_decay=optimizer.weight_decay,
+        max_grad_norm=optimizer.max_grad_norm,
+        muon_lr=cast("float", optimizer.muon_lr),  # set to lr by validation
+        muon_momentum=optimizer.muon_momentum,
+        muon_weight_decay=optimizer.muon_weight_decay,
+        muon_ns_steps=optimizer.muon_ns_steps,
+        muon_adjust_lr_fn=optimizer.muon_adjust_lr_fn,
+        muon_fsdp_whole_matrix=optimizer.muon_fsdp_whole_matrix,
+        scheduler_type=scheduler.scheduler_type,
+        scheduler_warmup_steps=scheduler.scheduler_warmup_steps,
+        scheduler_warmup_ratio=scheduler.scheduler_warmup_ratio,
+        scheduler_total_steps=scheduler.scheduler_total_steps,
+        scheduler_num_cosine_cycles=scheduler.scheduler_num_cosine_cycles,
+        checkpoint_freq=trainer.checkpoint_freq,
+        save_best=trainer.save_best,
+        hidden_states_dtype=getattr(torch, cfg.data.hidden_states_dtype),
+        log_freq=trainer.log_freq,
+        fsdp_shard=trainer.fsdp_shard,
+        fsdp_replicate_frozen=trainer.fsdp_replicate_frozen,
+        gradient_checkpointing=trainer.gradient_checkpointing,
+        gradient_accumulation_steps=trainer.gradient_accumulation_steps,
+        max_steps=trainer.max_steps,
+        total_seq_len=cfg.data.total_seq_len,
+    )
+
+
 def main(cfg: TrainConfig):  # noqa: C901
+    """Build the configured model, data loaders, and trainer, then run training."""
     # Phase-1 adapter: the model layer still consumes a flat vars(args)-shaped
     # dict via **kwargs, so flatten the typed config back into a namespace here.
     # New code should read cfg.<group>.<field> directly and must NOT add new
@@ -636,11 +758,6 @@ def main(cfg: TrainConfig):  # noqa: C901
     hidden_states_dtype = getattr(torch, args.hidden_states_dtype)
 
     if args.speculator_type == "mtp":
-        if args.draft_attn_impl != "simple_flex_attention":
-            raise ValueError(
-                "--draft-attn-impl is not configurable for MTP. "
-                "Must be left with the default value ('simple_flex_attention')."
-            )
         # MTP reuses the verifier's own decoder as the draft and extracts the
         # native MTP head weights from the verifier, so there are no vocab
         # mappings or draft mask token to resolve from the CLI. This works both
@@ -731,6 +848,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         num_target_layers=num_target_layers,
         num_workers=args.num_workers,
         prefetch_factor=args.prefetch_factor,
+        max_transfer_workers=args.max_transfer_workers,
         preprocess=preprocess,
         train_data_ratio=args.train_data_ratio,
         seed=args.seed,
@@ -739,34 +857,7 @@ def main(cfg: TrainConfig):  # noqa: C901
     # Get trainer kwargs from model class
     train_call_kwargs, val_call_kwargs = model_class.get_trainer_kwargs(**vars(args))
 
-    trainer_config = TrainerConfig(
-        num_epochs=args.epochs,
-        save_path=args.save_path,
-        lr=args.lr,
-        resume_from_checkpoint=not args.no_resume_from_checkpoint,
-        train_call_kwargs=train_call_kwargs,
-        val_call_kwargs=val_call_kwargs,
-        optimizer=args.optimizer,
-        optimizer_implementation=args.optimizer_implementation,
-        weight_decay=args.weight_decay,
-        muon_lr=args.muon_lr,
-        muon_momentum=args.muon_momentum,
-        muon_weight_decay=args.muon_weight_decay,
-        muon_ns_steps=args.muon_ns_steps,
-        muon_adjust_lr_fn=args.muon_adjust_lr_fn,
-        scheduler_type=args.scheduler_type,
-        scheduler_warmup_steps=args.scheduler_warmup_steps,
-        scheduler_warmup_ratio=args.scheduler_warmup_ratio,
-        scheduler_total_steps=args.scheduler_total_steps,
-        scheduler_num_cosine_cycles=args.scheduler_num_cosine_cycles,
-        checkpoint_freq=args.checkpoint_freq,
-        save_best=args.save_best,
-        hidden_states_dtype=hidden_states_dtype,
-        log_freq=args.log_freq,
-        fsdp_shard=args.fsdp_shard,
-        gradient_checkpointing=args.gradient_checkpointing,
-        max_steps=args.max_steps,
-    )
+    trainer_config = build_trainer_config(cfg, train_call_kwargs, val_call_kwargs)
     trainer = Trainer(draft_model, trainer_config, train_loader, val_loader)
 
     # Run training

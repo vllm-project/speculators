@@ -93,10 +93,14 @@ REQUIRED_FLAGS: dict[str, str] = _required_flags()
 # warns. DFlash2, DSpark and XPress share the DFlash backbone group; their exclusive
 # architecture knobs remain in their own groups. eagle3 uses no group.
 _ALGORITHM_GROUP_USERS: dict[str, frozenset[str]] = {
-    "dflash": frozenset({"dflash", "dflash2", "dspark", "xpress"}),
+    "dflash": frozenset(
+        {"dflash", "dflash2", "dspark", "dspine", "xpress", "lilicorr"}
+    ),
     "dflash2": frozenset({"dflash2"}),
     "dspark": frozenset({"dspark"}),
+    "dspine": frozenset({"dspine"}),
     "xpress": frozenset({"xpress"}),
+    "lilicorr": frozenset({"lilicorr"}),
     "peagle": frozenset({"peagle"}),
     "mtp": frozenset({"mtp"}),
 }
@@ -382,13 +386,20 @@ def _warn_mismatched_algorithm_blocks(cfg: TrainConfig, provided: set[str]) -> N
             )
 
 
-def _warn_deprecated(provided: set[str]) -> None:
-    """Warn when a deprecated option is set explicitly (by flag or yaml)."""
+def _warn_deprecated(cfg: TrainConfig, provided: set[str]) -> None:
+    """Warn when deprecated training config options are selected."""
     if "on_generate" in provided:
         warnings.warn(
             "--on-generate is deprecated and has no effect: generated hidden states "
             "are always deleted after loading. Remove it from your command line or "
             "config; it will be removed in a future release.",
+            FutureWarning,
+            stacklevel=2,
+        )
+    if cfg.speculator_type == "peagle":
+        warnings.warn(
+            "P-EAGLE is deprecated and will be removed in Speculators 0.11. "
+            "Migrate to another supported speculator before upgrading.",
             FutureWarning,
             stacklevel=2,
         )
@@ -452,7 +463,7 @@ def build_from_sources(
 
     provided = {dest for dest, layer in cfg._provenance.items() if layer != "default"}
     _warn_mismatched_algorithm_blocks(cfg, provided)
-    _warn_deprecated(provided)
+    _warn_deprecated(cfg, provided)
     _validate_draft_init(cfg, provided)
     _validate_required(cfg)
     return cfg

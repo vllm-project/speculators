@@ -70,8 +70,10 @@ class TestDFlashAttentionParity:
         m = make_dflash_model(block_size=4, draft_attn_impl=backend)
         m.load_state_dict(state)
         with torch.no_grad():
-            _, loss, _ = m(**batch, max_anchors=4)
-        result = loss.item()
+            _, _, metrics = m(**batch, max_anchors=4)
+        # The parity tolerances are expressed in loss per supervised token.
+        assert metrics["loss_total"].item() > 0
+        result = (metrics["loss_sum"] / metrics["loss_total"]).item()
         del m
         torch.cuda.empty_cache()
         return result
