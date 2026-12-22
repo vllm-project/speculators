@@ -15,9 +15,11 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
-from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
+from torch.optim._muon import _adjust_lr
 from torch.optim._muon import muon as torch_muon
 from torch.optim.optimizer import _to_scalar
+
+from speculators.train.muon import zeropower_via_newtonschulz
 
 __all__ = ["Muon"]
 
@@ -182,7 +184,7 @@ def _orthogonalize_round(
     )
     sent_back = whole.new_empty(0)
     if is_owner:
-        result = _zeropower_via_newtonschulz(
+        result = zeropower_via_newtonschulz(
             whole.view(sum(rows[rank]), columns[rank]), ns_coefficients, ns_steps, eps
         )
         sent_back = result.flatten()
