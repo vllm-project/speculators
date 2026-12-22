@@ -1,9 +1,11 @@
 """``torch.optim.Muon`` whose Newton-Schulz Gram products skip the mirrored half.
 
 ``A = X @ X.T`` and ``B = b * A + c * A @ A`` are symmetric, so only the upper
-block-triangle is computed and mirrored. Matrices too small or unaligned for the
-split, DTensors, and CUDA builds without Triton take ``torch.optim._muon``'s
-reference path.
+block-triangle is computed and mirrored. On CUDA, the momentum blend and weight
+update each run as one Triton kernel rather than several full-tensor passes,
+staying bitwise equal to ``torch.optim.Muon`` for ``momentum > 0.5``. Matrices
+too small or unaligned, DTensors, and CUDA builds without Triton fall back to
+``torch.optim._muon``'s reference path.
 """
 
 # ruff: noqa: N803
@@ -25,7 +27,8 @@ __all__ = ["Muon", "zeropower_via_newtonschulz"]
 # but ``optimizers.py`` imports ``Muon`` at module scope for every optimizer
 # choice -- importing Triton here would make an AdamW-only run fail at import on
 # a build without it. CUDA without Triton takes the reference path; see
-# ``_mirror_lower_blocks``.
+# ``_mirror_lower_blocks``. The fused elementwise path needs Triton too; see
+# ``_fusable``.
 try:
     import triton
     import triton.language as tl
@@ -33,6 +36,17 @@ try:
     HAS_TRITON = True
 except ImportError:  # pragma: no cover -- only on a build without Triton
     HAS_TRITON = False
+
+# Elements per program of the fused momentum kernel, and the tile of the fused
+# apply kernel (2D so a transposed update still reads in coalesced runs).
+_MOMENTUM_BLOCK = 4096
+_APPLY_TILE = 64
+# Below this many elements a step is launch-bound: Triton's host-side launcher
+# costs more than the four ATen kernels it replaces, so fusing loses time.
+_MIN_FUSED_NUMEL = 4 * 1024 * 1024
+# PyTorch's lerp switches direction at weight == 0.5; the fused momentum kernel
+# implements the ``1 - momentum < 0.5`` branch, so gate on ``momentum > 0.5``.
+_MIN_FUSED_MOMENTUM = 0.5
 
 # Row blocks per Gram product. Four is the measured optimum on H100 for a
 # [4096, 12288] update; eight loses to the narrower trailing GEMMs.
@@ -163,32 +177,159 @@ def zeropower_via_newtonschulz(
     return ortho_grad
 
 
+if HAS_TRITON:
+
+    @triton.jit
+    def _nesterov_momentum_kernel(
+        GRAD,
+        BUF,
+        UPDATE,
+        numel,
+        weight,
+        momentum,
+        BLOCK: tl.constexpr,
+        NESTEROV: tl.constexpr,
+    ):
+        """``buf.lerp_(grad, weight)``; ``update = grad.lerp(buf, momentum)`` in bf16.
+
+        Follows torch's lerp kernel so the result is bitwise equal:
+        ``weight < 0.5`` from the start, ``momentum >= 0.5`` back from the end
+        with ``1 - momentum`` in fp32.
+        """
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < numel
+        grad = tl.load(GRAD + offs, mask=mask)
+        buf = tl.load(BUF + offs, mask=mask)
+        buf = buf + weight * (grad - buf)
+        tl.store(BUF + offs, buf, mask=mask)
+        update = buf - (buf - grad) * (1.0 - momentum) if NESTEROV else buf
+        tl.store(UPDATE + offs, update.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _apply_update_kernel(
+        PARAM,
+        UPDATE,
+        rows,
+        cols,
+        update_row_stride,
+        update_col_stride,
+        decay,
+        step_size,
+        TILE: tl.constexpr,
+    ):
+        """``param.mul_(decay).add_(update, alpha=step_size)`` for a strided update."""
+        r = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)
+        c = tl.program_id(1).to(tl.int64) * TILE + tl.arange(0, TILE)
+        mask = (r[:, None] < rows) & (c[None, :] < cols)
+        param_ptrs = PARAM + r[:, None] * cols + c[None, :]
+        param = tl.load(param_ptrs, mask=mask)
+        update = tl.load(
+            UPDATE + r[:, None] * update_row_stride + c[None, :] * update_col_stride,
+            mask=mask,
+        )
+        # Round the decay before the FMA, as torch's mul_ then add_ do.
+        decayed = param * decay
+        tl.store(
+            param_ptrs, tl.fma(update.to(tl.float32), step_size, decayed), mask=mask
+        )
+
+
+def _fusable(param: Tensor, grad: Tensor, buf: Tensor, momentum: float) -> bool:
+    """Whether the tensors and momentum qualify for the fused Triton passes."""
+    return (
+        HAS_TRITON
+        and param.is_cuda
+        and momentum > _MIN_FUSED_MOMENTUM
+        and param.numel() >= max(1, _MIN_FUSED_NUMEL)
+        and not isinstance(param, DTensor)
+        and param.dtype == grad.dtype == buf.dtype == torch.float32
+        and param.is_contiguous()
+        and grad.is_contiguous()
+        and buf.is_contiguous()
+    )
+
+
+def _momentum_update(
+    grad: Tensor, buf: Tensor, momentum: float, nesterov: bool
+) -> Tensor:
+    """Momentum step returning the bf16 Newton-Schulz input in one pass."""
+    update = torch.empty_like(grad, dtype=torch.bfloat16)
+    numel = grad.numel()
+    grid = (triton.cdiv(numel, _MOMENTUM_BLOCK),)
+    _nesterov_momentum_kernel[grid](
+        grad,
+        buf,
+        update,
+        numel,
+        1 - momentum,
+        momentum,
+        BLOCK=_MOMENTUM_BLOCK,
+        NESTEROV=nesterov,
+    )
+    return update
+
+
+def _apply_update(
+    param: Tensor, update: Tensor, decay: float, step_size: float
+) -> None:
+    """Apply decoupled weight decay and update in one 2D-tiled pass."""
+    rows, cols = param.shape
+    grid = (triton.cdiv(rows, _APPLY_TILE), triton.cdiv(cols, _APPLY_TILE))
+    _apply_update_kernel[grid](
+        param,
+        update,
+        rows,
+        cols,
+        update.stride(0),
+        update.stride(1),
+        decay,
+        step_size,
+        TILE=_APPLY_TILE,
+    )
+
+
 def _step_group(
     group: dict[str, Any],
     params: list[Tensor],
     grads: list[Tensor],
     momentum_bufs: list[Tensor],
 ) -> None:
-    """Upstream ``_single_tensor_muon`` over :func:`zeropower_via_newtonschulz`."""
+    """Upstream ``_single_tensor_muon`` over :func:`zeropower_via_newtonschulz`.
+
+    The elementwise halves are fused where the tensors allow it.
+    """
     lr = _to_scalar(group["lr"])
     momentum = group["momentum"]
+    nesterov = group["nesterov"]
+    decay = 1 - lr * group["weight_decay"]
     for param, grad, buf in zip(params, grads, momentum_bufs, strict=True):
         if grad.ndim != _MATRIX_NDIM:
             raise ValueError("Param gradient must be a 2D matrix")
-        buf.lerp_(grad, 1 - momentum)
-        update = grad.lerp(buf, momentum) if group["nesterov"] else buf
+        fused = _fusable(param, grad, buf, momentum)
+        if fused:
+            update = _momentum_update(grad, buf, momentum, nesterov)
+        else:
+            buf.lerp_(grad, 1 - momentum)
+            update = grad.lerp(buf, momentum) if nesterov else buf
+
         update = zeropower_via_newtonschulz(
             update, group["ns_coefficients"], group["ns_steps"], group["eps"]
         )
-        param.mul_(1 - lr * group["weight_decay"])
-        param.add_(update, alpha=-_adjust_lr(lr, group["adjust_lr_fn"], param.shape))
+
+        step_size = -_adjust_lr(lr, group["adjust_lr_fn"], param.shape)
+        if fused:
+            _apply_update(param, update, decay, step_size)
+        else:
+            param.mul_(decay)
+            param.add_(update, alpha=step_size)
 
 
 class Muon(torch.optim.Muon):
     """``torch.optim.Muon`` using :func:`zeropower_via_newtonschulz`.
 
-    State layout and update rule are adapted from PyTorch's ``_muon.py``:
-    https://github.com/pytorch/pytorch/blob/v2.15.0/torch/optim/_muon.py
+    State layout and update rule are adapted from PyTorch's ``_muon.py``
+    (https://github.com/pytorch/pytorch/blob/v2.15.0/torch/optim/_muon.py);
+    on CUDA the momentum blend and weight update each run as one Triton kernel.
     """
 
     @torch.no_grad()
