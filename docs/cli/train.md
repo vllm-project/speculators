@@ -223,6 +223,8 @@ DFlash2 builds on DFlash, so all DFlash-specific arguments apply as well. It def
 
 - **`--selector-top-k`** (int, default: `16`) Number of candidates retained per position.
 
+- **`--anchors-per-chunk`** (int, default: `0`) Process at most this many anchors in each draft backbone pass. `0` keeps the single-pass path. Losses, metrics, and gradients match the single-pass path in eval mode and in training with `attention_dropout=0` (the default). With `attention_dropout > 0`, chunk widths consume the dropout RNG differently, so training losses and gradients drift from the single-pass path; a one-time warning is logged when this combination runs in training mode.
+
 - **`--selector-loss-alpha`** (float, default: `1.0`) Weight of the candidate-selector K-way cross-entropy term.
 
 - **`--selector-miss-policy`** (str, default: `"strict"`) DFlash2 selector target-miss policy. `replace` inserts the gold token into the training candidates when it's missing from the unary top-K; `strict` leaves top-K unchanged and excludes that position from the selector cross-entropy. The unary loss remains active either way. Options: `replace`, `strict`.

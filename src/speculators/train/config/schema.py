@@ -581,6 +581,12 @@ class DFlash2Args(_Group):
             "excludes that position from selector CE. Unary loss remains active."
         ),
     )
+    anchors_per_chunk: int = Field(
+        default=0,
+        ge=0,
+        description="DFlash2: process at most this many anchors per forward pass. "
+        "0 (default) keeps the single-pass path.",
+    )
 
 
 class DSparkArgs(_Group):
