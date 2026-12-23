@@ -275,16 +275,102 @@ class MooncakeHiddenStatesStore:
                 )
 
         store = self._require_store()
-        staging = self._staging_buffer("put", total_bytes)
+        # Lease memory lives in the registered client buffer, so put_from needs
+        # no register_buffer (caller memory fails with -600 on Ascend fabric).
+        lease = self._staging_pool().acquire(total_bytes)
+        try:
+            staging = _lease_tensor(lease, total_bytes)
 
-        for name, spec in tensor_spec.items():
+            for name, spec in tensor_spec.items():
+                tensor = tensors[name]
+                region = staging[spec["offset"] : spec["offset"] + spec["nbytes"]]
+                if isinstance(tensor, list):
+                    # Copy each chunk into its slice of the packed region so every
+                    # DtoH stays small (a single ~2.4 GB pinned copy hangs AICPU).
+                    off = 0
+                    step = 8 * 1024 * 1024  # 8M elements, node82-proven DtoH slice
+                    for chunk in tensor:
+                        n = chunk.numel() * chunk.element_size()
+                        dst = region[off : off + n].view(chunk.dtype).reshape(-1)
+                        src_flat = chunk.reshape(-1)
+                        for s_ in range(0, src_flat.numel(), step):
+                            e = min(s_ + step, src_flat.numel())
+                            dst[s_:e].copy_(src_flat[s_:e])
+                        off += n
+                    if off != spec["nbytes"]:
+                        raise MooncakeIntegrityError(
+                            f"Producer tensor {name!r} chunks covered {off} bytes, "
+                            f"but the manifest reserves {spec['nbytes']}"
+                        )
+                else:
+                    region.view(tensor.dtype).view(tensor.shape).copy_(tensor)
+
+            handle = transfer_manifest["handle"]
+            result = store.put_from(handle, lease.ptr, total_bytes)
+            _check_store_result("put_from", handle, result)
+        finally:
+            lease.release()
+
+    def put_sample_streamed(
+        self,
+        transfer_manifest: dict[str, Any],
+        tensors: dict[str, torch.Tensor],
+        fill: "Callable[[str, torch.Tensor], None]",
+    ) -> None:
+        """``put_sample`` variant for payloads too large to hold on device.
+
+        ``tensors`` carries the small tensors directly. Every manifest name
+        absent from ``tensors`` is produced by ``fill(name, region)``, which
+        writes the payload straight into the staging lease region already
+        viewed as the manifest dtype/shape. This avoids the transient
+        full-size device tensor (7.5GiB for one 131k-token sample) that OOMs
+        the TP0 worker when KV cache usage is high (3node 128k smoke #5).
+        """
+        import typing
+        tensor_spec = transfer_manifest["tensors"]
+        total_bytes = transfer_manifest["metadata"]["total_aligned_bytes"]
+
+        expected_names = set(tensor_spec)
+        actual_names = set(tensors)
+        if not actual_names <= expected_names:
+            raise MooncakeIntegrityError(
+                "Producer tensor names not in manifest: "
+                f"extra={sorted(actual_names - expected_names)}"
+            )
+        for name in tensors:
+            spec = tensor_spec[name]
             tensor = tensors[name]
-            region = staging[spec["offset"] : spec["offset"] + spec["nbytes"]]
-            region.view(tensor.dtype).view(tensor.shape).copy_(tensor)
+            dtype = _parse_dtype(transfer_manifest["handle"], name, spec["dtype"])
+            if (
+                tuple(tensor.shape) != tuple(spec["shape"])
+                or tensor.dtype != dtype
+                or tensor.numel() * tensor.element_size() != spec["nbytes"]
+            ):
+                raise MooncakeIntegrityError(
+                    f"Producer tensor {name!r} does not match manifest spec {spec!r}"
+                )
 
-        handle = transfer_manifest["handle"]
-        result = store.put_from(handle, staging.data_ptr(), total_bytes)
-        _check_store_result("put_from", handle, result)
+        store = self._require_store()
+        lease = self._staging_pool().acquire(total_bytes)
+        try:
+            staging = _lease_tensor(lease, total_bytes)
+            for name, spec in tensor_spec.items():
+                if name in tensors:
+                    continue
+                region = staging[spec["offset"] : spec["offset"] + spec["nbytes"]]
+                dtype = _parse_dtype(transfer_manifest["handle"], name, spec["dtype"])
+                fill(name, region.view(dtype).view(tuple(spec["shape"])))
+            for name, spec in tensor_spec.items():
+                if name not in tensors:
+                    continue
+                tensor = tensors[name]
+                region = staging[spec["offset"] : spec["offset"] + spec["nbytes"]]
+                region.view(tensor.dtype).view(tensor.shape).copy_(tensor)
+            handle = transfer_manifest["handle"]
+            result = store.put_from(handle, lease.ptr, total_bytes)
+            _check_store_result("put_from", handle, result)
+        finally:
+            lease.release()
 
     def put_error(self, transfer_manifest: dict[str, Any], error: str) -> None:
         """Publish a small terminal marker so consumers fail fast and can retry."""

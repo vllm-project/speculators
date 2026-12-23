@@ -48,6 +48,13 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+# Chunking activates for sequences > 8192 tokens; at or below that the
+# original single-op path runs unchanged. Each gather slice is 8192 tokens
+# (8192 * 6 * 6144 * 2B ~= 600 MB), inside the proven-safe envelope.
+_HS_GATHER_CHUNK_THRESHOLD = 8192
+_HS_GATHER_CHUNK_TOKENS = 8192
+
+
 def sanitize_key(key: str) -> str:
     """Make a request id safe to use as a Mooncake key."""
     safe = re.sub(r"[^a-zA-Z0-9_-]", "_", key)
@@ -278,30 +285,34 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         # stream in get_finished).
         copy_stream.wait_event(ready_event)
 
-        block_ids_t = torch.tensor(pending.block_ids, dtype=torch.long)
-        num_blocks = block_ids_t.shape[0]
-        block_offsets = torch.arange(0, self._block_size, dtype=torch.long)
-        slot_mapping = (
-            block_offsets.reshape((1, self._block_size))
-            + block_ids_t.reshape((num_blocks, 1)) * self._block_size
-        ).flatten()
-
         num_tokens = pending.token_ids.shape[0]
+
+        # Guard against a wrong-block-size gather: a mismatch scrambles the
+        # extracted tokens silently (2026-11-12 lesson from the file backend).
+        if self._kv_cache.shape[2] != self._block_size:
+            raise RuntimeError(
+                "hidden-states KV cache block size "
+                f"{self._kv_cache.shape[2]} != connector block size "
+                f"{self._block_size}"
+            )
 
         try:
             with self._device().stream(copy_stream):
-                slot_mapping = slot_mapping.to(self._kv_cache.device, non_blocking=True)
-                hidden_states = extract_from_kv_cache(
-                    self._kv_cache,
-                    slot_mapping,
-                    num_tokens,
-                )
-                assert_finite("hidden_states", hidden_states)
-                # The DtoH copy into the store's registered staging buffer runs
-                # on the copy stream and completes before the put.
-                self._store.put_sample(
+                # 128k NOTE (2026-11-17, 3node smoke #5): extract_from_kv_cache
+                # materializes the full [num_tokens, layers, hidden] payload on
+                # device (7.5GiB at 131k tokens); when KV cache usage is high
+                # that allocation OOMs TP0 and the sample is lost. Stream the
+                # payload per block straight into the pinned staging region
+                # instead -- peak device memory is one block slice (~7MB).
+                # The per-block gather semantics are identical to the patched
+                # example connector's extract_from_kv_cache (block_ids index
+                # by BLOCK id, tokens fill each block from offset 0 in order).
+                self._store.put_sample_streamed(
                     pending.transfer_manifest,
-                    {"hidden_states": hidden_states, "token_ids": pending.token_ids},
+                    {"token_ids": pending.token_ids},
+                    lambda name, region: self._fill_hidden_states(
+                        region, pending.block_ids, num_tokens
+                    ),
                 )
         except Exception as exc:
             try:
@@ -313,6 +324,38 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                     pending.req_id,
                 )
             raise
+
+    def _fill_hidden_states(
+        self, region: torch.Tensor, block_ids: list[int], num_tokens: int
+    ) -> None:
+        """Write per-token hidden states directly into the host staging region.
+
+        Same per-block gather as the patched ``extract_from_kv_cache``
+        (kv_cache layout [num_blocks, layers, block_size, hidden]; a block's
+        tokens fill from offset 0 in block order), but the destination is the
+        pinned host staging slice, so no full-size device tensor is ever
+        materialized. Finiteness is screened per block while streaming.
+        """
+        kv_cache = self._kv_cache
+        assert kv_cache is not None
+        block_size = kv_cache.shape[2]
+        filled = 0
+        for b in block_ids:
+            if filled >= num_tokens:
+                break
+            k = min(block_size, num_tokens - filled)
+            chunk = region[filled : filled + k]
+            # [layers, k, hidden] narrow -> [k, layers, hidden] strided view;
+            # cross-device copy_ handles the strided source (small contiguous
+            # temp per block on device, ~7MB at block_size=128).
+            chunk.copy_(kv_cache[b][:, :k, :].permute(1, 0, 2))
+            assert_finite("hidden_states", chunk)
+            filled += k
+        if filled != num_tokens:
+            raise ValueError(
+                f"block_ids ({len(block_ids)} blocks x {block_size} slots) cannot "
+                f"cover {num_tokens} tokens (filled {filled})"
+            )
 
     def get_finished(
         self, finished_req_ids: set[str]

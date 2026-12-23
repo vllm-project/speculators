@@ -1,7 +1,9 @@
 """Hidden-state acquisition for training data."""
 
+import os
 import asyncio
 import logging
+import uuid
 import warnings
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -136,6 +138,23 @@ class VllmHiddenStatesSource:
             max_consecutive_failures=max_consecutive_generation_failures,
         )
 
+    def __getstate__(self):
+        # AsyncOpenAI client, asyncio Runner, and ThreadPoolExecutor are
+        # process-local; DataLoader workers recreate them via lazy _setup().
+        state = self.__dict__.copy()
+        state["client"] = None
+        state["_runner"] = None
+        state["_transfer_executor"] = None
+        state["_is_setup"] = False
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.client = None
+        self._runner = None
+        self._transfer_executor = None
+        self._is_setup = False
+
     def _setup(self) -> None:
         if self._is_setup:
             return
@@ -213,15 +232,23 @@ class VllmHiddenStatesSource:
         self,
         records: Sequence[DatasetRecord],
     ) -> list[HiddenStateResult]:
-        """Run one independent worker for each record in the batch."""
+        """Run one independent worker for each record in the batch.
+
+        All requests of one batch share an ``X-Batch-Id`` header so a
+        batch-affinity load balancer can pin them to the same vLLM instance
+        (the pack budget matches vLLM's ``max_num_batched_tokens``, letting
+        the scheduler co-batch them into a single engine step).
+        """
         if self.client is None or self._transfer_executor is None:
             raise RuntimeError("Hidden-state source was not set up")
+        batch_headers = {"X-Batch-Id": uuid.uuid4().hex}
         tasks = [
             asyncio.create_task(
                 self._worker(
                     self.client,
                     record,
                     self._transfer_executor,
+                    batch_headers,
                 )
             )
             for record in records
@@ -244,6 +271,7 @@ class VllmHiddenStatesSource:
         client: openai.AsyncOpenAI,
         record: DatasetRecord,
         transfer_executor: ThreadPoolExecutor,
+        batch_headers: dict[str, str],
     ) -> HiddenStateResult:
         """Generate, transfer, and validate one sample with recovery."""
         description = (
@@ -257,9 +285,10 @@ class VllmHiddenStatesSource:
                 build_client_item(record),
                 timeout=self.request_timeout,
                 max_retries=self.max_retries,
+                extra_headers=batch_headers,
             )
             receipt = GenerationReceipt(handle, transfer_params)
-            future = transfer_executor.submit(self._load_generated, record, receipt)
+            future = transfer_executor.submit(self.load_generated, record, receipt)
             while not future.done():  # noqa: ASYNC110 - keep request tasks running
                 await asyncio.sleep(0.001)
             return future.result()
