@@ -252,7 +252,12 @@ def _stitch_single(
         for k in f.keys():  # noqa: SIM118
             existing[k] = f.get_tensor(k)
     for key, tensor in native_weights.items():
-        if key in existing and existing[key].shape != tensor.shape:
+        if key not in existing:
+            raise ValueError(
+                f"Finetuned key '{key}' not found in verifier checkpoint. "
+                "The finetuned checkpoint may not match the verifier."
+            )
+        if existing[key].shape != tensor.shape:
             raise ValueError(
                 f"Shape mismatch for '{key}': verifier has "
                 f"{existing[key].shape} but finetuned has {tensor.shape}"
