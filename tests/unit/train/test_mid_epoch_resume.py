@@ -514,7 +514,9 @@ def test_accumulation_resume_matches_large_batch_update(
             self.weight = nn.Parameter(torch.tensor(0.25))
             self.forwards = 0
 
-        def forward(self, x, error_records, document_ids):
+        def forward(self, x, error_records, document_ids, **kwargs):
+            assert kwargs["global_step"] == self.forwards // accum
+            assert kwargs["total_training_steps"] == updates
             self.forwards += 1
             return (
                 None,
@@ -544,6 +546,7 @@ def test_accumulation_resume_matches_large_batch_update(
     ddp.register_comm_hook(None, count_sync)
     trainer = Trainer.__new__(Trainer)
     trainer.model = cast("SpeculatorModel", ddp)
+    trainer._total_training_steps = updates
     trainer.config = TrainerConfig(
         lr=0.01,
         num_epochs=1,

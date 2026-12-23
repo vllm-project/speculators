@@ -2,15 +2,20 @@
 # for more info about CODEOWNERS file
 
 /src/speculators/ @fynnsu @shanjiaz @rahul-tuli @orestis-z
+/src/speculators/losses/fused.py @fynnsu @shanjiaz @olka-amd
+/src/speculators/losses/fused_linear.py @fynnsu @shanjiaz @olka-amd
+/src/speculators/losses/utils.py @fynnsu @shanjiaz @olka-amd
 /src/speculators/convert/ @shanjiaz @fynnsu @rahul-tuli
 /src/speculators/convert/mtp/ @rahul-tuli @fynnsu
 /src/speculators/convert/eagle/ @shanjiaz @fynnsu
 /src/speculators/data_generation/ @shanjiaz @fynnsu @rahul-tuli @WindChimeRan
 /src/speculators/models/ @fynnsu @shanjiaz @rahul-tuli @orestis-z
+/src/speculators/models/loss_head.py @fynnsu @shanjiaz @olka-amd
 /src/speculators/models/mtp/ @rahul-tuli @fynnsu
 /src/speculators/models/peagle/ @orestis-z @shanjiaz
 /src/speculators/models/eagle3/ @fynnsu @shanjiaz @orestis-z
 /src/speculators/models/dflash/ @fynnsu @shanjiaz @orestis-z
+/src/speculators/models/dflash/metrics.py @fynnsu @shanjiaz @olka-amd
 /src/speculators/models/dflash2/ @fynnsu @shanjiaz
 /src/speculators/models/dspark/ @fynnsu @shanjiaz
 /src/speculators/models/xpress/ @fynnsu @shanjiaz
@@ -20,12 +25,16 @@
 /tests/unit/convert/ @shanjiaz @rahul-tuli @fynnsu
 /tests/unit/models/ @fynnsu @rahul-tuli @shanjiaz
 /tests/unit/train/ @fynnsu @shanjiaz
+/tests/unit/models/test_fused_*.py @fynnsu @shanjiaz @olka-amd
+/tests/unit/models/test_*_fused_linear.py @fynnsu @shanjiaz @olka-amd
+/tests/unit/**/*loss_head* @fynnsu @shanjiaz @olka-amd
 /tests/integration/ @fynnsu @shanjiaz @orestis-z
 /tests/e2e/ @shanjiaz @fynnsu @rahul-tuli
 /tests/e2e/regression/ @shanjiaz @fynnsu @rahul-tuli @dsikka
 /tests/e2e/smoke/ @shanjiaz @rahul-tuli @dsikka
 
 /scripts/ @fynnsu @shanjiaz @rahul-tuli @orestis-z
+/scripts/loss_head_benchmark.py @fynnsu @shanjiaz @olka-amd
 /scripts/evaluate/ @shanjiaz @orestis-z
 /scripts/response-regeneration/ @shanjiaz @WindChimeRan
 /scripts/benchmark.py @orestis-z
