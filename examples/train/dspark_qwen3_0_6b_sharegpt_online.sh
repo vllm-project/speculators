@@ -32,6 +32,10 @@ MAX_SAMPLES=5000
 SEQ_LENGTH=4096
 EPOCHS=5
 LR=3e-4
+# Packed token slots per optimizer update = SEQ_LENGTH x NUM_TRAIN_GPUS x GRAD_ACCUM.
+# Before changing it, see docs/user_guide/hyperparameter_selection/learning_rate_and_batch_size.md
+# Note: this script sets only --lr, so Muon uses the same value; the guide's recipe sets --lr and --muon-lr separately.
+GRAD_ACCUM=1
 
 # DSpark-specific parameters
 SPECULATOR_TYPE="dspark"
@@ -109,6 +113,7 @@ CUDA_VISIBLE_DEVICES="$TRAIN_GPUS" torchrun \
     --epochs "$EPOCHS" \
     --lr "$LR" \
     --total-seq-len "$SEQ_LENGTH" \
+    --gradient-accumulation-steps "$GRAD_ACCUM" \
     --speculator-type "$SPECULATOR_TYPE" \
     --block-size "$BLOCK_SIZE" \
     --max-anchors "$MAX_ANCHORS" \
