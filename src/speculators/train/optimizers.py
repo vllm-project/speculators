@@ -3,13 +3,14 @@
 Provides a single entry point, :func:`build_optimizers`, that returns the list of
 optimizers the trainer should drive. The default ("adamw") returns a single AdamW
 optimizer over all parameters, preserving the historical behavior. The "muon" option
-returns two optimizers: ``torch.optim.Muon`` over the 2D weight matrices (which is all
-Muon supports) and ``torch.optim.AdamW`` over everything else (norms, biases, and the
-embedding / LM-head matrices, following standard Muon practice).
+returns two optimizers: :class:`~speculators.train.muon.Muon` over the 2D weight
+matrices (which is all Muon supports) and ``torch.optim.AdamW`` over everything else
+(norms, biases, and the embedding / LM-head matrices, following standard Muon
+practice). That class computes each symmetric Gram product as a block-triangle.
 
-Muon works transparently for both single-GPU and multi-GPU (FSDP2) training: when the
-model is sharded with ``fully_shard`` the parameters become ``DTensor``s and Muon's
-Newton-Schulz orthogonalization dispatches across ranks automatically.
+With FSDP2 (``--fsdp-shard``), ``torch.optim.Muon`` runs Newton-Schulz on the row
+shards: it communicates at every iteration and its update varies with the world size.
+``--muon-fsdp-whole-matrix`` runs it on each whole matrix instead.
 
 AdamW runs its update in a single fused kernel by default. ``--optimizer-implementation
 eager`` selects PyTorch's default (foreach) path instead, for accelerators or dtypes
@@ -21,6 +22,9 @@ import logging
 import torch
 from torch import Tensor
 from torch.nn import Module
+
+from speculators.train import whole_matrix_muon
+from speculators.train.muon import Muon
 
 logger = logging.getLogger("speculators")
 
@@ -98,10 +102,11 @@ def build_optimizers(model: Module, config) -> list[torch.optim.Optimizer]:
             len(adamw_params),
         )
 
+        muon_class = whole_matrix_muon.Muon if config.muon_fsdp_whole_matrix else Muon
         optimizers: list[torch.optim.Optimizer] = []
         if muon_params:
             optimizers.append(
-                torch.optim.Muon(
+                muon_class(
                     muon_params,
                     lr=config.muon_lr,
                     momentum=config.muon_momentum,
