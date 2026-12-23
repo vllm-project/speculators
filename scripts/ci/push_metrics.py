@@ -68,6 +68,8 @@ def _remote_url(repo_dir: Path, override: str | None = None) -> str:
     token = os.environ.get("SPECULATORS_METRICS_TOKEN") or os.environ.get(
         "GITHUB_TOKEN"
     )
+    if token:
+        token = token.strip()
     if token and url.startswith("https://"):
         url = url.replace("https://", f"https://x-access-token:{token}@", 1)
     return url

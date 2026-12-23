@@ -221,9 +221,19 @@ def test_deferred_matches_recompute_gpu(dtype, names, recompute_targets):
         )
     assert torch.equal(out.pred_ids, ref.pred_ids)
     # recompute rounds g * dz to the input dtype, deferred rounds dz then scales
-    scale = 1e-4 if dtype == torch.float32 else 2e-2
-    atol = scale * float(ref_grad.abs().max())
-    torch.testing.assert_close(grad, ref_grad, rtol=scale * 10, atol=atol)
+    if dtype == torch.float32:
+        grad_rtol = 1e-3
+        grad_atol_scale = 1e-4
+        if any("tv" in fused.LOSS_TERMS[name] for name in names):
+            # TV is nondifferentiable at dp == tp. Small probability rounding
+            # differences can select different subgradients near that boundary;
+            # keep a tight relative tolerance and allow 0.3% of the tensor scale.
+            grad_atol_scale = 3e-3
+    else:
+        grad_rtol = 2e-1
+        grad_atol_scale = 2e-2
+    grad_atol = grad_atol_scale * float(ref_grad.abs().max())
+    torch.testing.assert_close(grad, ref_grad, rtol=grad_rtol, atol=grad_atol)
 
 
 @requires_accelerator
