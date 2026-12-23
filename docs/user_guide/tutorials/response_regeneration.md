@@ -199,4 +199,4 @@ After regenerating your dataset:
 2. **Evaluate performance** - See [Evaluating Performance](evaluating_performance.md)
 3. **Deploy to production** - See [Serve in vLLM](serve_vllm.md)
 
-For the full list of arguments for both scripts, see the [response_regeneration CLI reference](/cli/response_regeneration.md).
+For the full list of arguments for both scripts, see the [response_regeneration CLI reference](../../cli/response_regeneration.md).

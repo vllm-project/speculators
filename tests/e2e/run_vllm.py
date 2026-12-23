@@ -2,7 +2,8 @@ import argparse
 import json
 from pathlib import Path
 
-from vllm import LLM, SamplingParams  # type: ignore[import-not-found]
+from vllm.entrypoints.llm import LLM
+from vllm.sampling_params import SamplingParams
 from vllm.v1.metrics.reader import Counter, Metric, Vector
 
 
