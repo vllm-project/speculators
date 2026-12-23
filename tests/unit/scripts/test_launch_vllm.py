@@ -102,3 +102,57 @@ def test_extraction_matches_verifier_config(monkeypatch, tmp_path, model_type):
     hf = spec["draft_model_config"]["hf_config"]
     verifier = VerifierConfig.from_pretrained(str(tmp_path))
     assert hf.get("aux_hidden_state") == verifier.aux_hidden_state
+
+
+@pytest.mark.parametrize("aux_source", ["hc_mean", "hc_mix", "hc_raw"])
+def test_launch_vllm_aux_hidden_state_override_for_qwen4(
+    monkeypatch, tmp_path, aux_source
+):
+    config = {"model_type": "qwen4_moe_text", "num_hidden_layers": 28}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "launch_vllm.py",
+            "train",
+            str(tmp_path),
+            "--aux-hidden-state",
+            aux_source,
+            "--target-layer-ids",
+            "28",
+        ],
+    )
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        lambda *a, **kw: SimpleNamespace(**config),
+    )
+    cmd = _build_train_cmd(*parse_args())
+    spec = json.loads(cmd[cmd.index("--speculative_config") + 1])
+    hf = spec["draft_model_config"]["hf_config"]
+    assert hf["aux_hidden_state"] == aux_source
+    assert hf["eagle_aux_hidden_state_layer_ids"] == [28]
+
+
+def test_launch_vllm_aux_hidden_state_rejects_non_qwen4(monkeypatch, tmp_path):
+    config = {"model_type": "llama", "num_hidden_layers": 28}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "launch_vllm.py",
+            "train",
+            str(tmp_path),
+            "--aux-hidden-state",
+            "hc_raw",
+        ],
+    )
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        lambda *a, **kw: SimpleNamespace(**config),
+    )
+    with pytest.raises(ValueError, match="only supported for Qwen4"):
+        _build_train_cmd(*parse_args())
