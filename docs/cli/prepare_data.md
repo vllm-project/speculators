@@ -5,7 +5,7 @@ Converts on-policy target-model data into the format consumed by speculator trai
 1. Natural-language conversations whose assistant responses were produced by the target model.
 2. Speculator-format rows that already contain `input_ids` and `loss_mask`.
 
-For natural-language conversations, `prepare_data.py` asks the target model's vLLM `/render` endpoint to apply the serving chat template, tokenize each assistant turn, and derive its loss mask. Rendering only converts the data's representation: it does not generate responses or turn an arbitrary dataset into on-policy data.
+For natural-language conversations, `speculators prepare-data` asks the target model's vLLM `/render` endpoint to apply the serving chat template, tokenize each assistant turn, and derive its loss mask. Rendering only converts the data's representation: it does not generate responses or turn an arbitrary dataset into on-policy data.
 
 The output is ready for online training or offline hidden-state generation.
 
@@ -46,7 +46,7 @@ speculators prepare-data \
 
   Example: `--data ./target_responses.jsonl --data hf:my-org/more-target-responses`
 
-  Natural-language input uses a `conversations` column and requires `--render-endpoint`. Assistant responses must already have been produced by the target model. Tool-calling datasets may also include a separate `tools` column. Speculator-format input uses `input_ids` and `loss_mask`.
+  Natural-language input uses a `conversations` or `messages` column and requires `--render-endpoint`. Assistant responses must already have been produced by the target model. Sources mixing the two column formats must be passed as separate `--data` arguments. Tool-calling datasets may also include a separate `tools` column. Speculator-format input uses `input_ids` and `loss_mask`.
 
 - **`--seq-length`** (int, default: `8192`) Maximum sequence length for each sample. Longer samples will be truncated.
 
