@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import os
 from pathlib import Path
 
 import torch
@@ -76,3 +77,19 @@ def test_views_release_mapping(monkeypatch, tmp_path):
 
     with Path("/proc/self/maps").open(encoding="utf-8") as maps:
         assert not any(line.endswith(f" {path}\n") for line in maps)
+
+
+def test_views_do_not_leak_file_descriptors(monkeypatch, tmp_path):
+    monkeypatch.setenv("HS_READONLY_VIEWS", "1")
+    path = tmp_path / "sample.safetensors"
+    save_file(_sample(), path)
+
+    fd_dir = Path("/proc/self/fd")
+    before = len(os.listdir(fd_dir))
+    for _ in range(20):
+        sample = readonly_views.load_file_views(path)
+        assert sample is not None
+        del sample
+        gc.collect()
+    after = len(os.listdir(fd_dir))
+    assert after == before

@@ -64,7 +64,7 @@ _DTYPES: dict[str, tuple[np.dtype, torch.dtype | None]] = {
 class _MMapHolder:
     """Weakref-able anchor keeping the mapping alive via tensor attributes."""
 
-    __slots__ = ("mm", "fd", "__weakref__")
+    __slots__ = ("mm", "__weakref__")
 
 
 def views_enabled() -> bool:
@@ -98,7 +98,13 @@ def load_file_views(  # noqa: C901, PLR0911
         if not p.is_file():
             return None
         fd = os.open(str(p), os.O_RDONLY)
-        mm = mmap.mmap(fd, 0, prot=mmap.PROT_READ)
+        try:
+            mm = mmap.mmap(fd, 0, prot=mmap.PROT_READ)
+        finally:
+            # The mapping stays valid after the descriptor is closed, and
+            # keeping the fd alive would leak one descriptor per loaded sample.
+            os.close(fd)
+            fd = -1
         try:
             header, data_start = _parse_header(mm)
         except (ValueError, TypeError, OSError):
@@ -107,8 +113,6 @@ def load_file_views(  # noqa: C901, PLR0911
 
         holder = _MMapHolder()
         holder.mm = mm
-        holder.fd = fd
-        fd = -1  # ownership moved to holder
         weakref.finalize(holder, drop_page_cache, str(p))
 
         mv = memoryview(mm)
