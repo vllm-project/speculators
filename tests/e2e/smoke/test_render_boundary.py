@@ -41,6 +41,13 @@ CONVERSATION = [
 @requires_cuda
 def test_render_boundary_masks_against_live_vllm(tmp_path):
     tokenizer = AutoTokenizer.from_pretrained(MODEL)
+    no_thinking = {"chat_template_kwargs": {"enable_thinking": False}}
+    conversations = HFDataset.from_dict(
+        {
+            "conversations": [CONVERSATION, CONVERSATION[1:3]],
+            "metadata": [None, {"sampling_params": no_thinking}],
+        }
+    )
 
     with launch_vllm_server_context(
         MODEL,
@@ -50,16 +57,15 @@ def test_render_boundary_masks_against_live_vllm(tmp_path):
         gpu_memory_utilization=0.25,
     ):
         dataset = build_speculator_training_dataset(
-            HFDataset.from_dict({"conversations": [CONVERSATION]}),
+            conversations,
             tokenizer,
             max_length=1024,
             num_proc=1,
             render_endpoint=f"http://localhost:{PORT}",
         )
 
-    # Fan-out: the two bounded assistant turns each get a row. The leading
-    # assistant turn and the trailing user turn contribute neither.
-    assert len(dataset) == 2
+    # Two bounded assistant turns, then the first question with thinking off.
+    assert len(dataset) == 3
 
     supervised_per_row, context_per_row = [], []
     for row in dataset:
@@ -89,3 +95,9 @@ def test_render_boundary_masks_against_live_vllm(tmp_path):
     # append-only chain breaks and this conversation fans out.
     assert "It is 4." in context_per_row[1]
     assert "<think>" not in context_per_row[1]
+
+    # With thinking off, Qwen supplies the empty thinking block in the prompt.
+    assert "<think>" in context_per_row[2]
+    answer = supervised_per_row[2]
+    assert isinstance(answer, str)
+    assert answer.startswith("It is 4.")
