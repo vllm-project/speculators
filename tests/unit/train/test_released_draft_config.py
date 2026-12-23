@@ -147,3 +147,44 @@ def test_target_layer_ids_must_be_a_non_empty_list(tmp_path, target_layer_ids):
 
     with pytest.raises(ValueError, match="target_layer_ids"):
         read_released_draft_config(tmp_path)
+
+
+def test_explicit_null_draft_vocab_size_falls_back_to_vocab_size(tmp_path):
+    payload = _base()
+    payload["draft_vocab_size"] = None
+    _write(tmp_path, payload)
+
+    assert read_released_draft_config(tmp_path)["draft_vocab_size"] == 128
+
+
+def test_explicit_null_optional_integer_fields_use_defaults(tmp_path):
+    payload = _base()
+    payload.update(
+        {
+            "block_size": None,
+            "markov_rank": None,
+            "conv_kernel_size": None,
+            "conv_group_size": None,
+            "selector_rank": None,
+            "selector_top_k": None,
+        }
+    )
+    _write(tmp_path, payload)
+
+    desc = read_released_draft_config(tmp_path)
+
+    assert desc["block_size"] == 8
+    assert desc["markov_rank"] == 256
+    assert desc["conv_kernel_size"] == 2
+    assert desc["conv_group_size"] == 16
+    assert desc["selector_rank"] == 256
+    assert desc["selector_top_k"] == 16
+
+
+def test_explicit_null_required_dimension_is_rejected(tmp_path):
+    payload = _base()
+    payload["hidden_size"] = None
+    _write(tmp_path, payload)
+
+    with pytest.raises(ValueError, match="missing required draft dimensions"):
+        read_released_draft_config(tmp_path)

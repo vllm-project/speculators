@@ -56,7 +56,7 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
         "num_key_value_heads",
         "target_layer_ids",
     )
-    missing = [key for key in required if key not in merged]
+    missing = [key for key in required if merged.get(key) is None]
     if missing:
         raise ValueError(
             f"--from-released: '{config_path}' is missing required draft "
@@ -69,6 +69,10 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
             "--from-released: released 'target_layer_ids' must be a non-empty "
             "list of auxiliary hidden-state layer ids"
         )
+
+    def int_or_default(key: str, default: int) -> int:
+        value = merged.get(key)
+        return int(default if value is None else value)
 
     return {
         # Decoder dimensions.
@@ -89,20 +93,22 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
         "rope_parameters": merged.get("rope_parameters"),
         "is_causal": merged.get("is_causal", True),
         # Speculator-level fields (dflash_config / dspark_config / top level).
-        "draft_vocab_size": int(merged.get("draft_vocab_size", merged["vocab_size"])),
-        "block_size": int(merged.get("block_size", 8)),
+        "draft_vocab_size": int_or_default(
+            "draft_vocab_size", int(merged["vocab_size"])
+        ),
+        "block_size": int_or_default("block_size", 8),
         "mask_token_id": merged.get("mask_token_id"),
         "target_layer_ids": [int(i) for i in target_layer_ids],
         # DSpark extras.
-        "markov_rank": int(merged.get("markov_rank", 256)),
+        "markov_rank": int_or_default("markov_rank", 256),
         "markov_head_type": merged.get("markov_head_type", "vanilla"),
         "enable_confidence_head": bool(merged.get("enable_confidence_head", True)),
         "confidence_head_with_markov": bool(
             merged.get("confidence_head_with_markov", True)
         ),
         # DFlash2 extras.
-        "conv_kernel_size": int(merged.get("conv_kernel_size", 2)),
-        "conv_group_size": int(merged.get("conv_group_size", 16)),
-        "selector_rank": int(merged.get("selector_rank", 256)),
-        "selector_top_k": int(merged.get("selector_top_k", 16)),
+        "conv_kernel_size": int_or_default("conv_kernel_size", 2),
+        "conv_group_size": int_or_default("conv_group_size", 16),
+        "selector_rank": int_or_default("selector_rank", 256),
+        "selector_top_k": int_or_default("selector_top_k", 16),
     }
