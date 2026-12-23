@@ -1,9 +1,15 @@
 import functools
 import json
 import logging
+import os
 import shutil
+import tempfile
 from abc import abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -29,6 +35,30 @@ OptimizerOrList = torch.optim.Optimizer | list[torch.optim.Optimizer]
 SchedulerOrList = (
     torch.optim.lr_scheduler.LRScheduler | list[torch.optim.lr_scheduler.LRScheduler]
 )
+
+
+def atomic_torch_save(payload, destination: Path | str) -> None:
+    """Serialize ``payload`` to ``destination`` atomically.
+
+    The payload is written to a temporary file in the destination directory,
+    flushed and fsynced, then renamed over the target with ``os.replace``. A
+    crash mid-write therefore leaves any previous checkpoint intact instead of
+    a truncated file, and readers never observe a partially written checkpoint.
+    """
+    destination = Path(destination)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    temporary_path = Path(temporary)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            torch.save(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary_path.replace(destination)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
 
 
 def _as_list(value):
@@ -105,13 +135,19 @@ class BaseCheckpointer:
             ):
                 param_group["lr"] = lr
 
+    @staticmethod
+    def _scheduler_payload(
+        scheduler: SchedulerOrList,
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        state_dicts = [sched.state_dict() for sched in _as_list(scheduler)]
+        # Preserve the legacy single-scheduler format when there is only one.
+        return state_dicts[0] if len(state_dicts) == 1 else state_dicts
+
     @_rank0_only
     def save_scheduler_state_dict(self, scheduler: SchedulerOrList, epoch: int | str):
-        schedulers = _as_list(scheduler)
-        state_dicts = [sched.state_dict() for sched in schedulers]
-        # Preserve the legacy single-scheduler format when there is only one.
-        payload = state_dicts[0] if len(state_dicts) == 1 else state_dicts
-        torch.save(payload, self.scheduler_path(epoch))
+        atomic_torch_save(
+            self._scheduler_payload(scheduler), self.scheduler_path(epoch)
+        )
 
     @abstractmethod
     def save_checkpoint(
@@ -120,6 +156,7 @@ class BaseCheckpointer:
         optimizer: OptimizerOrList,
         epoch: int | str,
         float_dtype: torch.dtype = torch.bfloat16,
+        scheduler: SchedulerOrList | None = None,
     ):
         raise NotImplementedError
 
@@ -144,17 +181,55 @@ class BaseCheckpointer:
                     continue
         return last_checkpoint_num
 
+    @contextmanager
+    def _staged_epoch_dir(self, epoch: int | str) -> Iterator[Path]:
+        """Build a complete epoch directory off to the side, then publish it.
+
+        Writes go to a ``<epoch>.tmp-<rand>`` directory whose non-numeric name
+        is skipped by ``_get_previous_epoch``, so resume never selects a
+        half-written epoch. On success the directory is renamed into place;
+        on failure it is removed and the previous checkpoint is left intact.
+        """
+        final = self.path / str(epoch)
+        staging = self.path / f"{epoch}.tmp-{uuid4().hex[:8]}"
+        staging.mkdir(parents=True)
+        try:
+            yield staging
+            self._publish_epoch_dir(staging, final)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+    def _publish_epoch_dir(self, staging: Path, final: Path) -> None:
+        """Rename ``staging`` over ``final`` once the epoch is complete.
+
+        Re-saving an existing epoch (mid-epoch saves) first moves the old
+        directory aside so the rename works on POSIX and Windows alike, and
+        restores it if publishing fails. A crash between the two renames
+        leaves only non-numeric names, which resume skips in favor of the
+        previous epoch.
+        """
+        if not final.exists():
+            staging.replace(final)
+            return
+        backup = final.with_name(f"{final.name}.old-{uuid4().hex[:8]}")
+        final.replace(backup)
+        try:
+            staging.replace(final)
+        except BaseException:
+            backup.replace(final)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
+
     def model_path(self, epoch: int | str):
         model_fname = "model.safetensors"
         return self.path / str(epoch) / model_fname
 
     def optimizer_path(self, epoch: int | str):
-        optimizer_fname = "optimizer_state_dict.pt"
-        return self.path / str(epoch) / optimizer_fname
+        return self.path / str(epoch) / self.OPTIMIZER_STATE_FILENAME
 
     def scheduler_path(self, epoch: int | str):
-        scheduler_fname = "scheduler_state_dict.pt"
-        return self.path / str(epoch) / scheduler_fname
+        return self.path / str(epoch) / self.SCHEDULER_STATE_FILENAME
 
     def best_path(self) -> Path:
         return self.path / "checkpoint_best"
@@ -163,11 +238,16 @@ class BaseCheckpointer:
         return self.path / str(epoch) / "val_metrics.json"
 
     TRAIN_COMMAND_FILENAME = "train_command.txt"
+    OPTIMIZER_STATE_FILENAME = "optimizer_state_dict.pt"
+    SCHEDULER_STATE_FILENAME = "scheduler_state_dict.pt"
 
-    def _copy_train_command(self, epoch: int | str) -> None:
+    def _copy_train_command(
+        self, epoch: int | str, dest_dir: Path | None = None
+    ) -> None:
         src = self.path / self.TRAIN_COMMAND_FILENAME
         if src.exists():
-            shutil.copy2(src, self.path / str(epoch) / self.TRAIN_COMMAND_FILENAME)
+            target = dest_dir if dest_dir is not None else self.path / str(epoch)
+            shutil.copy2(src, target / self.TRAIN_COMMAND_FILENAME)
 
     @_rank0_only
     def save_val_metrics(self, epoch: int, val_metrics: dict[str, float]):
@@ -350,22 +430,28 @@ class SingleGPUCheckpointer(BaseCheckpointer):
         optimizer: OptimizerOrList,
         epoch: int | str,
         float_dtype: torch.dtype = torch.bfloat16,
+        scheduler: SchedulerOrList | None = None,
     ):
         raw_model: PreTrainedModel = (
             model.module if isinstance(model, DistributedDataParallel) else model
         )  # type: ignore[assignment]
         model_state_dict = convert_float_dtype(raw_model.state_dict(), float_dtype)
-        raw_model.save_pretrained(self.path / str(epoch), state_dict=model_state_dict)
-        patch_config_dtype(self.path / str(epoch) / "config.json", float_dtype)
-
         optimizers = _as_list(optimizer)
         state_dicts = [
             convert_float_dtype(opt.state_dict(), float_dtype) for opt in optimizers
         ]
         # Preserve the legacy single-optimizer format when there is only one.
         payload = state_dicts[0] if len(state_dicts) == 1 else state_dicts
-        torch.save(payload, self.optimizer_path(epoch))
-        self._copy_train_command(epoch)
+        with self._staged_epoch_dir(epoch) as epoch_dir:
+            raw_model.save_pretrained(epoch_dir, state_dict=model_state_dict)
+            patch_config_dtype(epoch_dir / "config.json", float_dtype)
+            atomic_torch_save(payload, epoch_dir / self.OPTIMIZER_STATE_FILENAME)
+            if scheduler is not None:
+                atomic_torch_save(
+                    self._scheduler_payload(scheduler),
+                    epoch_dir / self.SCHEDULER_STATE_FILENAME,
+                )
+            self._copy_train_command(epoch, epoch_dir)
 
 
 class DistributedCheckpointer(BaseCheckpointer):
@@ -431,6 +517,7 @@ class DistributedCheckpointer(BaseCheckpointer):
         optimizer: OptimizerOrList,
         epoch: int | str,
         float_dtype: torch.dtype = torch.bfloat16,
+        scheduler: SchedulerOrList | None = None,
     ):
         model_state_dict = get_model_state_dict(
             model, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
@@ -446,9 +533,17 @@ class DistributedCheckpointer(BaseCheckpointer):
 
         if get_rank() == 0:
             # Only rank 0 saves the checkpoint
-            model.save_pretrained(self.path / str(epoch), state_dict=model_state_dict)
-            patch_config_dtype(self.path / str(epoch) / "config.json", float_dtype)
-            torch.save(optimizer_state_dict, self.optimizer_path(epoch))
-            self._copy_train_command(epoch)
+            with self._staged_epoch_dir(epoch) as epoch_dir:
+                model.save_pretrained(epoch_dir, state_dict=model_state_dict)
+                patch_config_dtype(epoch_dir / "config.json", float_dtype)
+                atomic_torch_save(
+                    optimizer_state_dict, epoch_dir / self.OPTIMIZER_STATE_FILENAME
+                )
+                if scheduler is not None:
+                    atomic_torch_save(
+                        self._scheduler_payload(scheduler),
+                        epoch_dir / self.SCHEDULER_STATE_FILENAME,
+                    )
+                self._copy_train_command(epoch, epoch_dir)
 
         dist.barrier()

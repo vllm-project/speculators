@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from speculators.model import SpeculatorModel
-from speculators.train.checkpointer import SingleGPUCheckpointer
+from speculators.train.checkpointer import SingleGPUCheckpointer, atomic_torch_save
 from speculators.train.trainer import Trainer, TrainerConfig
 
 
@@ -87,7 +87,7 @@ def test_run_training_updates_checkpoint_best_among_saved_checkpoints_save_best_
     def fake_val_epoch(epoch: int):
         return {"loss_epoch": val_losses[epoch]}
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int, scheduler=None):
         saved_epochs.append(epoch)
         (tmp_path / str(epoch)).mkdir(exist_ok=True)
 
@@ -95,11 +95,6 @@ def test_run_training_updates_checkpoint_best_among_saved_checkpoints_save_best_
     trainer.val_epoch = fake_val_epoch
     monkeypatch.setattr(
         trainer.checkpointer, "save_checkpoint", fake_cp_save_checkpoint
-    )
-    monkeypatch.setattr(
-        trainer.checkpointer,
-        "save_scheduler_state_dict",
-        lambda *_args, **_kwargs: None,
     )
 
     trainer.run_training()
@@ -148,17 +143,12 @@ def test_save_best_flag_changes_checkpoint_behavior(
     trainer.train_epoch = lambda _epoch: None
     trainer.val_epoch = lambda epoch: {"loss_epoch": val_losses[epoch]}
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int, scheduler=None):
         saved_epochs.append(epoch)
         (case_dir / str(epoch)).mkdir(exist_ok=True)
 
     monkeypatch.setattr(
         trainer.checkpointer, "save_checkpoint", fake_cp_save_checkpoint
-    )
-    monkeypatch.setattr(
-        trainer.checkpointer,
-        "save_scheduler_state_dict",
-        lambda *_args, **_kwargs: None,
     )
 
     trainer.run_training()
@@ -188,17 +178,12 @@ def test_checkpoint_freq_flag_controls_saves(
     trainer.train_epoch = lambda _epoch: None
     trainer.val_epoch = lambda epoch: {"loss_epoch": val_losses[epoch]}
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int, scheduler=None):
         saved_epochs.append(epoch)
         (tmp_path / str(epoch)).mkdir(exist_ok=True)
 
     monkeypatch.setattr(
         trainer.checkpointer, "save_checkpoint", fake_cp_save_checkpoint
-    )
-    monkeypatch.setattr(
-        trainer.checkpointer,
-        "save_scheduler_state_dict",
-        lambda *_args, **_kwargs: None,
     )
 
     trainer.run_training()
@@ -271,7 +256,7 @@ def test_graceful_shutdown_saves_interrupted_checkpoint(
     def fake_val_epoch(epoch: int):
         return {"loss_epoch": 0.5}
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int | str):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int | str, scheduler=None):
         saved_labels.append(epoch)
         (tmp_path / str(epoch)).mkdir(exist_ok=True)
 
@@ -279,11 +264,6 @@ def test_graceful_shutdown_saves_interrupted_checkpoint(
     trainer.val_epoch = fake_val_epoch
     monkeypatch.setattr(
         trainer.checkpointer, "save_checkpoint", fake_cp_save_checkpoint
-    )
-    monkeypatch.setattr(
-        trainer.checkpointer,
-        "save_scheduler_state_dict",
-        lambda *_args, **_kwargs: None,
     )
 
     trainer.run_training()
@@ -297,7 +277,7 @@ def test_save_best_persists_training_state_for_resume(
     trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=1, save_best=True)
     trainer.global_step = 12
 
-    def fake_cp_save_checkpoint(_model, _opt, epoch: int):
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int, scheduler=None):
         (tmp_path / str(epoch)).mkdir(exist_ok=True)
 
     monkeypatch.setattr(
@@ -320,3 +300,160 @@ def test_save_best_persists_training_state_for_resume(
     assert resume.global_step == 12
     assert resume.current_epoch == 1
     assert resume._resume_local_step == 0
+
+
+class TestAtomicTorchSave:
+    def test_roundtrip_and_no_temp_leftovers(self, tmp_path: Path):
+        destination = tmp_path / "optimizer_0.pt"
+        payload: dict[str, Any] = {"step": torch.tensor([3]), "lr": 0.1}
+
+        atomic_torch_save(payload, destination)
+
+        loaded = torch.load(destination, weights_only=False)
+        assert torch.equal(loaded["step"], payload["step"])
+        assert loaded["lr"] == payload["lr"]
+        assert [p.name for p in tmp_path.iterdir()] == ["optimizer_0.pt"]
+
+    def test_overwrites_existing_checkpoint(self, tmp_path: Path):
+        destination = tmp_path / "scheduler_0.pt"
+        torch.save({"version": 1}, destination)
+
+        atomic_torch_save({"version": 2}, destination)
+
+        assert torch.load(destination, weights_only=False) == {"version": 2}
+        assert [p.name for p in tmp_path.iterdir()] == ["scheduler_0.pt"]
+
+    def test_accepts_string_destination(self, tmp_path: Path):
+        destination = tmp_path / "optimizer_1.pt"
+
+        atomic_torch_save({"value": 7}, str(destination))
+
+        assert torch.load(destination, weights_only=False) == {"value": 7}
+
+    def test_failure_preserves_previous_checkpoint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        destination = tmp_path / "optimizer_0.pt"
+        torch.save({"version": 1}, destination)
+
+        def crashing_save(_payload, stream):
+            stream.write(b"partial")
+            raise RuntimeError("simulated crash mid-save")
+
+        monkeypatch.setattr(torch, "save", crashing_save)
+
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            atomic_torch_save({"version": 2}, destination)
+
+        # The previous checkpoint must remain intact and loadable, and the
+        # partial temporary file must be cleaned up.
+        assert torch.load(destination, weights_only=False) == {"version": 1}
+        assert [p.name for p in tmp_path.iterdir()] == ["optimizer_0.pt"]
+
+
+class _StubModel:
+    """Minimal PreTrainedModel stand-in writing dummy weights and config."""
+
+    dtype = torch.float32
+
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+
+    def state_dict(self):
+        return {"weight": torch.zeros(2)}
+
+    def save_pretrained(self, directory, state_dict=None):
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "model.safetensors").write_bytes(b"weights")
+        (directory / "config.json").write_text(json.dumps({"dtype": "float32"}))
+        if self.fail:
+            raise RuntimeError("simulated crash mid-save")
+
+
+def _make_optimizer() -> torch.optim.SGD:
+    return torch.optim.SGD([torch.zeros(1, requires_grad=True)], lr=0.1)
+
+
+class TestStagedEpochDir:
+    def test_publishes_complete_epoch_dir(self, tmp_path: Path):
+        cp = SingleGPUCheckpointer(str(tmp_path))
+        (tmp_path / "train_command.txt").write_text("train command")
+        optimizer = _make_optimizer()
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
+
+        cp.save_checkpoint(
+            cast("Any", _StubModel()), optimizer, epoch=0, scheduler=scheduler
+        )
+
+        epoch_dir = tmp_path / "0"
+        assert (epoch_dir / "model.safetensors").read_bytes() == b"weights"
+        config = json.loads((epoch_dir / "config.json").read_text())
+        assert config["dtype"] == "bfloat16"
+        assert torch.load(epoch_dir / "optimizer_state_dict.pt", weights_only=False)
+        assert torch.load(epoch_dir / "scheduler_state_dict.pt", weights_only=False)
+        assert (epoch_dir / "train_command.txt").read_text() == "train command"
+        # No staging or backup residue next to the published epoch.
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["0", "train_command.txt"]
+
+    def test_failed_save_leaves_previous_epoch_intact(self, tmp_path: Path):
+        cp = SingleGPUCheckpointer(str(tmp_path))
+        optimizer = _make_optimizer()
+        cp.save_checkpoint(cast("Any", _StubModel()), optimizer, epoch=0)
+        before = sorted(p.name for p in (tmp_path / "0").iterdir())
+
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            cp.save_checkpoint(cast("Any", _StubModel(fail=True)), optimizer, epoch=1)
+
+        assert not (tmp_path / "1").exists()
+        assert sorted(p.name for p in (tmp_path / "0").iterdir()) == before
+        assert [p.name for p in tmp_path.iterdir()] == ["0"]
+        assert SingleGPUCheckpointer(str(tmp_path)).previous_epoch == 0
+
+    def test_resave_overwrites_existing_epoch(self, tmp_path: Path):
+        cp = SingleGPUCheckpointer(str(tmp_path))
+        optimizer = _make_optimizer()
+        cp.save_checkpoint(cast("Any", _StubModel()), optimizer, epoch=0)
+        optimizer.param_groups[0]["lr"] = 0.2
+
+        cp.save_checkpoint(cast("Any", _StubModel()), optimizer, epoch=0)
+
+        loaded = torch.load(
+            tmp_path / "0" / "optimizer_state_dict.pt", weights_only=False
+        )
+        assert loaded["param_groups"][0]["lr"] == 0.2
+        assert [p.name for p in tmp_path.iterdir()] == ["0"]
+
+    def test_failed_resave_restores_previous_epoch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        cp = SingleGPUCheckpointer(str(tmp_path))
+        optimizer = _make_optimizer()
+        cp.save_checkpoint(cast("Any", _StubModel()), optimizer, epoch=0)
+
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            # Fail only the staging -> final publish rename, not the
+            # final -> backup move or the backup -> final restore.
+            if ".tmp-" in str(src) and Path(dst) == tmp_path / "0":
+                raise OSError("simulated publish failure")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", flaky_replace)
+        with pytest.raises(OSError, match="simulated publish failure"):
+            cp.save_checkpoint(cast("Any", _StubModel()), optimizer, epoch=0)
+
+        assert [p.name for p in tmp_path.iterdir()] == ["0"]
+        assert torch.load(
+            tmp_path / "0" / "optimizer_state_dict.pt", weights_only=False
+        )
+
+    def test_resume_skips_staging_and_backup_dirs(self, tmp_path: Path):
+        (tmp_path / "2").mkdir()
+        staging = tmp_path / "7.tmp-deadbeef"
+        staging.mkdir()
+        (staging / "model.safetensors").write_bytes(b"partial")
+        (tmp_path / "0.old-cafef00d").mkdir()
+
+        assert SingleGPUCheckpointer(str(tmp_path)).previous_epoch == 2
