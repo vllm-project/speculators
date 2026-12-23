@@ -8,14 +8,17 @@ from torch.nn.attention.flex_attention import BlockMask
 from transformers import PretrainedConfig
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEmbedding
 
-from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
+from speculators.models.components import BackboneOutput
+from speculators.models.dflash.mla import DFlashMLADecoderLayer
+from speculators.models.dflash.model_definitions import (
+    DFlashDecoderLayer,
+    Qwen3DFlashDecoderLayer,
+)
 from speculators.models.utils import flatten_rope_parameters
 
 
 class DFlashBackbone(nn.Module):
-    decoder_layer_class: ClassVar[type[Qwen3DFlashDecoderLayer]] = (
-        Qwen3DFlashDecoderLayer
-    )
+    decoder_layer_class: ClassVar[type[DFlashDecoderLayer] | None] = None
 
     def __init__(
         self,
@@ -24,9 +27,14 @@ class DFlashBackbone(nn.Module):
         **decoder_layer_kwargs: int,
     ) -> None:
         super().__init__()
+        decoder_layer_class = self.decoder_layer_class or (
+            DFlashMLADecoderLayer
+            if tl_config.model_type == "deepseek_v3"
+            else Qwen3DFlashDecoderLayer
+        )
         self.layers = nn.ModuleList(
             [
-                self.decoder_layer_class(
+                decoder_layer_class(
                     tl_config,  # type: ignore[arg-type]
                     layer_idx,
                     **decoder_layer_kwargs,
@@ -73,13 +81,17 @@ class DFlashBackbone(nn.Module):
         # BlockMask has the same logical query/key lengths.
         sliding_window_attn_mask: torch.Tensor | BlockMask | None = None,
         full_attn_mask: torch.Tensor | BlockMask | None = None,
+        *,
+        aux_outputs: tuple[str, ...] = (),
         **kwargs,
-    ) -> torch.Tensor:  # [1, num_blocks * block_size, hidden_size]
-        """Return normalized draft-slot hidden states, without logits or targets."""
+    ) -> BackboneOutput:
+        """Run the draft blocks. ``projected_context`` has one row per source token."""
 
         fc_output = self.fc(target_hidden)
         fc_output = self.hidden_norm(fc_output)
         # shape: [1, total_seq_len, hidden_size]
+        available = {"projected_context": fc_output}
+        aux = {name: available[name] for name in aux_outputs}
 
         # the hidden_states shape doesn't match position_ids but doesn't need
         # to, as hidden_states is only used to set dtype and device in rotary_emb
@@ -99,5 +111,4 @@ class DFlashBackbone(nn.Module):
                 **kwargs,
             )
 
-        return self.norm(hidden)
-        # shape: [1, num_blocks * block_size, hidden_size]
+        return BackboneOutput(self.norm(hidden), aux)
