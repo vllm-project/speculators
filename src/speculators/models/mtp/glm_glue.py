@@ -19,6 +19,8 @@ import copy
 from typing import Any
 
 import torch
+import transformers
+from packaging import version
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import (
     GlmMoeDsaConfig,
 )
@@ -31,11 +33,19 @@ from speculators.models.mtp.model_definitions import MTPLayerMixin
 
 __all__ = ["GlmMTPLayer"]
 
+_CUMULATIVE_MASK_SINCE = version.parse("5.26.0")
+
 
 class GlmMTPLayer(MTPLayerMixin, GlmMoeDsaDecoderLayer):
     """Upstream GLM decoder layer plus the MTP input/final projections."""
 
     def __init__(self, config: GlmMoeDsaConfig, layer_idx: int = 0) -> None:
+        attn_impl = getattr(config, "_attn_implementation", None)
+        if attn_impl in (None, "simple_flex_attention"):
+            raise ValueError(
+                "GLM-MoE-DSA MTP requires --draft-attn-impl sdpa or eager; "
+                "simple_flex_attention is not supported by the DSA indexer."
+            )
         if config.head_dim != config.qk_rope_head_dim:
             raise ValueError(
                 "GLM MTP expects head_dim == qk_rope_head_dim, got "
@@ -80,18 +90,35 @@ class GlmMTPLayer(MTPLayerMixin, GlmMoeDsaDecoderLayer):
         **kwargs: Any,
     ) -> torch.Tensor:
         if attention_mask is None:
-            # transformers >= 5.27 consumes right-aligned cumulative valid-token
-            # counts. An unpadded, cache-less MTP batch is [1..S].
-            attention_mask = (
-                torch.arange(
-                    0,
-                    hidden_states.shape[1] + 1,
-                    device=hidden_states.device,
-                    dtype=torch.long,
+            if version.parse(transformers.__version__) >= _CUMULATIVE_MASK_SINCE:
+                # transformers >= 5.26 consumes right-aligned cumulative
+                # valid-token counts. An unpadded, cache-less MTP batch is [1..S].
+                attention_mask = (
+                    torch.arange(
+                        0,
+                        hidden_states.shape[1] + 1,
+                        device=hidden_states.device,
+                        dtype=torch.long,
+                    )
+                    .unsqueeze(0)
+                    .expand(hidden_states.shape[0], -1)
                 )
-                .unsqueeze(0)
-                .expand(hidden_states.shape[0], -1)
-            )
+            else:
+                # transformers 5.14-5.25 index ``attention_mask[:, 0, :, :]``
+                # as a 4D additive causal mask.
+                seq_len = hidden_states.shape[1]
+                additive = torch.full(
+                    (seq_len, seq_len),
+                    torch.finfo(hidden_states.dtype).min,
+                    device=hidden_states.device,
+                    dtype=hidden_states.dtype,
+                )
+                additive = torch.triu(additive, diagonal=1)
+                attention_mask = (
+                    additive.unsqueeze(0)
+                    .unsqueeze(0)
+                    .expand(hidden_states.shape[0], 1, -1, -1)
+                )
 
         if (
             position_ids is not None

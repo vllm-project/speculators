@@ -159,3 +159,9 @@ def test_source_config_is_not_mutated(config):
     original_mlp = list(config.mlp_layer_types)
     GlmMTPLayer(config, layer_idx=0)
     assert config.mlp_layer_types == original_mlp
+
+
+def test_flex_attention_is_rejected(config):
+    config._attn_implementation = "simple_flex_attention"
+    with pytest.raises(ValueError, match="sdpa or eager"):
+        GlmMTPLayer(config, layer_idx=0)
