@@ -60,6 +60,8 @@ def test_flatten_resolves_eagle3_derived_defaults():
     flat = TrainConfig().flatten()
     assert flat["draft_arch"] == "llama"
     assert flat["norm_before_fc"] is True
+    assert flat["norm_before_residual"] is True
+    assert flat["fc_norm"] is False
     assert flat["norm_output"] is True
     assert flat["lr"] == pytest.approx(1e-3)
     assert flat["muon_lr"] == pytest.approx(flat["lr"])

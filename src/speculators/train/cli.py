@@ -21,13 +21,16 @@ from hs_connectors import HiddenStatesBackend
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
+from speculators.models.eagle4 import Eagle4DraftModel
 from speculators.models.mla import mla_kwargs_from_verifier
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import (
     get_verifier_config,
     resolve_draft_intermediate_size,
+    verifier_capture_depth,
 )
 from speculators.train.config import TrainConfig
+from speculators.train.data import CaptureLayout
 from speculators.train.dataloader import create_train_val_loaders
 from speculators.train.distributed import (
     get_rank,
@@ -610,6 +613,7 @@ def build_draft_model(
             t2d=t2d,
             d2t=d2t,
             verifier=args.verifier_name_or_path,
+            trust_remote_code=args.trust_remote_code,
         )
 
     if args.speculator_type == "mtp":
@@ -814,9 +818,23 @@ def main(cfg: TrainConfig):  # noqa: C901
 
     hidden_size = draft_model.config.transformer_layer_config.hidden_size
 
+    capture_layout = None
+    if isinstance(draft_model, Eagle4DraftModel):
+        # A selected final layer doubles as an FC input and the teacher target.
+        final_layer_id = verifier_capture_depth(
+            draft_model.config.speculators_config.verifier.name_or_path
+            or args.verifier_name_or_path,
+            args.trust_remote_code,
+        )
+        ids = list(draft_model.target_layer_ids)
+        if final_layer_id not in ids:
+            ids.append(final_layer_id)
+        capture_layout = CaptureLayout(ids, ids.index(final_layer_id))
+
     # Setup dataloaders
     preprocess_fns = {
         "eagle3": shift_batch,
+        "eagle4": shift_batch,
         "peagle": shift_batch,
         "mtp": shift_batch_mtp,
     }
@@ -846,6 +864,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         max_consecutive_generation_failures=args.max_consecutive_generation_failures,
         hidden_size=hidden_size,
         num_target_layers=num_target_layers,
+        capture_layout=capture_layout,
         num_workers=args.num_workers,
         prefetch_factor=args.prefetch_factor,
         max_transfer_workers=args.max_transfer_workers,

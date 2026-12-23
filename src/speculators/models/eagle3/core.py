@@ -170,14 +170,56 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
         verifier_path = model.config.speculators_config.verifier.name_or_path
         if verifier_path is not None:
             model.config.eagle_aux_hidden_state_layer_ids = resolve_target_layer_ids(
-                model.config.eagle_aux_hidden_state_layer_ids, verifier_path
+                model.config.eagle_aux_hidden_state_layer_ids,
+                verifier_path,
+                trust_remote_code=bool(kwargs.get("trust_remote_code", False)),
             )
+        else:
+            # Without a verifier path the base loader skips re-freezing these
+            # weights after Transformers restores them as trainable.
+            model.lm_head.weight.requires_grad_(False)
+            model.verifier_lm_head.weight.requires_grad_(False)
+            model.verifier_norm.weight.requires_grad_(False)
         return model
 
     def load_verifier_weights(self):
         super().load_verifier_weights()
 
         self.embed_tokens.weight.requires_grad_(self.config.embed_requires_grad)
+
+    # The TTT loop passes this cache directly to _score_step. EAGLE-3 caches
+    # logits and IDs; EAGLE-4 keeps hidden states to avoid a full [T, V] tensor.
+    def _prepare_teacher(self, hidden):
+        targets = self.verifier_lm_head(self.verifier_norm(hidden))
+        return targets, targets.argmax(dim=-1)
+
+    def _score_step(
+        self,
+        hidden,
+        teacher,
+        loss_mask,
+        prev_correct,
+        step,
+        decay,
+        loss_config,
+    ):
+        logits = self.lm_head(hidden)
+        pred_ids = logits.argmax(dim=-1)
+        if teacher is None:
+            return pred_ids, None, {}
+        targets, target_ids = teacher
+        loss, metrics = compute_metrics(
+            logits,
+            targets,
+            loss_mask,
+            prev_correct,
+            step,
+            decay,
+            pred_ids,
+            target_ids,
+            loss_config=loss_config,
+        )
+        return pred_ids, loss, metrics
 
     @conditional_torch_compile
     def forward(  # noqa: C901
@@ -205,7 +247,8 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
 
         past_key_values = DynamicCache()
 
-        doc_ids_1d = document_ids.squeeze(0).to(device)
+        document_ids = document_ids.to(device)
+        doc_ids_1d = document_ids.squeeze(0)
 
         full_attn_mask = (
             self._build_attn_mask(doc_ids_1d, total_seq_len, device)
@@ -234,16 +277,10 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
         hidden_states = self.fc(hidden_states)
         # shape: [1, total_seq_len, hidden_size]
 
-        original_input_ids = input_ids.detach().clone()
-        return_loss = verifier_last_hidden_states is not None
-        if return_loss:
+        teacher = prev_correct = None
+        if verifier_last_hidden_states is not None:
             with torch.no_grad():
-                targets = self.verifier_lm_head(
-                    self.verifier_norm(verifier_last_hidden_states)
-                )
-                # shape: [1, total_seq_len, draft_vocab_size]
-                target_ids = torch.argmax(targets, dim=-1)
-                # shape: [1, total_seq_len]
+                teacher = self._prepare_teacher(verifier_last_hidden_states)
             loss = torch.zeros((), device=device)
             loss_total = torch.zeros((), device=device, dtype=torch.int64)
 
@@ -252,7 +289,7 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
             # Initialized to True if the token is included in the loss_mask
             # or if there is no loss_mask
             prev_correct = (
-                loss_mask.clone()
+                loss_mask.bool().clone()
                 if loss_mask is not None
                 else torch.ones(1, total_seq_len, device=device, dtype=torch.bool)
             )
@@ -260,9 +297,28 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
 
         draft_tokens = []
         for ttt_step in range(ttt_steps):
-            with torch.no_grad():
-                input_embeds = self.embed_tokens(input_ids)
-                # shape: [1, total_seq_len, hidden_size]
+            # Teacher forcing reads the original token at i + t, never a
+            # prediction or the first token of the next packed document.
+            shift = min(ttt_step, total_seq_len)
+            n = total_seq_len - shift
+            same_doc = (document_ids[:, :n] == document_ids[:, shift:]) & (
+                document_ids[:, :n] >= 0
+            )
+            step_ids = input_ids
+            if shift:
+                step_ids = torch.nn.functional.pad(
+                    input_ids[:, shift:].masked_fill(~same_doc, 0), (0, shift)
+                )
+            step_loss_mask = None
+            if prev_correct is not None:
+                # Apply the same boundary check at i + t for the loss mask
+                # and at i for the running count of correct prefixes.
+                step_loss_mask = torch.nn.functional.pad(same_doc, (shift, 0))
+                if loss_mask is not None:
+                    step_loss_mask &= loss_mask.bool()
+                prev_correct[:, :n] &= same_doc
+                prev_correct[:, n:] = False
+            input_embeds = self.embed_tokens(step_ids)
             cache_position = torch.arange(
                 ttt_step * total_seq_len,
                 (ttt_step + 1) * total_seq_len,
@@ -292,48 +348,24 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
                     **kwargs,
                 )
 
+            head_hidden = self.norm(hidden_states)
             if self.config.norm_output:
-                hidden_states = self.norm(hidden_states)
-                logits = self.lm_head(hidden_states)
-            else:
-                logits = self.lm_head(self.norm(hidden_states))
-            # shape: [1, total_seq_len, draft_vocab_size]
-
-            input_ids = torch.argmax(logits, dim=-1)
-            # shape: [1, total_seq_len]
-
-            if return_loss:
-                s_loss, s_metrics = compute_metrics(
-                    logits,
-                    targets,
-                    loss_mask,
-                    prev_correct,
-                    ttt_step,
-                    ttt_step_loss_decay,
-                    input_ids,
-                    target_ids,
-                    loss_config=loss_config,
-                )
+                hidden_states = head_hidden
+            pred_ids, s_loss, s_metrics = self._score_step(
+                head_hidden,
+                teacher,
+                step_loss_mask,
+                prev_correct,
+                ttt_step,
+                ttt_step_loss_decay,
+                loss_config,
+            )
+            if s_loss is not None:
                 loss += s_loss
                 loss_total += s_metrics[f"loss_{ttt_step}_total"]
                 metrics.update(s_metrics)
 
-            draft_tokens.append(input_ids.detach().clone())
-            # shape: [1, total_seq_len]
-
-            # Teacher forcing: feed the ground-truth tokens (already in the verifier
-            # vocabulary) into the next TTT step instead of the draft's own
-            # predictions. Shift left by 1 + ttt_step and right-pad with 0; the padded
-            # positions produce logits that no longer line up with
-            # verifier_last_hidden_states and are sliced out of the loss (see
-            # align_for_step).
-            input_ids = torch.cat(
-                [
-                    original_input_ids[:, 1 + ttt_step :],
-                    original_input_ids.new_zeros(1, 1 + ttt_step),
-                ],
-                dim=-1,
-            )
+            draft_tokens.append(pred_ids.detach().clone())
             # shape: [1, total_seq_len]
 
             if self._attn_impl == "simple_flex_attention":
@@ -355,7 +387,7 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
             position_ids = position_ids + 1
             # shape: [1, total_seq_len]
 
-        if return_loss:
+        if teacher is not None:
             metrics["loss_sum"] = loss.detach()
             metrics["loss_total"] = loss_total
             return draft_tokens, loss, metrics
@@ -396,7 +428,8 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
             "draft_attn_impl", "simple_flex_attention"
         )
 
-        config = Eagle3SpeculatorConfig(
+        algorithm = cls.config_class.model_fields["speculators_model_type"].default
+        config = cls.config_class(
             transformer_layer_config=verifier_config,
             draft_vocab_size=kwargs["draft_vocab_size"],
             norm_before_residual=kwargs["norm_before_residual"],
@@ -406,7 +439,7 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
             embed_requires_grad=kwargs.get("embed_requires_grad", False),
             eagle_aux_hidden_state_layer_ids=target_layer_ids,
             speculators_config=SpeculatorsConfig(
-                algorithm="eagle3",
+                algorithm=algorithm,
                 proposal_methods=[
                     GreedyTokenProposalConfig(
                         speculative_tokens=kwargs["ttt_steps"],
