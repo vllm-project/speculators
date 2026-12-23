@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from speculators.train import muon, whole_matrix_muon
 from speculators.train.config import TrainConfig
 from speculators.train.optimizers import build_optimizers
 
@@ -23,6 +24,7 @@ def _config(optimizer: str, implementation: str = "fused") -> SimpleNamespace:
         muon_weight_decay=0.01,
         muon_ns_steps=5,
         muon_adjust_lr_fn=None,
+        muon_fsdp_whole_matrix=False,
     )
 
 
@@ -74,6 +76,18 @@ def test_step_runs(optimizer, implementation):
 
     for opt in optimizers:
         opt.step()
+
+
+@pytest.mark.parametrize(
+    ("whole_matrix", "muon_class"),
+    [(False, muon.Muon), (True, whole_matrix_muon.Muon)],
+)
+def test_muon_fsdp_whole_matrix_selects_the_muon_class(whole_matrix, muon_class):
+    config = _config("muon")
+    config.muon_fsdp_whole_matrix = whole_matrix
+    optimizers = build_optimizers(_model(), config)
+
+    assert type(optimizers[0]) is muon_class
 
 
 def test_unsupported_optimizer_raises():

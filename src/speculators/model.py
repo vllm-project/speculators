@@ -152,9 +152,9 @@ class DraftVocabMixin(nn.Module):
         if verifier_config.name_or_path is None:
             return
 
-        # Determine which weights to load based on model attributes
+        verifier_norm = getattr(self, "verifier_norm", None)
         weights_to_load = ["embed_tokens.weight", "lm_head.weight"]
-        if hasattr(self, "verifier_norm"):
+        if verifier_norm is not None and hasattr(verifier_norm, "weight"):
             weights_to_load.append("model.norm.weight")
 
         verifier_weights = load_model_layers(
@@ -195,8 +195,8 @@ class DraftVocabMixin(nn.Module):
             {"weight": lm_head_weight.detach().clone()}, strict=False
         )
 
-        # Load verifier norm weights if the model has verifier_norm
-        if hasattr(self, "verifier_norm"):
+        # Load verifier norm weights if the model has a parameterized verifier_norm
+        if verifier_norm is not None and hasattr(verifier_norm, "weight"):
             if "model.norm.weight" not in verifier_weights:
                 warnings.warn(
                     f"Could not find final norm weights in "
@@ -207,15 +207,15 @@ class DraftVocabMixin(nn.Module):
                 )
             else:
                 verifier_norm_sd = {"weight": verifier_weights["model.norm.weight"]}
-                self.verifier_norm.load_state_dict(verifier_norm_sd)  # type: ignore[union-attr]
+                verifier_norm.load_state_dict(verifier_norm_sd)
 
         # HF's from_pretrained resets requires_grad=True on all parameters.
         # Re-freeze verifier weights that should never be trained.
         self.embed_tokens.weight.requires_grad_(False)
         self.lm_head.weight.requires_grad_(False)
         self.verifier_lm_head.weight.requires_grad_(False)
-        if hasattr(self, "verifier_norm"):
-            self.verifier_norm.weight.requires_grad_(False)  # type: ignore[union-attr]
+        if verifier_norm is not None:
+            verifier_norm.requires_grad_(False)
 
 
 class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc]

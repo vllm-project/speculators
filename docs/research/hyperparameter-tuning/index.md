@@ -11,14 +11,16 @@ A sweep with two varied parameters is not a sweep. Split it, or state in the Sum
 ## What we have learned
 
 - [DFlash2 on Qwen3.8-27B: per-position loss weight, selector miss policy, loss normalization](loss-functions/dflash2-selector-and-loss-normalization-ablation-shubhra.md) — no run-to-run variance was collected, so all three results are descriptive rather than statistically separated. `dpace` gave a higher mean than `ce+tv, fixed-exp-decay` for DFlash2 at 5k and 25k steps, and a lower one for DSpark at both. `strict` beat `replace` on every subset at 5k steps — the clearest of the three signals — narrowing to mixed by 25k; it landed as a training option in Speculators PR #1217. The two loss normalizations differed by 0.01 at 20k steps, a tie.
+- [Qwen/Qwen3-8B speculator — verifier precision sweep BF16…NVFP4 (@shangrilar)](verifier-precisions/dflash2-qwen3-8b-quantized-verifier-distillation-shangrilar.md) — single-seed DFlash2 runs on `1× B200` (no multi-seed variance collected; differences `< 0.01 AL` treated as ties). `FP8-dynamic` matched `BF16` across all three serving verifiers while training `5.9%` faster with `8.45 GiB` lower peak VRAM. From-scratch `NVFP4` narrowed `NVFP4 - BF16` greedy shift (`-0.0125` vs. `-0.0341`) and recovered `+0.0789 AL` on NVFP4 `math_reasoning`, while tying `BF16` on aggregate NVFP4 AL (`2.8531` vs. `2.8550`). At matched `18,851` steps (`+5,000` at `lr=1e-4`), `BF16 → NVFP4` (`arm_d_bf16_to_nvfp4`) tied `BF16 → BF16` (`arm_a_plus5k_bf16`) on greedy AL across all verifiers while running `18.2%` faster with `8.97 GiB` lower peak VRAM, and led on `T=0.6` NVFP4 sampling by `+0.0204 AL` (`2.9228` vs. `2.9024`, `NVFP4 - BF16` shift `-0.0260` vs. `-0.0462`).
 
 ## Sub-directories
 
-| Directory                                    | Knob                                                                                  |
-| -------------------------------------------- | ------------------------------------------------------------------------------------- |
-| [`learning-rates/`](learning-rates/index.md) | LR, Muon LR, LR ratios, schedule shape, warmup fraction                               |
-| [`block-sizes/`](block-sizes/index.md)       | block size, draft depth, max anchors                                                  |
-| [`loss-functions/`](loss-functions/index.md) | loss composition and weighting, normalization, per-position weighting, position decay |
+| Directory                                              | Knob                                                                                   |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| [`learning-rates/`](learning-rates/index.md)           | LR, Muon LR, LR ratios, schedule shape, warmup fraction                                |
+| [`block-sizes/`](block-sizes/index.md)                 | block size, draft depth, max anchors                                                   |
+| [`loss-functions/`](loss-functions/index.md)           | loss composition and weighting, normalization, per-position weighting, position decay  |
+| [`verifier-precisions/`](verifier-precisions/index.md) | online verifier quantization precision (BF16, FP8, NVFP4) and cross-precision transfer |
 
 ### Adding a sub-directory
 
