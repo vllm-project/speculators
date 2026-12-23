@@ -77,10 +77,7 @@ class VerifierConfig(BaseModel):
                 or config_dict.get("name_or_path", None)
             )
 
-        return cls(
-            name_or_path=name_or_path,
-            architectures=config_dict.get("architectures") or [],
-        )
+        return cls._from_config_dict(name_or_path, config_dict)
 
     @classmethod
     def from_pretrained(cls, name_or_path: str, **kwargs: Any) -> "VerifierConfig":
@@ -99,11 +96,29 @@ class VerifierConfig(BaseModel):
         :return: A VerifierConfig with the verifier's name_or_path and architectures.
         """
         config_dict, _ = PretrainedConfig.get_config_dict(name_or_path, **kwargs)
+        return cls._from_config_dict(name_or_path, config_dict)
+
+    @classmethod
+    def _from_config_dict(
+        cls, name_or_path: str | None, config: dict
+    ) -> "VerifierConfig":
+        # Model implementations import this config module during registration.
+        from speculators.models.utils import get_verifier_properties  # noqa: PLC0415
+
+        text = config.get("text_config")
+        inner = text.get("model_type") if isinstance(text, dict) else None
+        model_type = inner or config.get("model_type")
         return cls(
             name_or_path=name_or_path,
-            architectures=config_dict.get("architectures") or [],
+            architectures=config.get("architectures") or [],
+            aux_hidden_state=get_verifier_properties(model_type).aux_hidden_state,
         )
 
+    aux_hidden_state: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Verifier feature source used during extraction and serving.",
+    )
     name_or_path: str | None = Field(
         description=(
             "The name as a Hugging Face id or path to the verifier model "
@@ -316,7 +331,12 @@ class SpeculatorModelConfig(PydanticClassRegistryMixin, PretrainedConfig):
     @field_serializer("transformer_layer_config", check_fields=False)
     def serialize_transformer_config(self, value: PretrainedConfig) -> dict[str, Any]:
         """Serialize a decoder config using the Transformers diff format."""
-        return value.to_diff_dict()
+        decoder = value.to_diff_dict()
+        # vLLM reads the draft HF config from transformer_layer_config.
+        spec = self.speculators_config
+        if spec and spec.verifier.aux_hidden_state:
+            decoder["aux_hidden_state"] = spec.verifier.aux_hidden_state
+        return decoder
 
     @field_validator("transformer_layer_config", mode="before", check_fields=False)
     @classmethod
