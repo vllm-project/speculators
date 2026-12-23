@@ -29,6 +29,7 @@ from speculators.data_generation.vllm_client import (
     DEFAULT_REQUEST_TIMEOUT,
 )
 from speculators.losses import resolve_loss_config
+from speculators.models.dspine.config import DSpineSettings
 
 # A bool that must render as an argparse ``--x/--no-x`` (``BooleanOptionalAction``)
 # even though it defaults to False. Bools defaulting to True or None get that form
@@ -93,7 +94,7 @@ class DraftArgs(_Group):
     num_layers: int | None = Field(
         default=None,
         description="Number of draft decoder layers to synthesize. "
-        "(default: 5 for dflash/dspark/dflash2, 1 otherwise).",
+        "(default: 5 for dflash/dflash2/dspark/dspine, 1 otherwise).",
     )
     draft_arch: Literal["llama", "qwen3", "dense_mla"] | None = Field(
         default=None,
@@ -379,6 +380,12 @@ class OptimizerArgs(_Group):
         description="Weight decay for the AdamW optimizer (and the AdamW group in muon "
         "mode).",
     )
+    max_grad_norm: float = Field(
+        default=1.0,
+        gt=0,
+        description="Clip the total gradient norm to this value before each optimizer "
+        "step. Pass inf to disable clipping.",
+    )
     muon_lr: float | None = Field(
         default=None,
         description="LR for the Muon (2D weights) group. Only used with --optimizer "
@@ -532,7 +539,7 @@ class DFlashArgs(_Group):
     sample_from_anchor: bool | None = Field(
         default=None,
         description="Sample from the anchor position (all positions predict). "
-        "Default: False for dflash/dflash2, True for dspark.",
+        "Default: False for dflash/dflash2/dspine, True for dspark.",
     )
     dflash_decay_gamma: float = Field(
         default=4.0, description="Decay gamma for DFlash-family loss weighting."
@@ -666,6 +673,10 @@ class LiLiCorrArgs(_Group):
     )
 
 
+class DSpineArgs(DSpineSettings, _Group):
+    """DSpine-exclusive injection, refinement, and supervision knobs."""
+
+
 class PEagleArgs(_Group):
     num_depths: int = Field(
         default=8,
@@ -705,6 +716,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "dflash": DFlashArgs,
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
+    "dspine": DSpineArgs,
     "xpress": XPressArgs,
     "lilicorr": LiLiCorrArgs,
     "peagle": PEagleArgs,
@@ -804,7 +816,7 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, lilicorr, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, dspine, xpress, lilicorr, peagle, mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -831,6 +843,7 @@ class TrainConfig(BaseSettings):
     dflash: DFlashArgs = Field(default_factory=DFlashArgs)
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
+    dspine: DSpineArgs = Field(default_factory=DSpineArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
     lilicorr: LiLiCorrArgs = Field(default_factory=LiLiCorrArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
@@ -842,7 +855,7 @@ class TrainConfig(BaseSettings):
         pre-refactor ``parse_args``: unset ``draft_arch`` -> ``llama`` for eagle3 else
         ``qwen3``; unset ``norm_before_fc`` / ``norm_output`` -> ``True`` for eagle3
         else ``False``; unset ``muon_lr`` -> ``lr``; unset ``num_layers`` -> ``5``
-        for dflash/dspark/dflash2/xpress else ``1``; unset
+        for dflash/dspark/dflash2/dspine/xpress else ``1``; unset
         ``per_position_loss_weight`` -> ``dpace`` for dflash else
         ``fixed-exp-decay``; unset ``loss_fn`` -> ``ce`` for dflash,
         ``{"ce": 0.1, "tv": 0.9}`` for xpress, else ``kl_div``; unset
@@ -874,6 +887,7 @@ class TrainConfig(BaseSettings):
             "dflash2",
             "xpress",
             "lilicorr",
+            "dspine",
         }
         if self.draft.draft_arch is None:
             self.draft.draft_arch = "llama" if is_eagle3 else "qwen3"
@@ -924,10 +938,13 @@ class TrainConfig(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_dpace(self) -> "TrainConfig":
-        """D-PACE per-position loss weighting requires CE loss and a smoothing constant
-        in ``(0, 1]``. Only enforced when actually selected, so it never fires on a
-        default (``fixed-exp-decay``) run."""
+        """Validate D-PACE support, CE loss, and the smoothing constant."""
         if self.dflash.per_position_loss_weight == "dpace":
+            if self.speculator_type == "dspine":
+                raise ValueError(
+                    "DSpine does not support --per-position-loss-weight=dpace; "
+                    "use fixed-exp-decay."
+                )
             if self.loss.loss_fn != "ce":
                 raise ValueError(
                     "--per-position-loss-weight=dpace requires --loss-fn=ce"

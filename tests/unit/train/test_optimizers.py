@@ -3,9 +3,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from speculators.train import muon, whole_matrix_muon
 from speculators.train.config import TrainConfig
 from speculators.train.optimizers import build_optimizers
-from speculators.train.whole_matrix_muon import Muon
 
 
 def _model() -> torch.nn.Module:
@@ -79,7 +79,8 @@ def test_step_runs(optimizer, implementation):
 
 
 @pytest.mark.parametrize(
-    ("whole_matrix", "muon_class"), [(False, torch.optim.Muon), (True, Muon)]
+    ("whole_matrix", "muon_class"),
+    [(False, muon.Muon), (True, whole_matrix_muon.Muon)],
 )
 def test_muon_fsdp_whole_matrix_selects_the_muon_class(whole_matrix, muon_class):
     config = _config("muon")

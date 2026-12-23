@@ -25,6 +25,7 @@ from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_model_state_dict,
 )
+from torch.nn.parallel import DistributedDataParallel
 from transformers.models.llama.configuration_llama import LlamaConfig
 
 from speculators import SpeculatorsConfig, VerifierConfig
@@ -615,6 +616,29 @@ def test_ddp_fresh_init(tmp_path):
     # No NaN values in any float parameter
     for key, is_nan in results["has_nan"].items():
         assert not is_nan, f"Weight {key} is NaN after distributed setup"
+
+
+def _worker_single_rank_ddp(rank, world_size, results_dir):
+    """Worker for test_single_rank_skips_ddp."""
+    _dist_setup(rank, world_size)
+    try:
+        trainer = _make_trainer_no_init(
+            _make_tiny_model(), is_distributed=True, local_rank=rank, fsdp_shard=False
+        )
+        trainer.checkpointer = MagicMock()
+        trainer.checkpointer.previous_epoch = -1
+        trainer.setup_model()
+        is_ddp = isinstance(trainer.model, DistributedDataParallel)
+        torch.save(is_ddp, results_dir / "is_ddp.pt")
+    finally:
+        _dist_teardown()
+
+
+@requires_cuda
+def test_single_rank_skips_ddp(tmp_path):
+    """One rank has nothing to reduce: keep the raw model (no reducer buckets)."""
+    mp.spawn(_worker_single_rank_ddp, args=(1, tmp_path), nprocs=1, join=True)
+    assert torch.load(tmp_path / "is_ddp.pt") is False
 
 
 # ===================================================================
