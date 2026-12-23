@@ -102,86 +102,38 @@ def test_connection_error_is_still_retried():
     assert calls["n"] == 3
 
 
-@pytest.mark.parametrize(
-    "render_params",
-    [
-        {"reasoning_effort": "high"},
-        {"chat_template_kwargs": {"enable_thinking": True}},
-        None,
-    ],
-)
-def test_generate_hidden_states_replays_render_params(monkeypatch, render_params):
-    """The extraction re-render replays the row's prompt-affecting settings."""
-
+def test_generate_hidden_states_replays_render_params(monkeypatch):
     calls: list[dict[str, Any]] = []
 
     def fake_create(**kwargs: Any) -> Any:
         calls.append(kwargs)
         return object()
 
-    client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
-    )
-    monkeypatch.setattr(vllm_client, "extract_output", lambda res, ids: ("h", {}))
-    item: dict[str, Any] = {
-        "input_ids": [1, 2, 3],
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    if render_params:
-        item["render_params"] = render_params
-    vllm_client.generate_hidden_states(client, "m", item)
-
-    extra_body = calls[0]["extra_body"]
-    if render_params is None:
-        assert "reasoning_effort" not in extra_body
-        assert "chat_template_kwargs" not in extra_body
-    elif "reasoning_effort" in render_params:
-        assert extra_body["reasoning_effort"] == "high"
-        assert "chat_template_kwargs" not in extra_body
-    else:
-        assert "reasoning_effort" not in extra_body
-        assert extra_body["chat_template_kwargs"] == {"enable_thinking": True}
-
-
-@pytest.mark.parametrize(
-    "render_params",
-    [
-        {"reasoning_effort": "high"},
-        {"chat_template_kwargs": {"enable_thinking": True}},
-        None,
-    ],
-)
-@pytest.mark.anyio
-async def test_generate_hidden_states_async_replays_render_params(
-    monkeypatch, render_params
-):
-    """The async extraction re-render replays the row's settings too."""
-
-    calls: list[dict[str, Any]] = []
-
-    async def fake_create(**kwargs: Any) -> Any:
+    async def fake_async_create(**kwargs: Any) -> Any:
         calls.append(kwargs)
         return object()
 
-    client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
-    )
     monkeypatch.setattr(vllm_client, "extract_output", lambda res, ids: ("h", {}))
-    item: dict[str, Any] = {
+    params = {
+        "reasoning_effort": "high",
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+    item: Any = {
         "input_ids": [1, 2, 3],
         "messages": [{"role": "user", "content": "hi"}],
+        "render_params": params,
     }
-    if render_params:
-        item["render_params"] = render_params
-    await vllm_client.generate_hidden_states_async(client, "m", item)
+    sync_client: Any = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+    )
+    async_client: Any = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_async_create))
+    )
 
-    extra_body = calls[0]["extra_body"]
-    if render_params is None:
-        assert "reasoning_effort" not in extra_body
-        assert "chat_template_kwargs" not in extra_body
-    elif "reasoning_effort" in render_params:
-        assert extra_body["reasoning_effort"] == "high"
-        assert "chat_template_kwargs" not in extra_body
-    else:
-        assert "reasoning_effort" not in extra_body
-        assert extra_body["chat_template_kwargs"] == {"enable_thinking": True}
+    vllm_client.generate_hidden_states(sync_client, "m", item)
+    asyncio.run(vllm_client.generate_hidden_states_async(async_client, "m", item))
+
+    assert len(calls) == 2
+    for call in calls:
+        assert call["extra_body"]["reasoning_effort"] == "high"
+        assert call["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True}

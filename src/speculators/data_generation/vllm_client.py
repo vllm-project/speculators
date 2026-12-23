@@ -290,20 +290,17 @@ async def generate_hidden_states_async(
             timeout=timeout,
         )
     else:
-        # The re-render must replay the row's prompt-affecting settings so
-        # its token stream matches the stored input_ids.
-        render_params = client_item.get("render_params") or {}
-        extra_body = {
-            "add_generation_prompt": False,
-            "continue_final_message": _continue_final_message_for(model),
-            "return_token_ids": True,
-            **render_params,
-        }
         coro = client.chat.completions.create(
             model=model,
             messages=messages,
             max_tokens=1,
-            extra_body=extra_body,
+            extra_body={
+                "add_generation_prompt": False,
+                # Re-render to match the stored ``input_ids`` (model-dependent).
+                "continue_final_message": _continue_final_message_for(model),
+                "return_token_ids": True,
+                **(client_item.get("render_params") or {}),
+            },
             timeout=timeout,
         )
 
@@ -342,20 +339,17 @@ def generate_hidden_states(
             timeout=timeout,
         )
     else:
-        # The re-render must replay the row's prompt-affecting settings so
-        # its token stream matches the stored input_ids.
-        render_params = client_item.get("render_params") or {}
-        extra_body = {
-            "add_generation_prompt": False,
-            "continue_final_message": _continue_final_message_for(model),
-            "return_token_ids": True,
-            **render_params,
-        }
         res = client.chat.completions.create(
             model=model,
             messages=messages,
             max_tokens=1,
-            extra_body=extra_body,
+            extra_body={
+                "add_generation_prompt": False,
+                # Re-render to match the stored ``input_ids`` (model-dependent).
+                "continue_final_message": _continue_final_message_for(model),
+                "return_token_ids": True,
+                **(client_item.get("render_params") or {}),
+            },
             timeout=timeout,
         )
 

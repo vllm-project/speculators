@@ -499,6 +499,7 @@ def test_processor_text_only_rows_do_not_store_messages(monkeypatch):
     assert len(dataset) == 2
     assert "messages" not in dataset.column_names
     assert "is_multimodal" not in dataset.column_names
+    assert "render_params" not in dataset.column_names
 
 
 def test_processor_multimodal_rows_keep_messages(monkeypatch):
@@ -508,62 +509,24 @@ def test_processor_multimodal_rows_keep_messages(monkeypatch):
         {"role": "user", "content": [image, text]},
         {"role": "assistant", "content": [{**text, "text": "a cat"}]},
     ]
-    dataset = _build_with_processor(monkeypatch, [conv])
-    assert "is_multimodal" not in dataset.column_names
-    user_parts = dataset[0]["messages"][0]["content"]
-    assert user_parts[0]["image_url"] == {"url": "http://x/a.png"}
-    record = DatasetRecord.from_arrow_row(dataset[0], storage_index=0)
-    assert build_client_item(record)["messages"] == record.messages
-
-
-def test_processor_multimodal_rows_carry_render_params(monkeypatch):
-    """Multimodal rows keep their replayed settings for the re-render."""
-
-    image = {"type": "image", "url": "http://x/a.png", "text": None}
-    text = {"type": "text", "url": None, "text": "what is this?"}
-    conv = [
-        {"role": "user", "content": [image, text]},
-        {"role": "assistant", "content": [{**text, "text": "a cat"}]},
-    ]
     dataset = _build_with_processor(
         monkeypatch,
         [conv, conv],
         metadata=[{"sampling_params": {"reasoning_effort": "high"}}, None],
     )
-    dataset.set_format(type="torch")
+    assert "is_multimodal" not in dataset.column_names
+    # JSON strings ("" when absent) avoid datasets inferring a null column on
+    # an all-None batch and failing to cast a later dict batch.
+    assert dataset["render_params"] == ['{"reasoning_effort": "high"}', ""]
+    user_parts = dataset[0]["messages"][0]["content"]
+    assert user_parts[0]["image_url"] == {"url": "http://x/a.png"}
     items = [
         build_client_item(DatasetRecord.from_arrow_row(dataset[i], storage_index=i))
         for i in range(2)
     ]
+    assert items[0]["messages"] == dataset[0]["messages"]
     assert items[0]["render_params"] == {"reasoning_effort": "high"}
-    assert items[0]["messages"] is not None
-    # A row without recorded settings sends no field and renders with the
-    # template default.
     assert "render_params" not in items[1]
-
-
-def test_processor_render_params_column_is_string_typed(monkeypatch):
-    """render_params serializes to JSON strings, "" when absent.
-
-    A mixed None/dict column would let the first all-None batch fix the
-    feature as null, and a later batch carrying a dict would then fail to
-    cast (datasets' per-shard feature inference).
-    """
-
-    image = {"type": "image", "url": "http://x/a.png", "text": None}
-    text = {"type": "text", "url": None, "text": "what is this?"}
-    conv = [
-        {"role": "user", "content": [image, text]},
-        {"role": "assistant", "content": [{**text, "text": "a cat"}]},
-    ]
-    dataset = _build_with_processor(
-        monkeypatch,
-        [conv, conv],
-        metadata=[{"sampling_params": {"reasoning_effort": "high"}}, None],
-    )
-    column = dataset["render_params"]
-    assert column == ['{"reasoning_effort": "high"}', ""]
-    assert all(isinstance(value, str) for value in column)
 
 
 def test_processor_text_part_lists_do_not_store_messages(monkeypatch):

@@ -519,40 +519,27 @@ def _passthrough_pretokenized(
 _render_params_warned: set[str] = set()
 
 
-def _warn_render_param(detail: str) -> None:
-    """Warn once for malformed metadata; later rows stay quiet."""
-    if detail not in _render_params_warned:
-        _render_params_warned.add(detail)
-        log.warning(f"{detail}; rendering with the template default")
-
-
-def _row_render_params(metadata: object) -> dict:
-    """Collect the prompt-affecting settings to replay on renders.
-
-    Whitelisted top-level fields (``reasoning_effort``) are replayed as
-    top-level request fields; ``chat_template_kwargs`` is passed through
-    verbatim. A malformed ``metadata.sampling_params`` shape warns once
-    and degrades to the template default; absent metadata is legitimate
-    and stays silent.
-    """
+def _row_render_params(metadata: object) -> dict | None:
+    """Extract prompt-affecting settings from ``metadata.sampling_params``."""
     if not isinstance(metadata, dict):
-        return {}
-    params: dict = {}
+        return None
     sp = metadata.get("sampling_params")
     if sp is None:
-        return params
+        return None
     if not isinstance(sp, dict):
-        _warn_render_param(
-            f"metadata.sampling_params is not a dict ({type(sp).__name__})"
-        )
-        return params
+        detail = f"metadata.sampling_params is not a dict ({type(sp).__name__})"
+        if detail not in _render_params_warned:
+            _render_params_warned.add(detail)
+            log.warning(f"{detail}; rendering with the template default")
+        return None
+    params: dict = {}
     v = sp.get("reasoning_effort")
     if isinstance(v, str) and v:
         params["reasoning_effort"] = v
     ctk = sp.get("chat_template_kwargs")
     if isinstance(ctk, dict) and ctk:
         params["chat_template_kwargs"] = dict(ctk)
-    return params
+    return params or None
 
 
 def _preprocess_batch(
@@ -610,7 +597,7 @@ def _preprocess_batch(
             _row_render_params(metadata_col[idx])
             if metadata_col is not None and idx < len(metadata_col)
             else None
-        ) or None
+        )
         rows = _render_conversation_rows(
             conv,
             conv_tools,
