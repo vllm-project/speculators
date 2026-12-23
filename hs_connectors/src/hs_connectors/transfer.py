@@ -143,6 +143,10 @@ def _load_hs_file(file_path: Path) -> dict[str, torch.Tensor] | None:
 
     if file_path.exists():
         sample = load_file(file_path)
+        # Best-effort hint: safetensors returns lazy mmap views, so this
+        # evicts pages already resident at load time (e.g. from a previous
+        # epoch); pages faulted in while consuming ``sample`` may remain
+        # cached until the mapping is released.
         drop_page_cache(file_path)
         return sample
 

@@ -5,9 +5,11 @@ stay in the kernel page cache with no eviction policy, while worker copies
 live in anonymous memory. Combined footprint (~1.3T) exceeds the 1T hosts and
 any ceph osd flap pins the file LRU, collapsing MemAvailable in seconds.
 
-POSIX_FADV_DONTNEED asks the kernel to drop the clean page-cache copy right
-after each load. Each states file is read once per epoch (hours apart), so
-dropping has no re-read throughput cost.
+POSIX_FADV_DONTNEED asks the kernel to drop clean page-cache pages. The call is
+best-effort and only evicts pages already resident when it runs; with
+safetensors' lazy mmap views, pages faulted in after the call may remain until
+the mapping is released (the read-only views loader drops them from its
+finalizer).
 
 Opt-in via HS_FADVISE_DONTNEED=1 (default off = byte-identical behavior).
 This module must never raise and never alter training data semantics.
