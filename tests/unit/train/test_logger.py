@@ -195,7 +195,7 @@ def test_profiler_measures_complete_accumulation_windows(monkeypatch):
             super().__init__()
             self.weight = nn.Parameter(torch.tensor(0.25))
 
-        def forward(self, document_ids, error_records):
+        def forward(self, document_ids, error_records, **_kwargs):
             advance(2)
             loss = self.weight.square()
             loss.register_hook(lambda gradient: (advance(3), gradient)[1])
@@ -241,6 +241,7 @@ def test_profiler_measures_complete_accumulation_windows(monkeypatch):
     trainer.device_type = "cpu"
     trainer.is_distributed = False
     trainer.global_step = 0
+    trainer._total_training_steps = 2
     trainer.optimizers = [torch.optim.SGD(trainer.model.parameters(), lr=0.01)]
     trainer.schedulers = []
     optimizer_step = trainer._optimizers_step

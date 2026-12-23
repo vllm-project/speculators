@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from transformers import DeepseekV3Config
 from transformers.integrations.heterogeneity.configuration_utils import (
     AmbiguousGlobalPerLayerAttributeError,
 )
@@ -209,7 +210,8 @@ def test_create_layer_config_layer_types(
     enabled unless every layer opts into full attention."""
     verifier = _make_verifier_namespace()
     with patch(
-        "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
+        "speculators.train.cli.AutoConfig.from_pretrained",
+        return_value=verifier,
     ):
         config = create_transformer_layer_config(
             "target",
@@ -229,7 +231,8 @@ def test_create_layer_config_rejects_out_of_range_indices(bad_indices):
     verifier = _make_verifier_namespace()
     with (
         patch(
-            "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
+            "speculators.train.cli.AutoConfig.from_pretrained",
+            return_value=verifier,
         ),
         pytest.raises(ValueError, match="valid draft layer ids"),
     ):
@@ -245,7 +248,8 @@ def test_create_layer_config_rejects_out_of_range_indices(bad_indices):
 
 def _layer_config_for(verifier):
     with patch(
-        "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
+        "speculators.train.cli.AutoConfig.from_pretrained",
+        return_value=verifier,
     ):
         return create_transformer_layer_config(
             "target",
@@ -431,6 +435,76 @@ def test_load_draft_config_missing_model_type_raises(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="model_type"):
         load_draft_transformer_layer_config(str(tmp_path), "dummy-verifier")
+
+
+TINY_DENSE_MLA_KWARGS: dict[str, Any] = {
+    "vocab_size": 100,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 8,
+    "max_position_embeddings": 64,
+    "rms_norm_eps": 1e-6,
+    "tie_word_embeddings": False,
+    "q_lora_rank": 16,
+    "kv_lora_rank": 8,
+    "qk_nope_head_dim": 8,
+    "qk_rope_head_dim": 4,
+    "v_head_dim": 8,
+    "rope_interleave": True,
+    "layer_types": ["full_attention", "full_attention"],
+}
+
+
+def test_load_draft_config_rejects_moe(tmp_path):
+    DeepseekV3Config(first_k_dense_replace=0).save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="MoE"):
+        load_draft_transformer_layer_config(
+            str(tmp_path), "dummy", speculator_type="dflash"
+        )
+
+
+def _save_dense_mla_draft_config(tmp_path):
+    DeepseekV3Config(
+        n_routed_experts=0,
+        first_k_dense_replace=TINY_DENSE_MLA_KWARGS["num_hidden_layers"],
+        **TINY_DENSE_MLA_KWARGS,
+    ).save_pretrained(tmp_path)
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark", None])
+def test_load_draft_config_dense_mla_accepted_for_dflash_family(
+    tmp_path, monkeypatch, speculator_type
+):
+    _save_dense_mla_draft_config(tmp_path)
+    _patch_verifier(monkeypatch, hidden_size=64, vocab_size=100)
+
+    out = load_draft_transformer_layer_config(
+        str(tmp_path), "dummy-verifier", speculator_type=speculator_type
+    )
+
+    assert isinstance(out, DeepseekV3Config)
+    assert out.head_dim == out.qk_rope_head_dim == 4
+
+
+@pytest.mark.parametrize(
+    "speculator_type", ["dflash2", "xpress", "eagle3", "peagle", "mtp"]
+)
+def test_load_draft_config_dense_mla_with_wrong_speculator_type_raises(
+    tmp_path, monkeypatch, speculator_type
+):
+    """A dense_mla decoder with non-MLA speculators (e.g. dflash2) would
+    train GQA layers yet save them under model_type deepseek_v3; the
+    combination is rejected."""
+    _save_dense_mla_draft_config(tmp_path)
+    _patch_verifier(monkeypatch, hidden_size=64, vocab_size=100)
+
+    with pytest.raises(ValueError, match="deepseek_v3"):
+        load_draft_transformer_layer_config(
+            str(tmp_path), "dummy-verifier", speculator_type=speculator_type
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -619,6 +693,10 @@ def _capture_full_attention_indices(
         mask_token_id=None,
         trust_remote_code=False,
         draft_mrope_full_head_hack=True,
+        # production args come from TrainConfig.flatten(), which always
+        # carries the dense_mla LoRA-rank overrides (None when unset).
+        q_lora_rank=None,
+        kv_lora_rank=None,
     )
     build_draft_model(args, _FakeModel, None, None, 128)  # type: ignore[arg-type]
     return captured["full_attention_indices"]
@@ -652,7 +730,8 @@ def test_build_draft_model_routing(
 
 def _create_layer_config_for(verifier: SimpleNamespace):
     with patch(
-        "speculators.train.cli.AutoConfig.from_pretrained", return_value=verifier
+        "speculators.train.cli.AutoConfig.from_pretrained",
+        return_value=verifier,
     ):
         return create_transformer_layer_config(
             "target",
