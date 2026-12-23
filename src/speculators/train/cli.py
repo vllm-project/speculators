@@ -7,6 +7,7 @@ import random
 import warnings
 from copy import deepcopy
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
@@ -670,6 +671,48 @@ def build_draft_model(
     )
 
 
+def build_trainer_config(
+    cfg: TrainConfig,
+    train_call_kwargs: dict | None,
+    val_call_kwargs: dict | None,
+) -> TrainerConfig:
+    """Build the trainer's configuration from the resolved training configuration."""
+    trainer, optimizer, scheduler = cfg.trainer, cfg.optimizer, cfg.scheduler
+    return TrainerConfig(
+        num_epochs=trainer.epochs,
+        save_path=trainer.save_path,
+        lr=optimizer.lr,
+        resume_from_checkpoint=not trainer.no_resume_from_checkpoint,
+        train_call_kwargs=train_call_kwargs,
+        val_call_kwargs=val_call_kwargs,
+        optimizer=optimizer.optimizer,
+        optimizer_implementation=optimizer.optimizer_implementation,
+        weight_decay=optimizer.weight_decay,
+        max_grad_norm=optimizer.max_grad_norm,
+        muon_lr=cast("float", optimizer.muon_lr),  # set to lr by validation
+        muon_momentum=optimizer.muon_momentum,
+        muon_weight_decay=optimizer.muon_weight_decay,
+        muon_ns_steps=optimizer.muon_ns_steps,
+        muon_adjust_lr_fn=optimizer.muon_adjust_lr_fn,
+        muon_fsdp_whole_matrix=optimizer.muon_fsdp_whole_matrix,
+        scheduler_type=scheduler.scheduler_type,
+        scheduler_warmup_steps=scheduler.scheduler_warmup_steps,
+        scheduler_warmup_ratio=scheduler.scheduler_warmup_ratio,
+        scheduler_total_steps=scheduler.scheduler_total_steps,
+        scheduler_num_cosine_cycles=scheduler.scheduler_num_cosine_cycles,
+        checkpoint_freq=trainer.checkpoint_freq,
+        save_best=trainer.save_best,
+        hidden_states_dtype=getattr(torch, cfg.data.hidden_states_dtype),
+        log_freq=trainer.log_freq,
+        fsdp_shard=trainer.fsdp_shard,
+        fsdp_replicate_frozen=trainer.fsdp_replicate_frozen,
+        gradient_checkpointing=trainer.gradient_checkpointing,
+        gradient_accumulation_steps=trainer.gradient_accumulation_steps,
+        max_steps=trainer.max_steps,
+        total_seq_len=cfg.data.total_seq_len,
+    )
+
+
 def main(cfg: TrainConfig):  # noqa: C901
     """Build the configured model, data loaders, and trainer, then run training."""
     # Phase-1 adapter: the model layer still consumes a flat vars(args)-shaped
@@ -814,38 +857,7 @@ def main(cfg: TrainConfig):  # noqa: C901
     # Get trainer kwargs from model class
     train_call_kwargs, val_call_kwargs = model_class.get_trainer_kwargs(**vars(args))
 
-    trainer_config = TrainerConfig(
-        num_epochs=args.epochs,
-        save_path=args.save_path,
-        lr=args.lr,
-        resume_from_checkpoint=not args.no_resume_from_checkpoint,
-        train_call_kwargs=train_call_kwargs,
-        val_call_kwargs=val_call_kwargs,
-        optimizer=args.optimizer,
-        optimizer_implementation=args.optimizer_implementation,
-        weight_decay=args.weight_decay,
-        muon_lr=args.muon_lr,
-        muon_momentum=args.muon_momentum,
-        muon_weight_decay=args.muon_weight_decay,
-        muon_ns_steps=args.muon_ns_steps,
-        muon_adjust_lr_fn=args.muon_adjust_lr_fn,
-        muon_fsdp_whole_matrix=args.muon_fsdp_whole_matrix,
-        scheduler_type=args.scheduler_type,
-        scheduler_warmup_steps=args.scheduler_warmup_steps,
-        scheduler_warmup_ratio=args.scheduler_warmup_ratio,
-        scheduler_total_steps=args.scheduler_total_steps,
-        scheduler_num_cosine_cycles=args.scheduler_num_cosine_cycles,
-        checkpoint_freq=args.checkpoint_freq,
-        save_best=args.save_best,
-        hidden_states_dtype=hidden_states_dtype,
-        log_freq=args.log_freq,
-        fsdp_shard=args.fsdp_shard,
-        fsdp_replicate_frozen=args.fsdp_replicate_frozen,
-        gradient_checkpointing=args.gradient_checkpointing,
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
-        max_steps=args.max_steps,
-        total_seq_len=args.total_seq_len,
-    )
+    trainer_config = build_trainer_config(cfg, train_call_kwargs, val_call_kwargs)
     trainer = Trainer(draft_model, trainer_config, train_loader, val_loader)
 
     # Run training
