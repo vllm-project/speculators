@@ -81,6 +81,17 @@ DEFAULT_RENDER_THREAD_ENV = {
 }
 
 
+# The standalone vLLM environment does not import speculators.
+QWEN4_MODEL_TYPES = (
+    "qwen4",
+    "qwen4_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
+)
+
+
 def _usable_cpu_count() -> int:
     """Return the CPUs available to this process, respecting affinity."""
     if hasattr(os, "process_cpu_count"):  # Python 3.13+
@@ -452,6 +463,7 @@ def _build_train_cmd(args, vllm_args):
         args.model,
         trust_remote_code=args.trust_remote_code,
     )
+    outer_model_type = getattr(config, "model_type", None)
     if hasattr(config, "text_config"):
         config = config.text_config
     # Looped Transformers configs expose logical depth separately.
@@ -487,12 +499,21 @@ def _build_train_cmd(args, vllm_args):
             f"distinct and within [0, {capture_depth}]."
         )
 
+    model_type = str(
+        getattr(config, "model_type", None) or outer_model_type or ""
+    ).lower()
+    draft_hf_config: dict[str, object] = {
+        "eagle_aux_hidden_state_layer_ids": target_layer_ids,
+    }
+    if model_type in QWEN4_MODEL_TYPES:
+        # Requires vLLM extraction support for hc_mix. The stream mean is
+        # not the final mixer output consumed by Qwen4's LM head.
+        draft_hf_config["aux_hidden_state"] = "hc_mix"
+
     speculative_config = {
         "method": "extract_hidden_states",
         "num_speculative_tokens": 1,
-        "draft_model_config": {
-            "hf_config": {"eagle_aux_hidden_state_layer_ids": target_layer_ids}
-        },
+        "draft_model_config": {"hf_config": draft_hf_config},
     }
     backend_cls = _backend_registry[args.hidden_states_backend]
     kv_transfer_config = backend_cls.build_kv_transfer_config(args)
