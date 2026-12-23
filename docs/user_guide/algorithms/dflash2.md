@@ -47,6 +47,7 @@ This experimental implementation directly trains full-vocabulary predecessor and
 | `--selector-top-k`       |       16 | Unary candidates reranked per position    |
 | `--selector-loss-alpha`  |      1.0 | Weight of the selector K-way CE term      |
 | `--selector-miss-policy` | `strict` | Gold-miss handling: `replace` or `strict` |
+| `--anchors-per-chunk`    |        0 | Maximum anchors per draft backbone pass   |
 
 All [DFlash](dflash.md) backbone parameters also apply. DFlash2 defaults to five draft layers, block size 8, `sample_from_anchor: False`, fixed exponential position weighting, and KL divergence loss. Set all shared knobs explicitly when comparing it with another algorithm.
 

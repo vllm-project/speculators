@@ -93,6 +93,7 @@ def test_flatten_resolves_dflash2_derived_defaults():
     assert flat["selector_top_k"] == 16
     assert flat["selector_loss_alpha"] == pytest.approx(1.0)
     assert flat["selector_miss_policy"] == "strict"
+    assert flat["anchors_per_chunk"] == 0
     assert flat["sliding_window_non_causal"] is True
 
 
@@ -133,6 +134,7 @@ def test_dflash2_explicit_values_override_defaults():
             selector_top_k=32,
             selector_loss_alpha=0.25,
             selector_miss_policy="strict",
+            anchors_per_chunk=8,
         ),
     )
     flat = cfg.flatten()
@@ -146,6 +148,28 @@ def test_dflash2_explicit_values_override_defaults():
     assert flat["selector_top_k"] == 32
     assert flat["selector_loss_alpha"] == pytest.approx(0.25)
     assert flat["selector_miss_policy"] == "strict"
+    assert flat["anchors_per_chunk"] == 8
+
+
+def test_anchors_per_chunk_round_trips_from_cli():
+    cfg = TrainConfig.resolve(
+        [
+            "--verifier-name-or-path",
+            "target",
+            "--speculator-type",
+            "dflash2",
+            "--anchors-per-chunk",
+            "8",
+        ]
+    )
+    assert cfg.dflash2.anchors_per_chunk == 8
+    assert cfg.flatten()["anchors_per_chunk"] == 8
+    assert TrainConfig.from_flat(cfg.flatten()).dflash2.anchors_per_chunk == 8
+
+
+def test_negative_anchors_per_chunk_is_rejected():
+    with pytest.raises(ValidationError, match="anchors_per_chunk"):
+        DFlash2Args(anchors_per_chunk=-1)
 
 
 def test_from_flat_inverts_flatten():
