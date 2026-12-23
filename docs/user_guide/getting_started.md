@@ -20,7 +20,7 @@ Browse the full collection of ready-to-use speculator models on Hugging Face:
 
 **[RedHatAI/speculator-models](https://huggingface.co/collections/RedHatAI/speculator-models)**
 
-For a list of models that have been trained and validated end-to-end by our team, see the [supported models table](../index.md#supported-models).
+See [Trained Speculators](../index.md#trained-speculators) for draft models our team has trained and evaluated.
 
 ## Supported Algorithms
 
@@ -31,6 +31,7 @@ Speculators supports multiple speculative decoding algorithms:
 - **[DFlash](algorithms/dflash.md)**
 - **[DFlash2](algorithms/dflash2.md)**
 - **[DSpark](algorithms/dspark.md)**
+- **[DSpine](algorithms/dspine.md)**
 - **[MTP](algorithms/mtp.md)**
 
 For help choosing between them, see the [Algorithm Decision Guide](algorithms/decision_guide.md).
@@ -44,7 +45,7 @@ If a pre-trained speculator isn't available for your target model, you can train
 
 ### Tutorials
 
-- [Train a Speculator](tutorials/train.md) -- Recommended starting point. Covers Eagle-3, P-EAGLE, DFlash, DFlash2, DSpark, and MTP in online and offline modes
+- [Train a Speculator](tutorials/train.md) -- Recommended starting point. Covers Eagle-3, P-EAGLE, DFlash, DFlash2, DSpark, DSpine, LiLiCorr, and MTP in online and offline modes
 - [Evaluating Model Performance](tutorials/evaluating_performance.md) -- Benchmark your trained speculator
 - [Response Regeneration](tutorials/response_regeneration.md) -- Improve training data quality
 

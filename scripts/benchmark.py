@@ -62,6 +62,7 @@ from speculators.models.eagle3.data import shift_batch
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.train.cli import (
     build_draft_model,
+    build_trainer_config,
     parse_vocab_mappings,
     set_seed,
 )
@@ -349,6 +350,8 @@ def _build_train_loader(
     total_steps,
 ):
     """Build either a synthetic or real data loader for benchmarking."""
+    # Each optimizer step consumes one batch per accumulation microbatch.
+    num_batches = total_steps * train_args.gradient_accumulation_steps
     if bench_args.synthetic:
         synth_batch = create_synthetic_batch(
             total_seq_len=train_args.total_seq_len,
@@ -358,7 +361,7 @@ def _build_train_loader(
             dtype=hidden_states_dtype,
             device="cpu",
         )
-        return _SyntheticLoader(synth_batch, total_steps), True
+        return _SyntheticLoader(synth_batch, num_batches), True
 
     preprocess_fns = {
         "eagle3": shift_batch,
@@ -390,10 +393,30 @@ def _build_train_loader(
         max_transfer_workers=train_args.max_transfer_workers,
         preprocess=preprocess,
         train_data_ratio=train_args.train_data_ratio,
-        max_train_batches=total_steps,
+        max_train_batches=num_batches,
         seed=train_args.seed,
     )
     return train_loader, False
+
+
+def _trainer_config(
+    cfg: TrainConfig, train_call_kwargs: dict, total_steps: int
+) -> TrainerConfig:
+    """The training CLI's configuration, run for one epoch of ``total_steps`` updates.
+
+    Every training flag applies except the run's length and save path, resume,
+    sub-epoch checkpoints, validation and the LR schedule: the benchmark times
+    steps, logged at every step, without their I/O or a changing LR.
+    """
+    return build_trainer_config(cfg, train_call_kwargs, val_call_kwargs=None)._replace(
+        num_epochs=1,
+        max_steps=total_steps,
+        save_path="benchmark_unused",
+        resume_from_checkpoint=False,
+        checkpoint_freq=1,
+        scheduler_type="none",
+        log_freq=1,
+    )
 
 
 def _aggregate_timing(measured_profiles: list[dict]) -> dict:
@@ -568,8 +591,10 @@ def _phase_peaks(measured_profiles: list[dict]) -> dict[str, float]:
     return {phase: round(mb, 2) for phase, mb in peaks.items()}
 
 
-def run_benchmark(bench_args, train_args) -> dict:
+def run_benchmark(bench_args, cfg: TrainConfig) -> dict:
     """Execute the benchmark using the real Trainer and return results."""
+    # The flat argparse.Namespace the model layer consumes, as in train.main().
+    train_args = argparse.Namespace(**cfg.flatten())
     set_seed(
         train_args.seed,
         getattr(train_args, "deterministic_cuda", False),
@@ -609,27 +634,7 @@ def run_benchmark(bench_args, train_args) -> dict:
     # --- Get forward kwargs ---
     train_call_kwargs, _ = model_class.get_trainer_kwargs(**vars(train_args))
 
-    # --- Build TrainerConfig ---
-    trainer_config = TrainerConfig(
-        lr=train_args.lr,
-        num_epochs=1,
-        save_path="benchmark_unused",
-        resume_from_checkpoint=False,
-        train_call_kwargs=train_call_kwargs,
-        optimizer=train_args.optimizer,
-        weight_decay=train_args.weight_decay,
-        muon_lr=train_args.muon_lr,
-        muon_momentum=train_args.muon_momentum,
-        muon_weight_decay=train_args.muon_weight_decay,
-        muon_ns_steps=train_args.muon_ns_steps,
-        muon_adjust_lr_fn=train_args.muon_adjust_lr_fn,
-        scheduler_type="none",
-        hidden_states_dtype=hidden_states_dtype,
-        log_freq=1,
-        fsdp_shard=train_args.fsdp_shard,
-        max_steps=total_steps,
-        total_seq_len=train_args.total_seq_len,
-    )
+    trainer_config = _trainer_config(cfg, train_call_kwargs, total_steps)
 
     # --- Construct Trainer (handles GPU placement, DDP, optimizer) ---
     trainer = Trainer(draft_model, trainer_config, train_loader)
@@ -698,6 +703,10 @@ def run_benchmark(bench_args, train_args) -> dict:
             "prefetch_factor": train_args.prefetch_factor,
             "max_transfer_workers": train_args.max_transfer_workers,
             "fsdp_shard": train_args.fsdp_shard,
+            "fsdp_replicate_frozen": train_args.fsdp_replicate_frozen,
+            "gradient_checkpointing": train_args.gradient_checkpointing,
+            "gradient_accumulation_steps": train_args.gradient_accumulation_steps,
+            "optimizer_implementation": train_args.optimizer_implementation,
             "num_gpus_used": num_gpus_used,
             "warmup_steps": bench_args.warmup_steps,
             "measured_steps": bench_args.measured_steps,
@@ -790,6 +799,22 @@ def _nested_get(d: dict, key_path: str):
     return d
 
 
+# Config keys recorded since the benchmark honors these flags: earlier results ran
+# with their defaults.
+_LATER_CONFIG_DEFAULTS = {
+    "config.fsdp_replicate_frozen": False,
+    "config.gradient_checkpointing": False,
+    "config.gradient_accumulation_steps": 1,
+    "config.optimizer_implementation": "fused",
+}
+
+
+def _config_value(result: dict, key_path: str):
+    """A result's config value, defaulted for keys older results don't record."""
+    value = _nested_get(result, key_path)
+    return _LATER_CONFIG_DEFAULTS.get(key_path) if value is None else value
+
+
 def _get_gpu_name(result: dict) -> str:
     """Extract the first GPU name from a result dict."""
     info = result.get("provenance", {}).get("gpu_info")
@@ -867,13 +892,17 @@ def compare_benchmarks(baseline_path: str, candidate_path: str) -> None:
         ("config.total_seq_len", "Sequence length"),
         ("config.num_gpus_used", "GPU count"),
         ("config.fsdp_shard", "FSDP shard"),
+        ("config.fsdp_replicate_frozen", "FSDP replicate frozen"),
+        ("config.gradient_checkpointing", "Gradient checkpointing"),
+        ("config.gradient_accumulation_steps", "Gradient accumulation"),
         ("config.optimizer", "Optimizer"),
+        ("config.optimizer_implementation", "Optimizer implementation"),
         ("config.hidden_states_dtype", "Dtype"),
     ]
     warnings_found = False
     for key_path, label in comparability_checks:
-        val_a = _nested_get(baseline, key_path)
-        val_b = _nested_get(candidate, key_path)
+        val_a = _config_value(baseline, key_path)
+        val_b = _config_value(candidate, key_path)
         if val_a != val_b:
             if not warnings_found:
                 print("COMPARABILITY WARNINGS:")
@@ -1815,11 +1844,7 @@ def main():
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         bench_args.output = f"benchmark_{ts}.json"
 
-    # Resolve train.py args through the shared TrainConfig, flattened to the
-    # same argparse.Namespace the model layer consumes in train.main().
-    train_args = argparse.Namespace(**TrainConfig.resolve(train_argv).flatten())
-
-    run_benchmark(bench_args, train_args)
+    run_benchmark(bench_args, TrainConfig.resolve(train_argv))
 
 
 if __name__ == "__main__":
