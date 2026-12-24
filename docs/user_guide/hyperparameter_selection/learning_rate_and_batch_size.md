@@ -192,7 +192,7 @@ Qwen3-4B, 1× budget, one seed, DFlash2 defaults (including block 8):
 | 16K | 3.294 | 3.241 |
 | 262K | 2.824 | 2.931 |
 
-At 16K, `m=½` led by 0.053 (within noise); at 262K, doubling gained 0.107; the large batch lost 0.36 AL. Same direction as DSpark. DFlash2 drafts 8 tokens, so its AL is not comparable to DSpark's.
+At 16K, `m=½` led by 0.053 (within noise); at 262K, doubling gained 0.107; the large batch lost 0.36 AL. Same direction as DSpark. DFlash2 proposes 7 tokens per step here (DSpark: 16), so its AL is not comparable to DSpark's.
 
 ## Limits
 
