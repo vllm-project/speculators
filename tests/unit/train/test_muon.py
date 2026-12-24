@@ -30,6 +30,43 @@ def _grad(rows: int, cols: int, device: str) -> torch.Tensor:
 
 
 @pytest.fixture
+def no_gram(monkeypatch) -> None:
+    """Keep rectangular matrices on the iterate-on-X split these tests compare."""
+    monkeypatch.setattr(muon, "_GRAM_MIN_ASPECT", float("inf"))
+
+
+@pytest.fixture
+def gram_calls(monkeypatch) -> list[tuple[int, ...]]:
+    """Shapes that took Gram Newton-Schulz, in call order."""
+    calls: list[tuple[int, ...]] = []
+    gram = muon._gram_newtonschulz
+
+    def counting(x, *args, **kwargs):
+        calls.append(tuple(x.shape))
+        return gram(x, *args, **kwargs)
+
+    monkeypatch.setattr(muon, "_gram_newtonschulz", counting)
+    return calls
+
+
+def _newtonschulz_float64(grad: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """The iteration both paths compute, in float64."""
+    a, b, c = COEFFICIENTS
+    x = grad.double()
+    if x.size(0) > x.size(1):
+        x = x.T
+    x = x / x.norm().clamp(min=1e-7)
+    for _ in range(steps):
+        gram = x @ x.T
+        x = a * x + (b * gram + c * gram @ gram) @ x
+    return x.T if grad.size(0) > grad.size(1) else x
+
+
+def _relative_error(y: torch.Tensor, ref: torch.Tensor) -> float:
+    return ((y.double() - ref).norm() / ref.norm()).item()
+
+
+@pytest.fixture
 def fallbacks(monkeypatch) -> list[tuple[int, ...]]:
     """Shapes that fell back to upstream, in call order.
 
@@ -53,7 +90,7 @@ def fallbacks(monkeypatch) -> list[tuple[int, ...]]:
 
 @requires_cuda
 @pytest.mark.parametrize("shape", [(4096, 8192), (8192, 4096), (4096, 4096)])
-def test_split_matches_the_reference_on_cuda(shape, fallbacks):
+def test_split_matches_the_reference_on_cuda(shape, fallbacks, no_gram):
     rows, cols = shape
     grad = _grad(rows, cols, device="cuda")
 
@@ -66,7 +103,7 @@ def test_split_matches_the_reference_on_cuda(shape, fallbacks):
 
 
 @pytest.mark.parametrize("shape", [(256, 512), (512, 256)])
-def test_split_matches_the_reference_on_cpu(shape, monkeypatch, fallbacks):
+def test_split_matches_the_reference_on_cpu(shape, monkeypatch, fallbacks, no_gram):
     # CPU mirrors with the block-copy loop rather than the Triton kernel. 256 is
     # the smallest tile-aligned size; the real threshold is a CUDA crossover.
     monkeypatch.setattr(muon, "_MIN_SYMMETRIC_ROWS", 256)
@@ -197,7 +234,7 @@ def test_step_matches_torch_muon(adjust_lr_fn, fallbacks):
 
 @requires_cuda
 @pytest.mark.parametrize("shape", [(4096, 8192), (8192, 4096)])
-def test_step_matches_torch_muon_on_the_symmetric_path(shape, fallbacks):
+def test_step_matches_torch_muon_on_the_symmetric_path(shape, fallbacks, no_gram):
     torch.manual_seed(0)
     rows, cols = shape
     weight = torch.randn(rows, cols, device="cuda") * 0.02
@@ -225,3 +262,42 @@ def test_step_matches_torch_muon_on_the_symmetric_path(shape, fallbacks):
         rtol=0,
     )
     torch.testing.assert_close(ours, ref, atol=SPLIT_ATOL, rtol=SPLIT_RTOL)
+
+
+GRAM_DEVICES = ["cpu", pytest.param("cuda", marks=requires_cuda)]
+
+
+@pytest.mark.parametrize("device", GRAM_DEVICES)
+@pytest.mark.parametrize("shape", [(256, 768), (768, 256)])
+def test_gram_is_as_accurate_as_the_reference(device, shape, monkeypatch, gram_calls):
+    """Gram Newton-Schulz rounds differently from iterating on X; in float16 it
+    is at least as close to the float64 iteration as the bf16 reference."""
+    rows, cols = shape
+    if device == "cpu":
+        monkeypatch.setattr(muon, "_MIN_SYMMETRIC_ROWS", 256)
+    else:
+        rows, cols = 16 * rows, 16 * cols
+    grad = _grad(rows, cols, device=device)
+
+    ours = zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
+    ref = _zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
+    exact = _newtonschulz_float64(grad)
+
+    assert gram_calls == [(min(rows, cols), max(rows, cols))]
+    assert ours.shape == ref.shape
+    assert _relative_error(ours, exact) <= _relative_error(ref, exact)
+
+
+@pytest.mark.parametrize(
+    ("rows", "cols", "ns_steps", "expected"),
+    [
+        (4096, 8192, 5, True),
+        (4096, 12288, 5, True),
+        (4096, 4096, 5, False),  # square: slower in the Gram form
+        (4096, 6144, 5, False),  # 3:2
+        (2048, 8192, 5, False),  # short side below the symmetric crossover
+        (4096, 12288, 6, False),  # one restart is only tuned for up to 5 steps
+    ],
+)
+def test_gram_takes_wide_matrices_only(rows, cols, ns_steps, expected):
+    assert muon._use_gram(rows, cols, ns_steps) is expected
