@@ -101,7 +101,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             config.transformer_layer_config.hidden_size,
             eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
         )
-        self.verifier_norm.weight.requires_grad = False
+        self.verifier_norm.requires_grad_(False)
         self.block_size = config.block_size
 
         # Warn if using DFlash with sample_from_anchor=True (may not be supported)
@@ -551,7 +551,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         inputs, layout = self.prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
         )
-        output = self.backbone(*inputs, aux_outputs=self.aux_outputs, **backbone_kwargs)
+        output = self.backbone(
+            *inputs,
+            aux_outputs=self.aux_outputs,
+            **self._backbone_kwargs(layout, input_ids),
+            **backbone_kwargs,
+        )
         logits = (
             self.lm_head(output.hidden)
             if materialize_logits and not fused_linear
@@ -585,6 +590,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             **(loss_kwargs or {}),
         )
         return None, loss, metrics
+
+    def _backbone_kwargs(
+        self, _layout: BlockLayout, _input_ids: torch.Tensor, /
+    ) -> dict:
+        """Supply any extra backbone inputs that depend on the sampled blocks."""
+        return {}
 
     def apply_training_correction(self, _output: BackboneOutput, /, *_args, **_kwargs):
         """Prepare algorithm-specific outputs for the training loss."""
