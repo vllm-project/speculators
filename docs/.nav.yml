@@ -8,6 +8,7 @@ nav:
           - Hyperparameter Selection:
                 - user_guide/hyperparameter_selection/index.md
                 - Hidden State Layer ID Selection: user_guide/hyperparameter_selection/hidden_state_layer_id_selection.md
+                - Learning Rate and Batch Size: user_guide/hyperparameter_selection/learning_rate_and_batch_size.md
           - Algorithms:
                 - user_guide/algorithms/index.md
                 - Eagle3: user_guide/algorithms/eagle3.md
