@@ -289,15 +289,17 @@ def test_gram_is_as_accurate_as_the_reference(device, shape, monkeypatch, gram_c
 
 
 @pytest.mark.parametrize(
-    ("rows", "cols", "ns_steps", "expected"),
+    ("rows", "cols", "coefficients", "ns_steps", "expected"),
     [
-        (4096, 8192, 5, True),
-        (4096, 12288, 5, True),
-        (4096, 4096, 5, False),  # square: slower in the Gram form
-        (4096, 6144, 5, False),  # 3:2
-        (2048, 8192, 5, False),  # short side below the symmetric crossover
-        (4096, 12288, 6, False),  # one restart is only tuned for up to 5 steps
+        (4096, 8192, COEFFICIENTS, 5, True),
+        (4096, 12288, COEFFICIENTS, 5, True),
+        (4096, 4096, COEFFICIENTS, 5, False),  # square: slower in the Gram form
+        (4096, 6144, COEFFICIENTS, 5, False),  # 3:2
+        (2048, 8192, COEFFICIENTS, 5, False),  # below the symmetric crossover
+        (4096, 12288, COEFFICIENTS, 6, False),  # one restart is tuned for <= 5
+        # float16's range is only established for the default coefficients.
+        (4096, 12288, (4.0, -6.0, 3.0), 5, False),
     ],
 )
-def test_gram_takes_wide_matrices_only(rows, cols, ns_steps, expected):
-    assert muon._use_gram(rows, cols, ns_steps) is expected
+def test_gram_takes_wide_matrices_only(rows, cols, coefficients, ns_steps, expected):
+    assert muon._use_gram(rows, cols, coefficients, ns_steps) is expected

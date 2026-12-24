@@ -16,6 +16,9 @@ import torch
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.optim._muon import (
+    DEFAULT_A,
+    DEFAULT_B,
+    DEFAULT_C,
     _adjust_lr,
     _to_scalar,
     _zeropower_via_newtonschulz,
@@ -54,6 +57,9 @@ _GRAM_MIN_ASPECT = 2
 # this step, so rounding errors in the Gram iterates do not compound.
 _GRAM_RESTART_STEP = 2
 _GRAM_MAX_NS_STEPS = 5
+# float16's range is only established for torch's default coefficients, under
+# which |Q| stays near 40; other coefficients keep the bf16 path.
+_GRAM_COEFFICIENTS = (DEFAULT_A, DEFAULT_B, DEFAULT_C)
 
 # Input validation mirroring ``torch.optim._muon._zeropower_via_newtonschulz``.
 _MATRIX_NDIM = 2
@@ -131,13 +137,7 @@ def _symmetric_gram(
 
 
 def _symmetric_product(
-    a: Tensor,
-    b: Tensor,
-    out: Tensor,
-    blocks: int,
-    *,
-    bias: Tensor | None = None,
-    beta: float = 0.0,
+    a: Tensor, b: Tensor, out: Tensor, blocks: int, *, bias: Tensor, beta: float
 ) -> Tensor:
     """``out = beta * bias + a @ b`` where ``a @ b`` and ``bias`` are symmetric.
 
@@ -147,17 +147,13 @@ def _symmetric_product(
     block_rows = a.size(0) // blocks
     for i in range(blocks):
         start, end = i * block_rows, (i + 1) * block_rows
-        upper = out[start:end, start:]
-        if bias is None:
-            torch.mm(a[start:end], b[:, start:], out=upper)
-        else:
-            torch.addmm(
-                bias[start:end, start:],
-                a[start:end],
-                b[:, start:],
-                beta=beta,
-                out=upper,
-            )
+        torch.addmm(
+            bias[start:end, start:],
+            a[start:end],
+            b[:, start:],
+            beta=beta,
+            out=out[start:end, start:],
+        )
     _mirror_lower_blocks(out, block_rows)
     return out
 
@@ -198,9 +194,15 @@ def _gram_newtonschulz(
     return q @ x
 
 
-def _use_gram(rows: int, cols: int, ns_steps: int) -> bool:
+def _use_gram(
+    rows: int,
+    cols: int,
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+) -> bool:
     return (
         cols >= _GRAM_MIN_ASPECT * rows
+        and tuple(ns_coefficients) == _GRAM_COEFFICIENTS
         and ns_steps <= _GRAM_MAX_NS_STEPS
         and _use_symmetric(rows)
     )
@@ -240,7 +242,7 @@ def zeropower_via_newtonschulz(
         ortho_grad = ortho_grad.T
     ortho_grad.div_(ortho_grad.norm().clamp(min=eps))
     rows, cols = ortho_grad.shape
-    if _use_gram(rows, cols, ns_steps):
+    if _use_gram(rows, cols, ns_coefficients, ns_steps):
         # Normalized in bf16 above, so float16's range holds R (|entries| <= 1)
         # and Q (|entries| ~ 40), and its mantissa makes it more accurate.
         ortho_grad = _gram_newtonschulz(
