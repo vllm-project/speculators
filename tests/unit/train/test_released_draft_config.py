@@ -108,6 +108,26 @@ def test_explicit_values_are_normalised(tmp_path):
     assert desc["is_causal"] is False
 
 
+def test_rope_theta_falls_back_to_rope_parameters(tmp_path):
+    payload = _base()
+    payload["rope_parameters"] = {"rope_theta": 1000000.0}
+    _write(tmp_path, payload)
+
+    desc = read_released_draft_config(tmp_path)
+
+    assert desc["rope_theta"] == 1000000.0
+    assert desc["rope_parameters"] == {"rope_theta": 1000000.0}
+
+
+def test_top_level_rope_theta_wins_over_rope_parameters(tmp_path):
+    payload = _base()
+    payload["rope_theta"] = 250000.0
+    payload["rope_parameters"] = {"rope_theta": 1000000.0}
+    _write(tmp_path, payload)
+
+    assert read_released_draft_config(tmp_path)["rope_theta"] == 250000.0
+
+
 def test_missing_config_json_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="has no config.json"):
         read_released_draft_config(tmp_path)

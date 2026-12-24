@@ -70,6 +70,13 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
             "list of auxiliary hidden-state layer ids"
         )
 
+    rope_parameters = merged.get("rope_parameters")
+    rope_theta = merged.get("rope_theta")
+    if rope_theta is None and isinstance(rope_parameters, dict):
+        rope_theta = rope_parameters.get("rope_theta")
+    if rope_theta is None:
+        rope_theta = 10000.0
+
     def int_or_default(key: str, default: int) -> int:
         value = merged.get(key)
         return int(default if value is None else value)
@@ -89,8 +96,8 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
         "rms_norm_eps": merged.get("rms_norm_eps", 1e-5),
         "sliding_window": merged.get("sliding_window", 2048),
         "layer_types": list(merged.get("layer_types") or []),
-        "rope_theta": merged.get("rope_theta", 10000.0),
-        "rope_parameters": merged.get("rope_parameters"),
+        "rope_theta": rope_theta,
+        "rope_parameters": rope_parameters,
         "is_causal": merged.get("is_causal", True),
         # Speculator-level fields (dflash_config / dspark_config / top level).
         "draft_vocab_size": int_or_default(
