@@ -358,3 +358,164 @@ def test_failed_growth_does_not_keep_unregistered_buffer(store, monkeypatch):
     assert torch.equal(
         store.get_sample(manifest, timeout=1.0)["hidden_states"], torch.zeros(16)
     )
+
+
+def test_get_sample_default_timeout_uses_env(store, monkeypatch):
+    manifest = _put_sample(store, "req-env-timeout", {"hidden_states": torch.zeros(2)})
+    monkeypatch.setenv("MOONCAKE_GET_WAIT_S", "7.5")
+    seen: list[float] = []
+    monkeypatch.setattr(
+        store, "_wait_for", lambda _manifest, timeout, _poll: seen.append(timeout)
+    )
+
+    store.get_sample(manifest)
+
+    assert seen == [7.5]
+
+
+def test_put_sample_accepts_chunked_tensor_list(store):
+    hidden_states = torch.arange(12, dtype=torch.int64).reshape(4, 3)
+    token_ids = torch.arange(4, dtype=torch.int64)
+    chunks = [hidden_states[:2], hidden_states[2:]]
+    manifest = _manifest(
+        "req-chunks", {"hidden_states": hidden_states, "token_ids": token_ids}
+    )
+
+    store.put_sample(
+        manifest, {"hidden_states": chunks, "token_ids": [token_ids[:2], token_ids[2:]]}
+    )
+    out = store.get_sample(manifest, timeout=1.0)
+
+    assert torch.equal(out["hidden_states"], hidden_states)
+    assert torch.equal(out["token_ids"], token_ids)
+
+
+def test_put_sample_rejects_empty_chunk_list(store):
+    tensors = {"hidden_states": torch.zeros(4, 2, 8)}
+    manifest = _manifest("req-empty-chunks", tensors)
+
+    with pytest.raises(MooncakeIntegrityError, match="chunk list is empty"):
+        store.put_sample(manifest, {"hidden_states": []})
+
+    assert store._store.is_exist("req-empty-chunks") == 0
+
+
+def test_put_sample_rejects_chunk_dtype_mismatch(store):
+    tensors = {"hidden_states": torch.zeros(4, 2, 8, dtype=torch.bfloat16)}
+    manifest = _manifest("req-chunk-dtype", tensors)
+    chunks = [tensors["hidden_states"][:2], tensors["hidden_states"][2:].float()]
+
+    with pytest.raises(MooncakeIntegrityError, match="chunk 1 dtype .* does not match"):
+        store.put_sample(manifest, {"hidden_states": chunks})
+
+    assert store._store.is_exist("req-chunk-dtype") == 0
+
+
+def test_put_sample_rejects_chunk_byte_mismatch(store):
+    tensors = {"hidden_states": torch.zeros(4, 2, 8)}
+    manifest = _manifest("req-chunk-bytes", tensors)
+    chunks = [tensors["hidden_states"][:2], tensors["hidden_states"][2:3]]
+
+    with pytest.raises(MooncakeIntegrityError, match="bytes, but the manifest"):
+        store.put_sample(manifest, {"hidden_states": chunks})
+
+    assert store._store.is_exist("req-chunk-bytes") == 0
+
+
+def test_pickle_round_trip_clears_process_local_state(store):
+    import pickle
+
+    store._staging[(1, "put")] = torch.zeros(16, dtype=torch.uint8)
+    assert store.is_setup
+
+    restored = pickle.loads(pickle.dumps(store))
+
+    assert restored._store is None
+    assert restored._staging == {}
+    assert restored.config == store.config
+    # Original instance is unchanged.
+    assert store.is_setup
+    assert store._staging
+
+
+def _fake_setup_module(monkeypatch, setup_fn, instances: list):
+    import sys
+    import types
+
+    class _FakeStore:
+        def setup(self, *args, **kwargs):
+            return setup_fn(len(instances))
+
+    def _make_store():
+        store = _FakeStore()
+        instances.append(store)
+        return store
+
+    fake_module = types.ModuleType("mooncake.store")
+    fake_module.MooncakeDistributedStore = _make_store
+    monkeypatch.setitem(sys.modules, "mooncake", types.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", fake_module)
+    monkeypatch.setattr(mooncake_store, "ensure_accelerator_context", lambda: None)
+    monkeypatch.setenv("MOONCAKE_SETUP_RETRIES", "3")
+    sleeps: list[float] = []
+    monkeypatch.setattr(mooncake_store.time, "sleep", sleeps.append)
+    return sleeps
+
+
+def test_setup_retries_then_succeeds(monkeypatch):
+    instances: list = []
+    sleeps = _fake_setup_module(
+        monkeypatch, lambda attempt: -1 if attempt < 3 else 0, instances
+    )
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+
+    assert store.setup() is store
+    assert store.is_setup
+    assert len(instances) == 3  # fresh instance on every attempt
+    assert sleeps == [5.0, 10.0]
+
+
+def test_setup_retries_on_memory_error(monkeypatch):
+    def _setup(attempt):
+        if attempt == 1:
+            raise MemoryError("oom")
+        return 0
+
+    instances: list = []
+    sleeps = _fake_setup_module(monkeypatch, _setup, instances)
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+    store.setup()
+
+    assert store.is_setup
+    assert len(instances) == 2
+    assert sleeps == [5.0]
+
+
+def test_setup_exhausts_retries(monkeypatch):
+    instances: list = []
+    sleeps = _fake_setup_module(monkeypatch, lambda _attempt: -2, instances)
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+
+    with pytest.raises(RuntimeError, match="status=-2"):
+        store.setup()
+
+    assert not store.is_setup
+    assert len(instances) == 3
+    assert sleeps == [5.0, 10.0]
+
+
+def test_setup_positive_status_raises_after_retries(monkeypatch):
+    instances: list = []
+    sleeps = _fake_setup_module(monkeypatch, lambda _attempt: 1, instances)
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+
+    with pytest.raises(RuntimeError, match="status=1"):
+        store.setup()
+
+    assert not store.is_setup
+    assert len(instances) == 3
+    assert sleeps == [5.0, 10.0]
