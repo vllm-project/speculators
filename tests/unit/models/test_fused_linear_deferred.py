@@ -33,6 +33,8 @@ NAME_SETS = [
     ("ce", "tv"),
     ("lk_hybrid",),
     ("nla",),
+    ("renyi_half",),
+    ("dpal_nla",),
 ]
 IDS = ["+".join(n) for n in NAME_SETS]
 
@@ -109,9 +111,9 @@ def test_no_grad_computes_losses_only(monkeypatch):
 def _kernel_reference(z, t, names):
     """Losses and per-term unit-weight gradients from the existing kernels."""
     rows, vocab = z.shape
-    losses = torch.zeros(5, rows, device=z.device)
+    losses = torch.zeros(fused.N_TERMS, rows, device=z.device)
     argmax = torch.empty(2, rows, device=z.device, dtype=torch.int64)
-    stats = torch.empty(8, rows, device=z.device)
+    stats = torch.empty(fused.N_STATS, rows, device=z.device)
     fused.loss_forward_kernel[(rows,)](
         z,
         t,
@@ -127,7 +129,7 @@ def _kernel_reference(z, t, names):
     )
     grads = {}
     for name in names:
-        go = torch.zeros(5, rows, device=z.device)
+        go = torch.zeros(fused.N_TERMS, rows, device=z.device)
         go[fused.TERM_SLOTS[name]] = 1.0
         grad = torch.empty_like(z)
         fused.loss_backward_kernel[(rows,)](
@@ -157,6 +159,7 @@ def _kernel_reference(z, t, names):
         ("kl_div", "tv"),
         ("rkl", "jsd"),
         ("kl_div", "rkl", "jsd", "ce", "tv"),
+        ("renyi_half", "kl_div"),
     ],
     ids="+".join,
 )
@@ -167,7 +170,7 @@ def test_loss_grad_kernel_matches_existing_kernels(dtype, vocab, names):
     t = (torch.randn(rows, vocab, device=DEVICE) * 3).to(dtype)
     ties = torch.randint(-3, 4, (rows, vocab), device=DEVICE).to(dtype)
     for logits, targets in ((z, t), (ties, ties.flip(0))):
-        losses = torch.zeros(5, rows, device=DEVICE)
+        losses = torch.zeros(fused.N_TERMS, rows, device=DEVICE)
         argmax = torch.empty(2, rows, device=DEVICE, dtype=torch.int64)
         dz = torch.empty(len(names), rows, vocab, device=DEVICE, dtype=dtype)
         slot = {n: i for i, n in enumerate(names)}
@@ -188,6 +191,7 @@ def test_loss_grad_kernel_matches_existing_kernels(dtype, vocab, names):
             DZ_JSD=slot.get("jsd", 0),
             DZ_CE=slot.get("ce", 0),
             DZ_TV=slot.get("tv", 0),
+            DZ_RENYI=slot.get("renyi_half", 0),
             DELTA=False,
         )
         assert torch.equal(argmax[0], logits.argmax(-1))
@@ -237,13 +241,13 @@ def test_deferred_matches_recompute_gpu(dtype, names, recompute_targets):
 
 
 @requires_accelerator
-def test_minus_inf_leading_a_lane_stays_finite():
+@pytest.mark.parametrize("names", [("tv", "ce"), ("renyi_half",)], ids="+".join)
+def test_minus_inf_leading_a_lane_stays_finite(names):
     """A lane whose first value is -inf (here vocab index 0) must not turn the
     row's sum-exp into NaN; deferred mode matches recompute."""
     h, w, vh, tw = _inputs(16, 32, 24, 1000, torch.float32, DEVICE, seed=17)
     targets = vh @ tw.T
     targets[:, 0] = float("-inf")
-    names = ("tv", "ce")
     (out, grad), (ref, ref_grad) = _both_modes(h, w, targets, names, chunk_rows=8)
     for name in names:
         assert torch.isfinite(out.losses[name]).all(), name

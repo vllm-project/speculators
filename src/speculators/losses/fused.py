@@ -8,8 +8,8 @@ scalars and writes one gradient, the per-row ``grad_output``-weighted sum of
 each term's closed form. No ``[T, V]`` intermediate is materialized or saved
 -- the memory win over the eager losses -- and a multi-term loss allocates one
 ``grad_in`` instead of one per term. ``TERMS`` is a bitmask of primitive terms
-baked in at Triton specialization time; ``nla`` and ``lk_hybrid`` are
-``[1, T]`` torch compositions of the primitives.
+baked in at Triton specialization time; ``nla``, ``dpal_nla`` and ``lk_hybrid``
+are ``[1, T]`` torch compositions of the primitives.
 
 Per-row gradients (dp = softmax(logits), draft; tp = softmax(targets),
 treated as constant), L the row loss:
@@ -19,6 +19,7 @@ treated as constant), L the row loss:
     jsd     0.5 * dp * (log(dp / mix) - KL(dp || mix)),  mix = (dp + tp) / 2
     ce      dp - onehot(argmax tp)
     tv      -dp * (1[dp <= tp] - s_s),  s_s = sum of dp where dp <= tp
+    renyi_half  dp - sqrt(dp * tp) / sum(sqrt(dp * tp))
 
 Derived from SpecForge specforge/core/loss.py (Apache-2.0, Unsloth/Liger
 lineage); TV gradient sign convention matches Liger ops/tvd.py.
@@ -84,7 +85,14 @@ _LOG2 = tl.constexpr(0.6931471805599453)
 # boundary as a plain int bitmask (bit = 1 << slot) -- Dynamo cannot represent
 # a constexpr object as an autograd.Function argument and would graph-break;
 # the ``TERMS: tl.constexpr`` parameter re-wraps it in the kernel.
-TERM_SLOTS = {"kl_div": 0, "rkl": 1, "jsd": 2, "ce": 3, "tv": 4}
+TERM_SLOTS = {
+    "kl_div": 0,
+    "rkl": 1,
+    "jsd": 2,
+    "ce": 3,
+    "tv": 4,
+    "renyi_half": 5,
+}
 N_TERMS = len(TERM_SLOTS)
 TERM_BITS = {name: 1 << slot for name, slot in TERM_SLOTS.items()}
 _KL = tl.constexpr(TERM_BITS["kl_div"])
@@ -92,15 +100,17 @@ _RKL = tl.constexpr(TERM_BITS["rkl"])
 _JSD = tl.constexpr(TERM_BITS["jsd"])
 _CE = tl.constexpr(TERM_BITS["ce"])
 _TV = tl.constexpr(TERM_BITS["tv"])
+_RENYI = tl.constexpr(TERM_BITS["renyi_half"])
 # Terms that need the target softmax; CE needs only the target argmax.
-DIST_MASK = TERM_BITS["kl_div"] | TERM_BITS["rkl"] | TERM_BITS["jsd"] | TERM_BITS["tv"]
+DIST_MASK = sum(TERM_BITS.values()) & ~TERM_BITS["ce"]
 _DIST = tl.constexpr(DIST_MASK)
 
 # stats [N_STATS, n_rows], fp32: [0]/[1] draft row max / sum-exp, [2]/[3]
 # the same for targets (distribution terms only), [4] rkl row loss L, [5] jsd
 # KL(dp || mix), [6] ce target argmax as float32 (exact: vocab < 2**24),
-# [7] tv s_s. Rows of terms not in TERMS are left unwritten.
-N_STATS = 8
+# [7] tv s_s, [8] renyi_half log sum(sqrt(dp * tp)). Rows of terms not in
+# TERMS are left unwritten.
+N_STATS = 9
 
 
 # Named losses and the primitive terms each is composed from.
@@ -111,7 +121,9 @@ LOSS_TERMS: dict[str, tuple[str, ...]] = {
     "ce": ("ce",),
     "tv": ("tv",),
     "nla": ("tv",),
+    "dpal_nla": ("tv",),
     "lk_hybrid": ("kl_div", "tv"),
+    "renyi_half": ("renyi_half",),
 }
 
 
@@ -285,12 +297,15 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
         kl = s_kl / z_t + lse_d - lse_t
         rkl = s_rkl / z_d + lse_t - lse_d
 
-        # Pass 2: JSD and TV need both finished log-sum-exps per element.
+        # Pass 2: these terms need both finished log-sum-exps per element. Renyi
+        # is an online log-sum-exp itself, so it cannot underflow.
         jsd_draft = 0.0
         jsd_target = 0.0
         tv_overlap = 0.0
         tv_s = 0.0
-        if TERMS & (_JSD | _TV):
+        m_bc = float("-inf")
+        z_bc = 0.0
+        if TERMS & (_JSD | _TV | _RENYI):
             for i in range(0, n_cols, BLOCK_SIZE):
                 offsets = i + tl.arange(0, BLOCK_SIZE)
                 mask = offsets < n_cols
@@ -311,6 +326,11 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
                 if TERMS & _TV:
                     tv_overlap += tl.sum(tl.where(mask, tl.minimum(dp, tp), 0.0))
                     tv_s += tl.sum(tl.where(mask & (dp <= tp), dp, 0.0))
+                if TERMS & _RENYI:
+                    lbc = tl.where(mask, 0.5 * (ldp + ltp), float("-inf"))
+                    m_new = tl.maximum(m_bc, tl.max(lbc))
+                    z_bc = z_bc * tl.exp(m_bc - m_new) + tl.sum(tl.exp(lbc - m_new))
+                    m_bc = m_new
 
         if TERMS & _KL:
             tl.store(loss_ptr + 0 * loss_row + pid, kl)
@@ -323,6 +343,10 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr TERMS branches
         if TERMS & _TV:
             tl.store(loss_ptr + 4 * loss_row + pid, 1.0 - tv_overlap)
             tl.store(stats_ptr + 7 * stats_row + pid, tv_s)
+        if TERMS & _RENYI:
+            log_bc = m_bc + tl.log(z_bc)
+            tl.store(loss_ptr + 5 * loss_row + pid, -2.0 * log_bc)
+            tl.store(stats_ptr + 8 * stats_row + pid, log_bc)
 
 
 @_autotune_tile
@@ -351,6 +375,7 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
     go_jsd = 0.0
     go_ce = 0.0
     go_tv = 0.0
+    go_renyi = 0.0
     if TERMS & _KL:
         go_kl = tl.load(grad_out_ptr + 0 * grad_out_row + pid).cast(tl.float32)
     if TERMS & _RKL:
@@ -361,9 +386,11 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
         go_ce = tl.load(grad_out_ptr + 3 * grad_out_row + pid).cast(tl.float32)
     if TERMS & _TV:
         go_tv = tl.load(grad_out_ptr + 4 * grad_out_row + pid).cast(tl.float32)
+    if TERMS & _RENYI:
+        go_renyi = tl.load(grad_out_ptr + 5 * grad_out_row + pid).cast(tl.float32)
 
     go_any = tl.abs(go_kl) + tl.abs(go_rkl) + tl.abs(go_jsd) + tl.abs(go_ce)
-    go_any += tl.abs(go_tv)
+    go_any += tl.abs(go_tv) + tl.abs(go_renyi)
     if go_any == 0.0:
         for i in range(0, n_cols, BLOCK_SIZE):
             offsets = i + tl.arange(0, BLOCK_SIZE)
@@ -389,6 +416,8 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
         target_idx = tl.load(stats_ptr + 6 * stats_row + pid).to(tl.int32)
     if TERMS & _TV:
         tv_s = tl.load(stats_ptr + 7 * stats_row + pid)
+    if TERMS & _RENYI:
+        log_bc = tl.load(stats_ptr + 8 * stats_row + pid)
 
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
@@ -414,6 +443,8 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
                 grad += go_jsd * (0.5 * dp * (ldp - _log_mix(ldp, ltp) - jsd_kl_mix))
             if TERMS & _TV:
                 grad += go_tv * (-dp * ((dp <= tp).to(tl.float32) - tv_s))
+            if TERMS & _RENYI:
+                grad += go_renyi * (dp - tl.exp(0.5 * (ldp + ltp) - log_bc))
         tl.store(grad_in_ptr + offsets, grad, mask=mask)
 
 
@@ -479,6 +510,7 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
     DZ_JSD: tl.constexpr,
     DZ_CE: tl.constexpr,
     DZ_TV: tl.constexpr,
+    DZ_RENYI: tl.constexpr,
     DELTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -491,7 +523,7 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
     ``grad_output`` in backward. Pass 1 streams both rows once for the
     softmax statistics and both argmaxes; pass 2 computes every term and
     writes the gradients that need only the statistics (KL, CE); a third
-    pass writes those that need a finished row total (RKL, JSD, TV).
+    pass writes those that need a finished row total (all others).
     Accumulators are per lane and reduced once per row.
     ``DELTA`` as in ``loss_forward_kernel``.
     """
@@ -547,6 +579,9 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
     jsd_t = tl.zeros([BLOCK_SIZE], tl.float32)
     tv_min = tl.zeros([BLOCK_SIZE], tl.float32)
     tv_s = tl.zeros([BLOCK_SIZE], tl.float32)
+    # Online log-sum-exp of sqrt(dp * tp).
+    m_bc = tl.full([BLOCK_SIZE], neg, tl.float32)
+    s_bc = tl.zeros([BLOCK_SIZE], tl.float32)
     if (TERMS & _DIST) | (GRAD_TERMS & _CE):
         for i in range(0, n_cols, BLOCK_SIZE):
             offsets = i + lanes
@@ -577,6 +612,9 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
                 if TERMS & _TV:
                     tv_min += tl.where(mask, tl.minimum(dp, tp), 0.0)
                     tv_s += tl.where(mask & (dp <= tp), dp, 0.0)
+                if TERMS & _RENYI:
+                    lbc = tl.where(mask, 0.5 * (ldp + ltp), neg)
+                    m_bc, s_bc = _lane_online_update(m_bc, s_bc, lbc, mask)
                 if GRAD_TERMS & _KL:
                     tl.store(
                         dz_ptr + DZ_KL * dz_term_stride + offsets, dp - tp, mask=mask
@@ -593,9 +631,13 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
         tl.store(loss_ptr + 2 * loss_row + pid, 0.5 * (jsd_kl_mix + tl.sum(jsd_t)))
     if TERMS & _TV:
         tl.store(loss_ptr + 4 * loss_row + pid, 1.0 - tl.sum(tv_min))
+    log_bc = 0.0
+    if TERMS & _RENYI:
+        log_bc = _lane_lse(m_bc, s_bc)
+        tl.store(loss_ptr + 5 * loss_row + pid, -2.0 * log_bc)
 
     # Pass 3: gradients that need a finished row total.
-    if GRAD_TERMS & (_RKL | _JSD | _TV):
+    if GRAD_TERMS & (_RKL | _JSD | _TV | _RENYI):
         for i in range(0, n_cols, BLOCK_SIZE):
             offsets = i + lanes
             mask = offsets < n_cols
@@ -616,6 +658,9 @@ def loss_grad_kernel(  # noqa: C901 -- constexpr TERMS branches
             if GRAD_TERMS & _TV:
                 grad = -dp * ((dp <= tp).to(tl.float32) - tv_ss)
                 tl.store(dz_ptr + DZ_TV * dz_term_stride + offsets, grad, mask=mask)
+            if GRAD_TERMS & _RENYI:
+                grad = dp - tl.exp(0.5 * (ldp + ltp) - log_bc)
+                tl.store(dz_ptr + DZ_RENYI * dz_term_stride + offsets, grad, mask=mask)
 
 
 class _FusedLoss(torch.autograd.Function):
@@ -688,6 +733,8 @@ class _FusedLoss(torch.autograd.Function):
 
 
 _NLA_EPS = 1e-5
+# Above the 6e-8 resolution of alpha = 1 - TV in fp32, below 1 / vocab_size.
+_DPAL_NLA_EPS = 1e-7
 
 
 def terms_mask(terms: Sequence[str]) -> int:
@@ -717,6 +764,8 @@ def compose_loss(
     if name == "nla":
         # negative log acceptance, -log(alpha) with alpha = 1 - TV
         return -torch.log((1.0 - terms["tv"]).clamp_min(_NLA_EPS))
+    if name == "dpal_nla":
+        return -torch.log((1.0 - terms["tv"]).clamp_min(_DPAL_NLA_EPS))
     if name == "lk_hybrid":
         kl, tv = terms["kl_div"], terms["tv"]
         weight = torch.exp(-eta * (1.0 - tv).detach())
@@ -807,6 +856,16 @@ def fused_tv_loss(logits, targets):
 def fused_nla_loss(logits, targets):
     """Per-position negative-log-acceptance ``[1, T] = -log(alpha)``; composes on TV."""
     return compose_loss("nla", fused_terms(logits, targets, ("tv",)))
+
+
+def fused_dpal_nla_loss(logits, targets):
+    """Per-position D-PAL LA loss ``[1, T]``; fused twin of ``dpal_nla_loss``."""
+    return compose_loss("dpal_nla", fused_terms(logits, targets, ("tv",)))
+
+
+def fused_renyi_half_loss(logits, targets):
+    """Per-position Renyi-1/2 divergence ``[1, T]``; twin of ``renyi_half_loss``."""
+    return fused_terms(logits, targets, ("renyi_half",))["renyi_half"]
 
 
 def fused_lk_hybrid_loss(logits, targets, eta: float = 3.0):

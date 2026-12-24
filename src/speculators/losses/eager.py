@@ -6,6 +6,7 @@ import math
 import torch
 
 _NLA_EPS = 1e-5
+_DPAL_NLA_EPS = 1e-7
 
 
 def kl_div_loss(
@@ -169,6 +170,51 @@ def neg_log_acceptance_loss(
     elementwise_loss = -torch.log(overlap.clamp_min(_NLA_EPS))
 
     return elementwise_loss  # noqa: RET504
+
+
+def dpal_nla_loss(
+    logits: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
+    targets: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
+):
+    """Compute the per-position LA loss of D-PAL (arXiv 2610.28355), ``-log(alpha)``.
+
+    ``neg_log_acceptance_loss`` with a lower floor on ``alpha``: 1e-7 instead of
+    1e-5. Positions below the floor get no gradient, and an untrained draft over a
+    large vocabulary can start below 1e-5 (``alpha ~ 1 / vocab_size``).
+
+    Args:
+        logits: Draft model logits (softmax applied internally to form q).
+        targets: Target model logits (softmax applied internally to form p).
+
+    Returns:
+        Per-position negative log-acceptance with shape [1, seq_len].
+    """
+    draft_p = torch.nn.functional.softmax(logits, dim=-1, dtype=torch.float32)
+    target_p = torch.nn.functional.softmax(targets, dim=-1, dtype=torch.float32)
+    overlap = torch.minimum(draft_p, target_p).sum(dim=-1)  # alpha, shape: [1, seq_len]
+    return -torch.log(overlap.clamp_min(_DPAL_NLA_EPS))
+
+
+def renyi_half_loss(
+    logits: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
+    targets: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
+):
+    """Compute the per-position Renyi divergence of order 1/2.
+
+    ``D(p || q) = -2 * log(sum_v sqrt(p_v * q_v))``, the default local loss of
+    D-PAL (arXiv 2610.28355, Eq. 8). It bounds the acceptance rate from both
+    sides, and unlike TV its gradient vanishes at ``q = p``.
+
+    Args:
+        logits: Draft model logits (log-softmax applied internally).
+        targets: Target model logits (log-softmax applied internally).
+
+    Returns:
+        Per-position Renyi-1/2 divergence with shape [1, seq_len].
+    """
+    draft_logq = torch.nn.functional.log_softmax(logits, dim=-1, dtype=torch.float32)
+    target_logp = torch.nn.functional.log_softmax(targets, dim=-1, dtype=torch.float32)
+    return -2.0 * torch.logsumexp(0.5 * (draft_logq + target_logp), dim=-1)
 
 
 def lk_hybrid_loss(
