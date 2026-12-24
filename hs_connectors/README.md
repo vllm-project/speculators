@@ -12,7 +12,9 @@ The filesystem backend enables the transfer of hidden states between vLLM and Sp
 
 Set `HS_READONLY_VIEWS=1` to load safetensors samples as read-only `mmap`
 views instead of copying every tensor into the worker heap. The data path must
-not mutate loaded tensors in place while this is enabled.
+not mutate loaded tensors in place while this is enabled. The flag is consumed
+by the read-only views loader; wiring it into the filesystem transfer path
+lands separately in #1510.
 
 ### Mooncake
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gc
+import json
 import os
+import struct
 from pathlib import Path
 
 import torch
@@ -61,6 +63,55 @@ def test_views_return_none_for_corrupt_file(monkeypatch, tmp_path):
     path.write_bytes(b"\xff" * 16 + b"\x00" * 64)
 
     assert readonly_views.load_file_views(path) is None
+
+
+def _write_raw_safetensors(path: Path, header: dict, data: bytes = b"") -> None:
+    header_bytes = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + data)
+
+
+def test_views_return_none_for_unsupported_dtype(monkeypatch, tmp_path):
+    monkeypatch.setenv("HS_READONLY_VIEWS", "1")
+    path = tmp_path / "unsupported.safetensors"
+    _write_raw_safetensors(
+        path,
+        {"x": {"dtype": "U16", "shape": [1], "data_offsets": [0, 2]}},
+        b"\x00" * 2,
+    )
+
+    assert readonly_views.load_file_views(path) is None
+
+
+def test_views_return_none_for_out_of_bounds_offsets(monkeypatch, tmp_path):
+    monkeypatch.setenv("HS_READONLY_VIEWS", "1")
+    path = tmp_path / "truncated.safetensors"
+    _write_raw_safetensors(
+        path,
+        {"x": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}},
+        b"\x00" * 4,
+    )
+
+    assert readonly_views.load_file_views(path) is None
+
+
+def test_failed_load_does_not_schedule_page_cache_drop(monkeypatch, tmp_path):
+    monkeypatch.setenv("HS_READONLY_VIEWS", "1")
+    calls = []
+    monkeypatch.setattr(
+        readonly_views,
+        "drop_page_cache",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or True,
+    )
+    path = tmp_path / "unsupported.safetensors"
+    _write_raw_safetensors(
+        path,
+        {"x": {"dtype": "U16", "shape": [1], "data_offsets": [0, 2]}},
+        b"\x00" * 2,
+    )
+
+    assert readonly_views.load_file_views(path) is None
+    gc.collect()
+    assert calls == []
 
 
 def test_views_release_mapping(monkeypatch, tmp_path):

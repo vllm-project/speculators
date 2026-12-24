@@ -111,10 +111,6 @@ def load_file_views(  # noqa: C901, PLR0911
             mm.close()
             return None
 
-        holder = _MMapHolder()
-        holder.mm = mm
-        weakref.finalize(holder, drop_page_cache, str(p))
-
         mv = memoryview(mm)
         out: dict[str, torch.Tensor] = {}
         for name, meta in header.items():
@@ -122,13 +118,22 @@ def load_file_views(  # noqa: C901, PLR0911
                 continue  # e.g. __metadata__
             np_dt, t_dt = _DTYPES.get(meta.get("dtype", ""))
             if np_dt is None:
-                mm.close()
                 return None  # exotic dtype -> caller falls back to load_file
-            begin, end = meta["data_offsets"]
+            try:
+                begin, end = meta["data_offsets"]
+            except (TypeError, ValueError):
+                return None
+            if (
+                not isinstance(begin, int)
+                or not isinstance(end, int)
+                or begin < 0
+                or end < begin
+                or data_start + end > len(mm)
+            ):
+                return None
             nbytes = end - begin
             itemsize = np_dt.itemsize
             if nbytes % itemsize:
-                mm.close()
                 return None
             count = nbytes // itemsize
             arr = np.frombuffer(mv, dtype=np_dt, count=count, offset=data_start + begin)
@@ -139,8 +144,15 @@ def load_file_views(  # noqa: C901, PLR0911
                 t = t.view(t_dt)
             shape = meta.get("shape") or []
             t = t.reshape(shape)
-            t._hs_holder = holder  # type: ignore[attr-defined]  # noqa: SLF001
             out[str(name)] = t
+
+        # Only register the finalizer after every tensor parsed successfully;
+        # failed loads fall back to load_file and must not drop its page cache.
+        holder = _MMapHolder()
+        holder.mm = mm
+        weakref.finalize(holder, drop_page_cache, str(p))
+        for tensor in out.values():
+            tensor._hs_holder = holder  # type: ignore[attr-defined]  # noqa: SLF001
         return out
     except Exception:  # noqa: BLE001 - loader failure must fall back to safetensors
         if os.environ.get("HS_VIEWS_DEBUG") == "1":
