@@ -4,7 +4,7 @@ from functools import partial
 
 import torch
 
-from speculators.losses import dflash_loss_decay, dpace_loss_decay
+from speculators.losses import dflash_loss_decay, dpace_loss_decay, dpal_loss_decay
 
 
 def get_base_indices_for_anchored_blocks(
@@ -88,6 +88,7 @@ def block_positions_and_loss_decay(
     per_position_loss_weight: str,
     dpace_alpha: float,
     sample_from_anchor: bool,
+    dpal_alpha: float = 0.3,
 ):
     """Build slot indices and the configured loss-decay function."""
     pos_idx = (
@@ -99,6 +100,13 @@ def block_positions_and_loss_decay(
             loss_mask=loss_mask,
             block_size=block_size,
             dpace_alpha=dpace_alpha,
+        )
+    elif per_position_loss_weight == "dpal":
+        decay_fn = partial(
+            dpal_loss_decay,
+            loss_mask=loss_mask,
+            block_size=block_size,
+            dpal_alpha=dpal_alpha,
         )
     else:
         decay_fn = partial(

@@ -171,6 +171,7 @@ def _forward_deferred_chunk(
         DZ_JSD=slot.get("jsd", 0),
         DZ_CE=slot.get("ce", 0),
         DZ_TV=slot.get("tv", 0),
+        DZ_RENYI=slot.get("renyi_half", 0),
         DELTA=delta,
     )
     for k in range(len(names)):

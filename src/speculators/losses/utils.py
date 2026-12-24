@@ -62,6 +62,38 @@ def exp_loss_decay(pos_idx: torch.Tensor, gamma: float, **_kwargs):
     return gamma**pos_idx
 
 
+def _accepted_length_weights(
+    acceptance: torch.Tensor,  # [1, num_anchors*block_size]
+    loss_mask: torch.Tensor,
+    block_size: int,
+    alpha: float,
+) -> torch.Tensor:
+    """Weight each slot by its contribution to the expected accepted length.
+
+    With ``s = alpha + (1 - alpha) * acceptance``, slot ``t`` of a block gets
+    ``sum_{k >= t} prod_{i <= k} s_i`` over the block's unmasked slots. Masked
+    slots get weight 0 and leave the products unchanged.
+    """
+    # reshape to [num_anchors, block_size] for intra-block products
+    if acceptance.shape[1] % block_size != 0:
+        raise ValueError(
+            f"acceptance.shape[1] ({acceptance.shape[1]}) must be divisible by "
+            f"block_size ({block_size})"
+        )
+    acceptance = acceptance.reshape(-1, block_size)
+    mask = loss_mask.reshape(-1, block_size).to(acceptance.dtype)
+
+    smooth = (1.0 - alpha) * acceptance + alpha
+    smooth = torch.where(mask > 0, smooth, torch.ones_like(smooth))
+    prefix = torch.cumprod(smooth, dim=-1)
+
+    # suffix summation: flip -> cumsum -> flip
+    weight = torch.flip(
+        torch.cumsum(torch.flip(prefix * mask, dims=[-1]), dim=-1), dims=[-1]
+    )
+    return (weight * mask).reshape(1, -1)
+
+
 def dpace_loss_decay(
     pos_idx: torch.Tensor,  # noqa: ARG001
     loss_mask: torch.Tensor,
@@ -84,33 +116,33 @@ def dpace_loss_decay(
     with torch.no_grad():
         # convert CE to per-position confidence
         q = torch.exp(-elementwise_loss).float()
+        return _accepted_length_weights(q, loss_mask, block_size, dpace_alpha)
 
-        # reshape loss to [num_anchors, block_size]
-        # for intra-block cumulative multiplication
-        if q.shape[1] % block_size != 0:
-            raise ValueError(
-                f"q.shape[1] ({q.shape[1]}) must be divisible by "
-                f"block_size ({block_size})"
-            )
-        num_anchors = q.shape[1] // block_size
-        q = q.reshape(num_anchors, block_size)
-        mask = loss_mask.reshape(num_anchors, block_size).to(q.dtype)
 
-        # smoothed confidence for numerical stability
-        smooth = (1.0 - dpace_alpha) * q + dpace_alpha
-        smooth = torch.where(mask > 0, smooth, torch.ones_like(smooth))
+def dpal_loss_decay(
+    pos_idx: torch.Tensor,  # noqa: ARG001
+    loss_mask: torch.Tensor,
+    block_size: int,
+    dpal_alpha: float,
+    metric_terms: dict[str, torch.Tensor],
+    **_kwargs,
+):
+    """Per-position loss weight of D-PAL (arXiv 2610.28355, Eq. 6).
 
-        # prefix cumulative production
-        prefix = torch.cumprod(smooth, dim=-1)
+    D-PACE's weighting rule with the target-draft overlap in place of the
+    draft's confidence in the target token. The overlap does not depend on the
+    loss, so the weights can be paired with any per-position loss.
 
-        # suffix summation: flip -> cumsum -> flip
-        weight = torch.flip(
-            torch.cumsum(torch.flip(prefix * mask, dims=[-1]), dim=-1), dims=[-1]
-        )
-        weight = weight * mask
+    Args:
+        dpal_alpha: overlap smoothing constant (``rho`` in the paper)
+        metric_terms: must hold ``"tv"``; the overlap is ``1 - TV(p, q)``
 
-    # reshape weight
-    return weight.reshape(1, -1)
+    Returns:
+        Detached weight tensor with same shape as pos_idx.
+    """
+    with torch.no_grad():
+        overlap = 1.0 - metric_terms["tv"]
+        return _accepted_length_weights(overlap, loss_mask, block_size, dpal_alpha)
 
 
 def _fused_kernel(name: str):
@@ -151,6 +183,14 @@ def neg_log_acceptance_loss(
     return _fused_kernel("fused_nla_loss")(logits, targets)
 
 
+def dpal_nla_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    return _fused_kernel("fused_dpal_nla_loss")(logits, targets)
+
+
+def renyi_half_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    return _fused_kernel("fused_renyi_half_loss")(logits, targets)
+
+
 def lk_hybrid_loss(
     logits: torch.Tensor, targets: torch.Tensor, eta: float = 3.0
 ) -> torch.Tensor:
@@ -165,6 +205,8 @@ _FUSED_LOSS_FN_MAP: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tenso
     "tv": tv_loss,
     "nla": neg_log_acceptance_loss,
     "lk_hybrid": lk_hybrid_loss,
+    "renyi_half": renyi_half_loss,
+    "dpal_nla": dpal_nla_loss,
 }
 
 
@@ -182,6 +224,8 @@ _EAGER_LOSS_FN_MAP: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tenso
     "tv": eager.tv_loss,
     "nla": eager.neg_log_acceptance_loss,
     "lk_hybrid": eager.lk_hybrid_loss,
+    "renyi_half": eager.renyi_half_loss,
+    "dpal_nla": eager.dpal_nla_loss,
 }
 
 
@@ -332,6 +376,8 @@ def compound_loss(
     ``term_loss_sums`` holds the per-term unweighted loss sums keyed as
     ``"{name}_loss"``. When the config contains a single term it is empty
     (the overall loss already captures it).
+
+    ``decay_fn`` receives the computed ``metric_terms`` as a keyword argument.
     """
     if chunk_rows < 1:
         raise ValueError(f"chunk_rows must be positive, got {chunk_rows}")
@@ -350,7 +396,7 @@ def compound_loss(
         )
     token_count = loss_mask.count_nonzero()
     loss_sum, term_loss_sums = _weighted_sum(
-        loss_config, elementwise, loss_mask, pos_idx, decay_fn
+        loss_config, elementwise, loss_mask, pos_idx, decay_fn, metrics
     )
     return CompoundLossOutput(
         loss_sum,
@@ -410,7 +456,7 @@ def compound_loss_from_hidden(
     elementwise = [out.losses[name] for name in names]
     token_count = loss_mask.count_nonzero()
     loss_sum, term_loss_sums = _weighted_sum(
-        loss_config, elementwise, loss_mask, pos_idx, decay_fn
+        loss_config, elementwise, loss_mask, pos_idx, decay_fn, out.metrics
     )
     return CompoundLossOutput(
         loss_sum,
@@ -422,7 +468,7 @@ def compound_loss_from_hidden(
     )
 
 
-def _weighted_sum(loss_config, elementwise, loss_mask, pos_idx, decay_fn):
+def _weighted_sum(loss_config, elementwise, loss_mask, pos_idx, decay_fn, metric_terms):
     """Combine weighted term sums."""
     loss_sum = torch.zeros((), device=loss_mask.device, dtype=torch.float32)
     term_loss_sums: dict[str, torch.Tensor] = {}
@@ -430,7 +476,9 @@ def _weighted_sum(loss_config, elementwise, loss_mask, pos_idx, decay_fn):
     for (name, (_, weight)), term_elementwise in zip(
         loss_config.items(), elementwise, strict=True
     ):
-        term_sum = _sum_elementwise_loss(term_elementwise, loss_mask, pos_idx, decay_fn)
+        term_sum = _sum_elementwise_loss(
+            term_elementwise, loss_mask, pos_idx, decay_fn, metric_terms
+        )
         if multi:
             term_loss_sums[f"{name}_loss"] = term_sum.detach()
         loss_sum = loss_sum + weight * term_sum
@@ -470,6 +518,7 @@ def _sum_elementwise_loss(
     loss_mask: torch.Tensor,  # shape: [1, seq_len]
     pos_idx: torch.Tensor,  # shape: [1, seq_len]
     decay_fn: Callable[..., torch.Tensor] | None,
+    metric_terms: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Sum the masked, optionally position-weighted token losses."""
     loss_mask = loss_mask.to(elementwise_loss.dtype)
@@ -477,7 +526,9 @@ def _sum_elementwise_loss(
 
     if decay_fn is not None:
         decay_mult = decay_fn(
-            pos_idx.to(elementwise_loss.dtype), elementwise_loss=elementwise_loss
+            pos_idx.to(elementwise_loss.dtype),
+            elementwise_loss=elementwise_loss,
+            metric_terms=metric_terms,
         )
         elementwise_loss = elementwise_loss * decay_mult
 

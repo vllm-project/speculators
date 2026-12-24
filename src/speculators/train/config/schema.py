@@ -336,9 +336,9 @@ class LossArgs(_Group):
     loss_fn: str | None = Field(
         default=None,
         description="Loss function specification. A name (kl_div, rkl, jsd, ce, tv, "
-        'nla, lk_hybrid) or a JSON dict for a weighted combination, e.g. \'{"ce": 0.1, '
-        '"tv": 0.9}\'. (default: "ce" for dflash, \'{"ce": 0.1, "tv": 0.9}\' for '
-        'xpress, "kl_div" otherwise).',
+        "nla, lk_hybrid, renyi_half, dpal_nla) or a JSON dict for a weighted "
+        'combination, e.g. \'{"ce": 0.1, "tv": 0.9}\'. (default: "ce" for dflash, '
+        '\'{"ce": 0.1, "tv": 0.9}\' for xpress, "kl_div" otherwise).',
     )
     ttt_steps: int = Field(
         default=3,
@@ -540,15 +540,22 @@ class DFlashArgs(_Group):
     dflash_decay_gamma: float = Field(
         default=4.0, description="Decay gamma for DFlash-family loss weighting."
     )
-    per_position_loss_weight: Literal["fixed-exp-decay", "dpace"] | None = Field(
-        default=None,
-        description="Per-position loss weight option for D-PACE support "
-        "(default: dpace for dflash, fixed-exp-decay otherwise).",
+    per_position_loss_weight: Literal["fixed-exp-decay", "dpace", "dpal"] | None = (
+        Field(
+            default=None,
+            description="Per-position loss weight (default: dpace for dflash, "
+            "fixed-exp-decay otherwise). dpal is DFlash only.",
+        )
     )
     dpace_alpha: float = Field(
         default=0.5,
         description="Smoothing constant for the D-PACE loss (default: 0.5). Must be in "
         "(0, 1] when --per-position-loss-weight=dpace.",
+    )
+    dpal_alpha: float = Field(
+        default=0.3,
+        description="Smoothing constant for D-PAL weights (default: 0.3). Must be in "
+        "(0, 1] when --per-position-loss-weight=dpal.",
     )
 
 
@@ -948,6 +955,21 @@ class TrainConfig(BaseSettings):
             if not 0.0 < self.dflash.dpace_alpha <= 1.0:
                 raise ValueError(
                     f"--dpace-alpha must be in (0, 1], got {self.dflash.dpace_alpha}"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_dpal(self) -> "TrainConfig":
+        """D-PAL weights assume slots that do not condition on each other (DFlash)."""
+        if self.dflash.per_position_loss_weight == "dpal":
+            if self.speculator_type != "dflash":
+                raise ValueError(
+                    "--per-position-loss-weight=dpal is only supported for "
+                    "--speculator-type dflash"
+                )
+            if not 0.0 < self.dflash.dpal_alpha <= 1.0:
+                raise ValueError(
+                    f"--dpal-alpha must be in (0, 1], got {self.dflash.dpal_alpha}"
                 )
         return self
 
