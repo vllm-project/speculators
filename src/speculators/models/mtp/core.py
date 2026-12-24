@@ -48,14 +48,22 @@ class _TTTCache:
     Returns the frozen prefix (step-0 "context" KV plus earlier draft steps' KV)
     concatenated with this step's KV, and keeps this step's KV so the caller can
     append it for later steps. Stateless across calls, so a gradient-checkpoint
-    recompute of the same step returns identical tensors.
+    recompute of the same step returns identical tensors. Indexer keys used by
+    GLM-MoE-DSA are accumulated through the same prefix mechanism.
     """
 
-    def __init__(self, keys: list[torch.Tensor], values: list[torch.Tensor]) -> None:
+    def __init__(
+        self,
+        keys: list[torch.Tensor],
+        values: list[torch.Tensor],
+        indexer_keys: list[torch.Tensor] | None = None,
+    ) -> None:
         self.prefix_k, self.prefix_v = keys, values
+        self.prefix_indexer = list(indexer_keys or ())
         # set by update(), which the attention layer calls once per forward
         self.new_k: torch.Tensor
         self.new_v: torch.Tensor
+        self.new_indexer_k: torch.Tensor | None = None
 
     def update(
         self,
@@ -72,6 +80,18 @@ class _TTTCache:
             torch.cat([*self.prefix_k, key_states], dim=-2),
             torch.cat([*self.prefix_v, value_states], dim=-2),
         )
+
+    def update_indexer(
+        self,
+        key_states,
+        layer_idx,  # noqa: ARG002
+        cache_kwargs=None,  # noqa: ARG002
+        **kwargs,  # noqa: ARG002
+    ):
+        self.new_indexer_k = key_states
+        if not self.prefix_indexer:
+            return key_states
+        return torch.cat([*self.prefix_indexer, key_states], dim=-2)
 
 
 # Flex block masks are extended by whole blocks per draft step
@@ -387,11 +407,12 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         layer = self.mtp_layers[0]
         kv_k: list[torch.Tensor] = []
         kv_v: list[torch.Tensor] = []
+        kv_indexer: list[torch.Tensor] = []
         anchors: torch.Tensor | None = None
         run_correct: torch.Tensor | None = None
         current_hidden = self.verifier_norm(hidden_states)
         for step in range(effective_steps):
-            cache = _TTTCache(kv_k, kv_v)
+            cache = _TTTCache(kv_k, kv_v, kv_indexer)
             mtp_output = layer(
                 hidden_states=current_hidden,
                 token_embeddings=self.embed_tokens(_shift_left(input_ids, step + 1, 0)),
@@ -402,6 +423,8 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             )
             kv_k = [*kv_k, cache.new_k]
             kv_v = [*kv_v, cache.new_v]
+            if cache.new_indexer_k is not None:
+                kv_indexer = [*kv_indexer, cache.new_indexer_k]
 
             step_targets = _shift_left(input_ids, step + 2, 0)[0]
             step_mask = (
