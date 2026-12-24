@@ -10,7 +10,7 @@ cannot be expressed through ``ModelComponents``:
 * align the MLA ``q_a`` / ``kv_a`` LayerNorm eps with the checkpoint
   ``rms_norm_eps`` (upstream defaults to 1e-6);
 * zero the token embedding at position 0 without touching the vocabulary row;
-* force a cacheless, non-shared-indexer forward.
+* use the MTP prefix cache with a non-shared-indexer forward.
 """
 
 from __future__ import annotations
@@ -33,13 +33,18 @@ from speculators.models.mtp.model_definitions import MTPLayerMixin
 
 __all__ = ["GlmMTPLayer"]
 
-_CUMULATIVE_MASK_SINCE = version.parse("5.26.0")
+_MAX_TRANSFORMERS_VERSION = version.parse("5.26.0")
 
 
 class GlmMTPLayer(MTPLayerMixin, GlmMoeDsaDecoderLayer):
     """Upstream GLM decoder layer plus the MTP input/final projections."""
 
     def __init__(self, config: GlmMoeDsaConfig, layer_idx: int = 0) -> None:
+        if version.parse(transformers.__version__) >= _MAX_TRANSFORMERS_VERSION:
+            raise ValueError(
+                "GLM-MoE-DSA MTP currently requires transformers>=5.14.1,<5.26.0; "
+                "transformers >=5.26 changed the DSA indexer cache/mask contract."
+            )
         attn_impl = getattr(config, "_attn_implementation", None)
         if attn_impl in (None, "simple_flex_attention"):
             raise ValueError(
@@ -90,35 +95,21 @@ class GlmMTPLayer(MTPLayerMixin, GlmMoeDsaDecoderLayer):
         **kwargs: Any,
     ) -> torch.Tensor:
         if attention_mask is None:
-            if version.parse(transformers.__version__) >= _CUMULATIVE_MASK_SINCE:
-                # transformers >= 5.26 consumes right-aligned cumulative
-                # valid-token counts. An unpadded, cache-less MTP batch is [1..S].
-                attention_mask = (
-                    torch.arange(
-                        0,
-                        hidden_states.shape[1] + 1,
-                        device=hidden_states.device,
-                        dtype=torch.long,
-                    )
-                    .unsqueeze(0)
-                    .expand(hidden_states.shape[0], -1)
-                )
-            else:
-                # transformers 5.14-5.25 index ``attention_mask[:, 0, :, :]``
-                # as a 4D additive causal mask.
-                seq_len = hidden_states.shape[1]
-                additive = torch.full(
-                    (seq_len, seq_len),
-                    torch.finfo(hidden_states.dtype).min,
-                    device=hidden_states.device,
-                    dtype=hidden_states.dtype,
-                )
-                additive = torch.triu(additive, diagonal=1)
-                attention_mask = (
-                    additive.unsqueeze(0)
-                    .unsqueeze(0)
-                    .expand(hidden_states.shape[0], 1, -1, -1)
-                )
+            # transformers 5.14-5.25 index ``attention_mask[:, 0, :, :]`` as a
+            # dense 4D additive causal mask.
+            seq_len = hidden_states.shape[1]
+            additive = torch.full(
+                (seq_len, seq_len),
+                torch.finfo(hidden_states.dtype).min,
+                device=hidden_states.device,
+                dtype=hidden_states.dtype,
+            )
+            additive = torch.triu(additive, diagonal=1)
+            attention_mask = (
+                additive.unsqueeze(0)
+                .unsqueeze(0)
+                .expand(hidden_states.shape[0], 1, -1, -1)
+            )
 
         if (
             position_ids is not None
@@ -128,7 +119,6 @@ class GlmMTPLayer(MTPLayerMixin, GlmMoeDsaDecoderLayer):
                 (position_ids == 0).unsqueeze(-1), 0
             )
 
-        kwargs["past_key_values"] = None
         kwargs["use_cache"] = False
         kwargs["prev_topk_indices"] = None
 

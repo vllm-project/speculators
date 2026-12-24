@@ -12,6 +12,8 @@ from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (
     GlmMoeDsaRotaryEmbedding,
 )
 
+from speculators.models.eagle3.attention import extend_dense_mask_for_draft_tokens
+from speculators.models.mtp.core import _TTTCache
 from speculators.models.mtp.glm_glue import GlmMTPLayer
 
 BATCH = 1
@@ -137,22 +139,55 @@ def test_position_zero_embedding_is_ignored(layer, config):
     torch.testing.assert_close(base, changed)
 
 
-def test_cache_kwargs_are_forced_off(layer, config):
+def test_cache_is_updated_and_indexer_keys_accumulate(layer, config):
     hidden_states, token_embeddings, position_ids, position_embeddings = make_inputs(
         config, layer
     )
+    cache = _TTTCache([], [])
     with torch.no_grad():
         output = layer(
             hidden_states=hidden_states,
             token_embeddings=token_embeddings,
             position_ids=position_ids,
             position_embeddings=position_embeddings,
-            past_key_values=object(),
+            past_key_values=cache,
             use_cache=True,
             prev_topk_indices=torch.zeros(BATCH, 1, dtype=torch.long),
         )
     assert output.shape == (BATCH, SEQ_LEN, HIDDEN)
     assert torch.isfinite(output).all()
+    assert cache.new_k.shape[-2] == SEQ_LEN
+    assert cache.new_v.shape[-2] == SEQ_LEN
+    assert cache.new_indexer_k is not None
+    assert cache.new_indexer_k.shape[0] == BATCH
+    assert cache.new_indexer_k.shape[1] == SEQ_LEN
+
+    next_cache = _TTTCache(
+        [cache.new_k], [cache.new_v], [cache.new_indexer_k]
+    )
+    base_mask = torch.zeros(BATCH, 1, SEQ_LEN, SEQ_LEN)
+    next_mask = extend_dense_mask_for_draft_tokens(base_mask, SEQ_LEN)
+    with torch.no_grad():
+        next_output = layer(
+            hidden_states=hidden_states,
+            token_embeddings=token_embeddings,
+            attention_mask=next_mask,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+            past_key_values=next_cache,
+        )
+    assert next_output.shape == (BATCH, SEQ_LEN, HIDDEN)
+    assert torch.isfinite(next_output).all()
+    assert next_cache.new_indexer_k is not None
+    assert next_cache.new_indexer_k.shape[1] == SEQ_LEN
+
+
+def test_transformers_5_26_is_rejected(config, monkeypatch):
+    import transformers
+
+    monkeypatch.setattr(transformers, "__version__", "5.26.0")
+    with pytest.raises(ValueError, match="<5.26.0"):
+        GlmMTPLayer(config, layer_idx=0)
 
 
 def test_source_config_is_not_mutated(config):
