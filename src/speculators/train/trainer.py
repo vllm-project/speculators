@@ -220,6 +220,7 @@ class TrainerConfig(NamedTuple):
     optimizer: Literal["adamw", "muon"] = "adamw"
     optimizer_implementation: Literal["fused", "eager"] = "fused"
     weight_decay: float = 0.01
+    max_grad_norm: float = 1.0
     muon_lr: float = 0.02
     muon_momentum: float = 0.95
     muon_weight_decay: float = 0.1
@@ -325,12 +326,18 @@ class Trainer:
         accum = config.gradient_accumulation_steps
         if accum < 1:
             raise ValueError(f"gradient_accumulation_steps must be >= 1, got {accum}.")
-        if _optimizer_steps_per_epoch(len(train_loader), accum) == 0:
+        steps_per_epoch = _optimizer_steps_per_epoch(len(train_loader), accum)
+        if steps_per_epoch == 0:
             raise ValueError(
                 f"gradient_accumulation_steps={accum} exceeds the number of "
                 f"batches per epoch ({len(train_loader)}); no optimizer step would "
                 "ever run. Lower gradient_accumulation_steps or add more data."
             )
+        self._total_training_steps = (
+            config.max_steps
+            or config.scheduler_total_steps
+            or config.num_epochs * steps_per_epoch
+        )
         self.is_distributed = is_distributed()
         self.resume_from_checkpoint = config.resume_from_checkpoint
         acc = torch.accelerator.current_accelerator()
@@ -555,8 +562,22 @@ class Trainer:
                 dist.broadcast(param.data, src=0)
             dist.barrier()
 
-        # DDP constructor broadcasts rank 0's params to all ranks
-        self.model = DistributedDataParallel(self.model)  # type: ignore[assignment]
+        if dist.get_world_size() == 1:
+            # Nothing to reduce: DDP would only add gradient-sized buckets.
+            return
+
+        broadcast_buffers = not getattr(
+            self.model, "disable_ddp_buffer_broadcast", False
+        )
+        if not broadcast_buffers:
+            # Share initialized/restored buffers once, without mutating them per step.
+            for buffer in self.model.buffers():
+                dist.broadcast(buffer, src=0)
+
+        # DDP constructor broadcasts rank 0's params to all ranks.
+        self.model = DistributedDataParallel(  # type: ignore[assignment]
+            self.model, broadcast_buffers=broadcast_buffers
+        )
 
     def setup_optimizer(self):
         # Setup optimizer(s). The "muon" option returns two optimizers (Muon for the
@@ -651,6 +672,13 @@ class Trainer:
     def _schedulers_step(self):
         for scheduler in self.schedulers:
             scheduler.step()
+
+    def _model_call_kwargs(self, configured: dict | None) -> dict:
+        return dict(
+            configured or {},
+            global_step=self.global_step,
+            total_training_steps=self._total_training_steps,
+        )
 
     def _prepare_resume_skip(self, epoch: int) -> tuple[int, int]:
         """Return completed microbatches and how many the loader must discard."""
@@ -771,7 +799,8 @@ class Trainer:
                     self.device_type, dtype=self.config.hidden_states_dtype
                 ):
                     _draft_tokens, loss, metrics = self.model(
-                        **gpu_batch, **(self.config.train_call_kwargs or {})
+                        **gpu_batch,
+                        **self._model_call_kwargs(self.config.train_call_kwargs),
                     )
                 timer.mark("fwd")
                 # Scale loss down for numerical stability
@@ -798,7 +827,9 @@ class Trainer:
                 continue
 
             timer.mark("pre_clip")
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), self.config.max_grad_norm
+            )
             timer.mark("bwd")
             self._optimizers_step()
             current_lrs = {
@@ -891,7 +922,7 @@ class Trainer:
                 self.device_type, dtype=self.config.hidden_states_dtype
             ):
                 _draft_tokens, _loss, metrics = self.model(
-                    **gpu_batch, **(self.config.val_call_kwargs or {})
+                    **gpu_batch, **self._model_call_kwargs(self.config.val_call_kwargs)
                 )
 
             _accumulate_metrics(accumulated, metrics)
