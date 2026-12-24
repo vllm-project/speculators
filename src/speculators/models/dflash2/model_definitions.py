@@ -292,7 +292,22 @@ class CandidateSelector(nn.Module):
         candidate_ids: torch.Tensor,
     ) -> torch.Tensor:
         """Add transition scores to a selected subset of unary logits."""
-        unary_scores = unary_logits.gather(-1, candidate_ids)
+        return self.score_candidates_from_values(
+            unary_logits.gather(-1, candidate_ids),
+            hidden_states,
+            predecessor_ids,
+            candidate_ids,
+        )
+
+    def score_candidates_from_values(
+        self,
+        unary_scores: torch.Tensor,  # [*, top_k] unary logits at candidate_ids
+        hidden_states: torch.Tensor,
+        predecessor_ids: torch.Tensor,
+        candidate_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """``score_candidates`` from already-gathered unary scores, for callers
+        that never materialize the unary logits (``fused_linear``)."""
         transition_scores = self.transition_scores(
             hidden_states, predecessor_ids, candidate_ids
         )

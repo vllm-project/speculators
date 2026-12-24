@@ -1,17 +1,30 @@
+from collections.abc import Callable
 from typing import ClassVar
 
 import torch
 from transformers import PretrainedConfig
 
-from speculators.losses import LossConfig, kl_div_loss, resolve_loss_config
+from speculators.losses import (
+    LossConfig,
+    compound_loss_from_hidden,
+    kl_div_loss,
+    resolve_loss_config,
+)
 from speculators.model import SpeculatorModel
 from speculators.models.components import BackboneOutput, BlockLayout
 from speculators.models.dflash.config import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
+from speculators.models.dflash.utils import block_positions_and_loss_decay
 from speculators.models.dflash2.backbone import DFlash2Backbone
+from speculators.models.dflash2.chunked_selector import (
+    candidate_ids_and_target_logits,
+    gather_logits,
+)
 from speculators.models.dflash2.config import DFlash2SpeculatorConfig
 from speculators.models.dflash2.metrics import (
     SelectorTrainingOutput,
+    check_selector_miss_policy,
+    combine_unary_and_selector,
     compute_metrics,
     selector_training_candidates,
 )
@@ -92,7 +105,12 @@ class DFlash2DraftModel(DFlashDraftModel):
     def get_trainer_kwargs(**kwargs) -> tuple[dict, dict]:
         """Resolve the unary and selector objectives used during training."""
         implementation = kwargs.get("loss_implementation", "fused")
-        loss_config = resolve_loss_config(kwargs["loss_fn"], implementation)
+        # As in DFlash: fused_linear resolves the "fused" config and the
+        # model takes the hidden-state path itself.
+        fused_linear = implementation == "fused_linear"
+        loss_config = resolve_loss_config(
+            kwargs["loss_fn"], "fused" if fused_linear else implementation
+        )
         shared = {
             "loss_config": loss_config,
             "gamma": kwargs.get("dflash_decay_gamma", 4.0),
@@ -103,6 +121,8 @@ class DFlash2DraftModel(DFlashDraftModel):
             "dpace_alpha": kwargs.get("dpace_alpha", 0.5),
             "selector_loss_alpha": kwargs.get("selector_loss_alpha", 1.0),
             "selector_miss_policy": kwargs.get("selector_miss_policy", "strict"),
+            "fused_linear": fused_linear,
+            "fused_linear_grad_mode": kwargs.get("fused_linear_grad_mode", "auto"),
         }
         return dict(shared), dict(shared)
 
@@ -122,6 +142,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
         selector_miss_policy: str = "strict",
+        fused_linear: bool = False,
         **kwargs,
     ):
         return super().forward(
@@ -136,7 +157,11 @@ class DFlash2DraftModel(DFlashDraftModel):
             max_anchors=max_anchors,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
-            correction_kwargs={"selector_miss_policy": selector_miss_policy},
+            fused_linear=fused_linear,
+            correction_kwargs={
+                "selector_miss_policy": selector_miss_policy,
+                "fused_linear": fused_linear,
+            },
             loss_kwargs={
                 "selector_loss_alpha": selector_loss_alpha,
                 "selector_miss_policy": selector_miss_policy,
@@ -144,33 +169,26 @@ class DFlash2DraftModel(DFlashDraftModel):
             **kwargs,
         )
 
-    def apply_training_correction(
+    def _selector_correction(
         self,
-        output: BackboneOutput,
-        logits,
-        targets,
-        layout,
-        input_ids,
-        _document_ids,
-        selector_miss_policy="strict",
-        **_kwargs,
-    ):
-        unary_logits = logits
-        predecessor_ids = layout.predecessor_ids(input_ids)
-
-        target_ids = targets.argmax(dim=-1)
-        # shape: [1, num_anchors*block_size]
-        candidate_ids = unary_logits.topk(self.candidate_selector.top_k, dim=-1).indices
-        # shape: [1, num_anchors*block_size, top_k]
+        candidate_ids: torch.Tensor,  # [1, N, top_k] unary top-k
+        target_ids: torch.Tensor,  # [1, N]
+        hidden: torch.Tensor,  # [1, N, H]
+        predecessor_ids: torch.Tensor,  # [1, N]
+        selector_miss_policy: str,
+        unary_scores: Callable[[torch.Tensor], torch.Tensor],
+    ) -> SelectorTrainingOutput:
+        """Score the training candidates; ``unary_scores(ids)`` gives the unary
+        logits at ``ids``."""
         training_candidate_ids, target_positions, contains_target = (
             selector_training_candidates(
                 candidate_ids, target_ids, miss_policy=selector_miss_policy
             )
         )
-        candidate_logits = self.candidate_selector.score_candidates(
-            unary_logits,
-            output.hidden,
-            predecessor_ids.reshape(1, -1),
+        candidate_logits = self.candidate_selector.score_candidates_from_values(
+            unary_scores(training_candidate_ids),
+            hidden,
+            predecessor_ids,
             training_candidate_ids,
         )
         selected_token_ids = training_candidate_ids.gather(
@@ -183,6 +201,38 @@ class DFlash2DraftModel(DFlashDraftModel):
             contains_target,
             selected_token_ids,
             target_ids,
+        )
+
+    def apply_training_correction(
+        self,
+        output: BackboneOutput,
+        logits,
+        targets,
+        layout,
+        input_ids,
+        _document_ids,
+        selector_miss_policy="strict",
+        fused_linear=False,
+        **_kwargs,
+    ):
+        predecessor_ids = layout.predecessor_ids(input_ids).reshape(1, -1)
+        if fused_linear:
+            # The selector needs the target ids, which the unary loss pass
+            # yields; compute_loss_and_metrics runs both in that order.
+            return predecessor_ids
+
+        unary_logits = logits
+        target_ids = targets.argmax(dim=-1)
+        # shape: [1, num_anchors*block_size]
+        candidate_ids = unary_logits.topk(self.candidate_selector.top_k, dim=-1).indices
+        # shape: [1, num_anchors*block_size, top_k]
+        return self._selector_correction(
+            candidate_ids,
+            target_ids,
+            output.hidden,
+            predecessor_ids,
+            selector_miss_policy,
+            lambda ids: unary_logits.gather(-1, ids),
         )
 
     def compute_loss_and_metrics(
@@ -198,8 +248,24 @@ class DFlash2DraftModel(DFlashDraftModel):
         dpace_alpha: float,
         selector_loss_alpha=1.0,
         selector_miss_policy="strict",
+        fused_linear: bool = False,
+        fused_linear_grad_mode: str = "auto",
         **_kwargs,
     ):
+        if fused_linear:
+            return self._fused_linear_loss_and_metrics(
+                logits,  # backbone hidden states in fused-linear mode
+                targets,  # post-norm verifier hidden states
+                layout,
+                correction,  # predecessor ids
+                loss_config=loss_config or _DEFAULT_LOSS_CONFIG,
+                gamma=gamma,
+                per_position_loss_weight=per_position_loss_weight,
+                dpace_alpha=dpace_alpha,
+                selector_loss_alpha=selector_loss_alpha,
+                selector_miss_policy=selector_miss_policy,
+                grad_mode=fused_linear_grad_mode,
+            )
         return compute_metrics(
             unary_logits=logits,
             targets=targets,
@@ -213,5 +279,79 @@ class DFlash2DraftModel(DFlashDraftModel):
             selector_loss_alpha=selector_loss_alpha,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
+            selector_miss_policy=selector_miss_policy,
+        )
+
+    def _fused_linear_loss_and_metrics(
+        self,
+        hidden: torch.Tensor,  # [1, N, H] backbone hidden states
+        verifier_hidden: torch.Tensor,  # [1, N, H_t] post-norm verifier hidden
+        layout: BlockLayout,
+        predecessor_ids: torch.Tensor,  # [1, N]
+        *,
+        loss_config: LossConfig,
+        gamma: float,
+        per_position_loss_weight: str,
+        dpace_alpha: float,
+        selector_loss_alpha: float,
+        selector_miss_policy: str,
+        grad_mode: str,
+    ):
+        """``compute_metrics`` with no ``[1, N, V]`` unary or target logits."""
+        check_selector_miss_policy(selector_miss_policy)
+        loss_mask = layout.loss_mask
+        sample_from_anchor = self.config.sample_from_anchor
+        pos_idx, decay_fn = block_positions_and_loss_decay(
+            loss_mask,
+            self.block_size,
+            gamma=gamma,
+            per_position_loss_weight=per_position_loss_weight,
+            dpace_alpha=dpace_alpha,
+            sample_from_anchor=sample_from_anchor,
+        )
+        # Same heads as DFlash's fused_linear path (shared with the full vocab).
+        head = (self.lm_head if self.use_draft_vocab else self.verifier_lm_head).weight
+        target_weight = self.verifier_lm_head.weight
+        unary = compound_loss_from_hidden(
+            hidden,
+            head,
+            verifier_hidden,
+            loss_mask,
+            pos_idx,
+            loss_config,
+            decay_fn=decay_fn,
+            metric_terms=("tv",),
+            target_weight=target_weight,
+            grad_mode=grad_mode,
+        )
+        candidate_ids, candidate_target_logits, target_log_normalizer = (
+            candidate_ids_and_target_logits(
+                hidden.detach(),
+                head,
+                verifier_hidden,
+                target_weight,
+                self.candidate_selector.top_k,
+            )
+        )
+        correction = self._selector_correction(
+            candidate_ids,
+            unary.target_ids,
+            hidden,
+            predecessor_ids,
+            selector_miss_policy,
+            lambda ids: gather_logits(hidden, head, ids),
+        )
+        return combine_unary_and_selector(
+            unary,
+            correction,
+            candidate_target_logits,
+            target_log_normalizer,
+            loss_mask,
+            pos_idx,
+            decay_fn,
+            self.block_size,
+            self.candidate_selector.top_k,
+            sample_from_anchor,
+            selector_loss_alpha=selector_loss_alpha,
             selector_miss_policy=selector_miss_policy,
         )
