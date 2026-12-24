@@ -30,6 +30,20 @@ speculators prepare-data \
 
 `--render-endpoint` is not needed when every input row already contains `input_ids` and `loss_mask`. For conversation inputs, launch the rendering vLLM server with `--max-model-len` greater than `prepare-data --seq-length` so the render endpoint has room for an output token. If the server reports `max_tokens must be at least 1`, increase `--max-model-len`, relaunch vLLM, and rerun `prepare-data`.
 
+### Rendering without a vLLM server
+
+Rendering only applies the serving chat template and tokenizes -- it never runs the model. Pass `--render-endpoint local` to do that in-process with the target model's own tokenizer, no vLLM server required:
+
+```bash
+speculators prepare-data \
+  --model /path/to/target-model \
+  --data ./on_policy_conversations.jsonl \
+  --render-endpoint local \
+  --output ./training_data
+```
+
+vLLM's `/render` endpoint applies the same template with the same tokenizer files. The in-process path is verified to match vLLM 0.30 text conversations; newer vLLM versions may apply additional message normalization, so treat `local` as a convenience path and prefer a served `/render` endpoint when exact server parity is required. Multimodal conversations (images, video, audio) still require a vLLM server, since the in-process path has no multimodal processor.
+
 ## Arguments
 
 ### Model Arguments
@@ -56,7 +70,7 @@ speculators prepare-data \
 
 - **`--skip-token-freq` / `--no-skip-token-freq`** (default: skip) Whether to skip computing the token frequency distribution. Pass `--no-skip-token-freq` if you will train with a reduced draft vocab (`speculators train --draft-vocab-size`), which builds its vocab mapping from this file.
 
-- **`--render-endpoint`** (str, default: `None`) Base URL of the target model's running vLLM server (e.g. `http://localhost:8000`). The instance launched for hidden-state extraction ([launch_vllm.py](launch_vllm.md)) serves this too, so no second server is needed. Pass the base URL only: `/v1/chat/completions/render` is appended to it, so the `/v1`-suffixed form that [data_generation_offline.py](data_generation_offline.md) `--endpoint` takes will 404. Required for natural-language conversations; omit it when every input already contains `input_ids` and `loss_mask`.
+- **`--render-endpoint`** (str, default: `None`) Base URL of the target model's running vLLM server (e.g. `http://localhost:8000`), or `local` to render in-process with the target model's tokenizer without starting a server (text-only). The instance launched for hidden-state extraction ([launch_vllm.py](launch_vllm.md)) serves this too, so no second server is needed. Pass the base URL only: `/v1/chat/completions/render` is appended to it, so the `/v1`-suffixed form that [data_generation_offline.py](data_generation_offline.md) `--endpoint` takes will 404. Required for natural-language conversations; omit it when every input already contains `input_ids` and `loss_mask`.
 
 - **`--minimum-valid-tokens`** (int, default: `None`) Drop samples whose loss mask contains fewer than this many trainable tokens.
 

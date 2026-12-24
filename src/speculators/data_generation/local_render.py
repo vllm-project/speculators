@@ -1,0 +1,265 @@
+"""In-process renderer: the vLLM ``/render`` endpoint without the server.
+
+vLLM's render endpoint applies the serving chat template and tokenizes; it
+never runs the model. Its implementation lives in the tokenizer, so the same
+render can be reproduced in-process with ``transformers`` alone: vLLM calls
+``tokenizer.apply_chat_template(tokenize=True)`` and truncates to
+``truncate_prompt_tokens``, after normalizing request messages to the shape
+chat templates expect (tool_calls ``arguments`` parsed from their JSON
+string to a dict, empty ``tool_calls`` dropped, tool-role text-part content
+joined to a string). This module applies the same normalization
+(:func:`_normalize_messages`) before rendering. Token parity with the served
+endpoint is verified for text conversations against vLLM 0.30; newer vLLM
+versions may normalize additional cases (for example non-tool text-part joins
+or role normalization) that this in-process path does not yet mirror.
+
+Pass ``--render-endpoint local`` to ``prepare-data`` to use this instead of a
+running vLLM server. Multimodal conversations still require a server: the
+in-process path has no multimodal processor.
+"""
+
+import json
+import os
+from typing import Literal
+
+from transformers import AutoTokenizer
+
+from speculators.data_generation.render_client import RenderRouteError
+from speculators.data_generation.vllm_client import (
+    InvalidResponseError,
+    has_multimodal_content,
+)
+
+__all__ = [
+    "LOCAL_RENDER_ENDPOINT",
+    "configure_local_render",
+    "ensure_local_render",
+    "render_conversation",
+]
+
+#: Sentinel ``--render-endpoint`` value selecting this in-process renderer.
+LOCAL_RENDER_ENDPOINT = "local"
+
+# Fork safety: ``datasets.map`` workers are forked processes, and the
+# tokenizer/processor must not be shared across a fork (thread pools inside
+# fast tokenizers do not survive it). Keep only picklable config in module
+# state -- inherited by every fork -- and build the renderer lazily per PID.
+_config: dict | None = None
+_renderer: tuple[int, object] | None = None
+
+
+def configure_local_render(model_path: str, *, trust_remote_code: bool = False) -> None:
+    """Set the model the in-process renderer will load, in the parent process.
+
+    Must run before ``datasets.map`` forks its workers; the forked children
+    inherit the configuration and build their own renderer on first use.
+    Reconfiguring drops any renderer already built in this process.
+    """
+    global _config, _renderer  # noqa: PLW0603
+    _config = {
+        "model_path": model_path,
+        "trust_remote_code": trust_remote_code,
+    }
+    _renderer = None
+
+
+def ensure_local_render(
+    model_path: str | None, *, trust_remote_code: bool = False
+) -> None:
+    """Idempotent ``configure_local_render``, for use inside map workers.
+
+    Forked ``datasets.map`` workers inherit the parent's module state and
+    start configured; under start methods like ``forkserver``/``spawn`` the
+    worker's module state is fresh, so the configuration must be
+    re-established inside the worker from picklable args. Calling this with
+    the already-active configuration is free; a different path rebuilds the
+    renderer on next use. ``None`` is a no-op (legacy fork-only callers).
+    """
+    global _config  # noqa: PLW0603
+    if model_path is None:
+        return
+    if (
+        _config is not None
+        and _config["model_path"] == model_path
+        and _config["trust_remote_code"] == trust_remote_code
+    ):
+        return
+    configure_local_render(model_path, trust_remote_code=trust_remote_code)
+
+
+def _load_renderer():
+    """Build (and cache per-PID) the tokenizer used for rendering."""
+    global _renderer  # noqa: PLW0603
+    pid = os.getpid()
+    if _renderer is not None and _renderer[0] == pid:
+        return _renderer[1]
+
+    if _config is None:
+        raise RenderRouteError(
+            "Local render was selected (render_endpoint="
+            f"'{LOCAL_RENDER_ENDPOINT}') but never configured; call "
+            "configure_local_render(model_path) in the parent process before "
+            "dataset preprocessing."
+        )
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        _config["model_path"], trust_remote_code=_config["trust_remote_code"]
+    )
+    if getattr(tokenizer, "chat_template", None) is None:
+        raise RenderRouteError(
+            f"Tokenizer for {_config['model_path']} has no chat template, so "
+            f"'{LOCAL_RENDER_ENDPOINT}' render cannot apply the serving "
+            "template. Pass a --render-endpoint to a running vLLM server "
+            "instead."
+        )
+    _renderer = (pid, tokenizer)
+    return tokenizer
+
+
+def _normalize_tool_call(item: dict) -> dict:
+    """Normalize one assistant tool_call the way vLLM's endpoint does."""
+    function = item.get("function")
+    if item.get("type", "function") != "function" or not isinstance(function, dict):
+        raise InvalidResponseError(
+            "chat completions only support assistant tool_calls of type 'function'."
+        )
+    item = dict(item)
+    function = dict(function)
+    item["function"] = function
+
+    arguments = function.get("arguments")
+    if isinstance(arguments, dict):
+        return item
+
+    # Parse OpenAI-format JSON-string arguments. Malformed JSON, valid-but-
+    # non-object JSON, and empty arguments all coerce to {} -- a failure here
+    # must not fail every subsequent turn of the conversation.
+    parsed = None
+    if arguments:
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except json.JSONDecodeError:
+                parsed = None
+        else:
+            parsed = arguments
+    if not isinstance(parsed, dict):
+        parsed = {}
+    function["arguments"] = parsed
+    return item
+
+
+def _normalize_messages(messages: list[dict]) -> list[dict]:
+    """Replicate vLLM's server-side message normalization before the template.
+
+    The render endpoint does not hand the request messages straight to the
+    chat template: ``_postprocess_messages`` and the message parser first
+    coerce them to the shape templates expect (see vLLM
+    ``entrypoints/chat_utils.py``). The same coercion must happen in-process,
+    or the two backends render the same conversation differently -- e.g. GLM
+    templates call ``arguments.items()``, so tool_calls arguments that
+    arrive as a JSON string (the OpenAI wire format) fail locally but render
+    fine through the server, which parses them to a dict first.
+
+    Returns a shallow copy of every message so the caller's data (reused
+    across the per-turn renders) is never mutated.
+    """
+    normalized = []
+    for message in messages:
+        msg = dict(message)
+        role = msg.get("role")
+
+        if role == "assistant":
+            # A `reasoning` field is aliased to `reasoning_content`, the key
+            # interleaved-thinking templates read.
+            reasoning = msg.get("reasoning")
+            if reasoning is not None:
+                msg["reasoning_content"] = reasoning
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                if not tool_calls:
+                    # Drop empty tool_calls to keep templates on the normal
+                    # assistant path.
+                    msg.pop("tool_calls", None)
+                else:
+                    msg["tool_calls"] = [_normalize_tool_call(tc) for tc in tool_calls]
+
+        elif role == "tool":
+            # Tool-role content sent as OpenAI text parts becomes a plain
+            # string; structured (non-text) parts are kept for the template.
+            content = msg.get("content")
+            if isinstance(content, list):
+                has_non_text = any(
+                    isinstance(item, dict) and item.get("type") != "text"
+                    for item in content
+                )
+                if not has_non_text:
+                    texts = [
+                        item.get("text", "")
+                        for item in content
+                        if isinstance(item, dict) and item.get("type") == "text"
+                    ]
+                    msg["content"] = "\n".join(texts) if texts else ""
+
+        normalized.append(msg)
+    return normalized
+
+
+def _truncate(
+    token_ids: list[int],
+    truncate_prompt_tokens: int | None,
+    truncation_side: Literal["left", "right"] | None,
+) -> list[int]:
+    """Truncate like the render endpoint: right keeps the prefix, left the tail."""
+    if truncate_prompt_tokens is None or len(token_ids) <= truncate_prompt_tokens:
+        return token_ids
+    side = truncation_side or "right"
+    if side == "right":
+        return token_ids[:truncate_prompt_tokens]
+    return token_ids[-truncate_prompt_tokens:]
+
+
+def render_conversation(
+    messages: list[dict],
+    *,
+    add_generation_prompt: bool,
+    tools: list[dict] | None = None,
+    chat_template_kwargs: dict | None = None,
+    truncate_prompt_tokens: int | None = None,
+    truncation_side: Literal["left", "right"] | None = None,
+) -> list[int]:
+    """Render a conversation in-process and return its token ids.
+
+    Mirrors :func:`speculators.data_generation.render_client.render_conversation`
+    (same request fields, same ``list[int]`` return, same error types) so the
+    boundary-derivation logic is unchanged. A chat template that rejects a
+    conversation raises :class:`InvalidResponseError`, so the caller skips that
+    conversation as it would a 4xx from the endpoint.
+    """
+    if has_multimodal_content(messages):
+        raise InvalidResponseError(
+            "Local render does not support multimodal content; start a vLLM "
+            "server and pass its URL as --render-endpoint to render image/"
+            "video/audio inputs."
+        )
+
+    tokenizer = _load_renderer()
+    try:
+        token_ids = tokenizer.apply_chat_template(
+            _normalize_messages(messages),
+            add_generation_prompt=add_generation_prompt,
+            tools=tools,
+            tokenize=True,
+            return_dict=False,
+            **(chat_template_kwargs or {}),
+        )
+    except Exception as e:  # templates raise arbitrary types
+        raise InvalidResponseError(
+            f"Chat template rejected the conversation: {type(e).__name__}: {e}"
+        ) from e
+
+    # transformers>=5 returns a dict unless told otherwise; vLLM forces
+    # return_dict=False for the same flat-token-list contract.
+    if isinstance(token_ids, dict):
+        token_ids = token_ids["input_ids"]
+    return _truncate(list(token_ids), truncate_prompt_tokens, truncation_side)

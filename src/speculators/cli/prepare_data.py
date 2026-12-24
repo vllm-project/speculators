@@ -6,6 +6,8 @@ natural-language conversations or as speculator-format ``input_ids`` and
 ``loss_mask`` rows. For natural-language input this command:
 
 1. Uses the target model's vLLM endpoint to render each conversation
+   (or, with ``--render-endpoint local``, renders in-process with the
+   target model's tokenizer -- no vLLM server needed)
 2. Derives a loss mask from each assistant-turn boundary
 3. Records token frequency statistics
 
@@ -110,9 +112,11 @@ def prepare_data(
         str | None,
         typer.Option(
             help=(
-                "Base URL of a running vLLM server (e.g. http://localhost:8000). "
-                "Required unless every --data input already contains input_ids "
-                "and loss_mask."
+                "Base URL of a running vLLM server (e.g. http://localhost:8000), "
+                "or 'local' to render in-process with the target model's "
+                "tokenizer without starting a vLLM server (text-only; "
+                "multimodal data still requires a server). Required unless "
+                "every --data input already contains input_ids and loss_mask."
             ),
         ),
     ] = None,
