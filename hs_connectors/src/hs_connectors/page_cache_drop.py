@@ -8,8 +8,8 @@ any ceph osd flap pins the file LRU, collapsing MemAvailable in seconds.
 POSIX_FADV_DONTNEED asks the kernel to drop clean page-cache pages. The call is
 best-effort and only evicts pages already resident when it runs; with
 safetensors' lazy mmap views, pages faulted in after the call may remain until
-the mapping is released (the read-only views loader drops them from its
-finalizer).
+the mapping is released (the separate read-only views loader in #1509/#1510
+drops them from its finalizer).
 
 Opt-in via HS_FADVISE_DONTNEED=1 (default off = byte-identical behavior).
 This module must never raise and never alter training data semantics.

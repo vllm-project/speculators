@@ -10,7 +10,7 @@ The package should be installed alongside Speculators as well as within the same
 
 The filesystem backend enables the transfer of hidden states between vLLM and Speculators on a single node with a shared filesystem. Hidden states are serialized as safetensors files with file-lock synchronization to prevent partial reads. Cached samples are stored by index and can be reused across training runs.
 
-Large hidden-state pools can put significant pressure on the host page cache. Set `HS_FADVISE_DONTNEED=1` to issue `POSIX_FADV_DONTNEED` when a sample is loaded. Because safetensors' default mmap backend returns lazy views, this hint evicts pages that are already resident at load time (for example from an earlier epoch); pages faulted in later while consuming the returned tensors may remain cached. For per-sample eviction after the tensors are released, use the opt-in read-only views loader, which issues the hint from its mapping finalizer. Files smaller than 64 MiB are skipped; override the threshold with `HS_FADVISE_MIN_BYTES`.
+Large hidden-state pools can put significant pressure on the host page cache. Set `HS_FADVISE_DONTNEED=1` to issue `POSIX_FADV_DONTNEED` when a sample is loaded. Because safetensors' default mmap backend returns lazy views, this hint evicts pages that are already resident at load time (for example from an earlier epoch); pages faulted in later while consuming the returned tensors may remain cached. Read-only mmap views that issue the hint from their mapping finalizer are added separately in #1509/#1510. Files smaller than 64 MiB are skipped; override the threshold with `HS_FADVISE_MIN_BYTES`.
 
 ### Mooncake
 
