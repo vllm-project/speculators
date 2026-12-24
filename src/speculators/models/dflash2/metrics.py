@@ -14,6 +14,7 @@ from speculators.losses import (
     CompoundLossOutput,
     LossConfig,
     compound_loss,
+    resolve_first_predicted_slot,
 )
 from speculators.models.dflash.utils import block_positions_and_loss_decay
 from speculators.models.metrics import (
@@ -100,6 +101,7 @@ def compute_selector_loss(
     dpace_alpha: float,
     sample_from_anchor: bool = False,
     selector_valid_mask: torch.Tensor | None = None,
+    first_predicted_slot: int | None = None,
 ) -> torch.Tensor:
     """Compute selector CE, optionally excluding positions with a top-K miss.
 
@@ -112,6 +114,7 @@ def compute_selector_loss(
         per_position_loss_weight=per_position_loss_weight,
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
+        first_predicted_slot=first_predicted_slot,
     )
 
     return _compute_weighted_selector_loss(
@@ -192,6 +195,8 @@ def _compute_top_k_oracle_accepted_length(
     block_size: int,
     top_k: int,
     sample_from_anchor: bool,
+    *,
+    first_predicted_slot: int | None = None,
 ) -> dict[str, torch.Tensor]:
     metrics: dict[str, torch.Tensor] = {}
     num_blocks = valid.shape[1] // block_size
@@ -202,7 +207,9 @@ def _compute_top_k_oracle_accepted_length(
     oracle_accepted_length = torch.ones(
         num_blocks, dtype=torch.float32, device=valid.device
     )
-    start_pos = 0 if sample_from_anchor else 1
+    start_pos = resolve_first_predicted_slot(
+        sample_from_anchor, first_predicted_slot, block_size=block_size
+    )
     for position in range(start_pos, block_size):
         oracle_alive = (
             oracle_alive
@@ -235,6 +242,7 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     selector_miss_policy: str = "strict",
+    first_predicted_slot: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Combine the unary DFlash objective with the selector objective."""
     if selector_miss_policy not in {"replace", "strict"}:
@@ -250,6 +258,7 @@ def compute_metrics(
         per_position_loss_weight=per_position_loss_weight,
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
+        first_predicted_slot=first_predicted_slot,
     )
     unary = compound_loss(
         unary_logits,
@@ -267,6 +276,7 @@ def compute_metrics(
         block_size,
         sample_from_anchor,
         prefix="unary_",
+        first_predicted_slot=first_predicted_slot,
     )
 
     selector_valid_mask = (
@@ -306,6 +316,7 @@ def compute_metrics(
                 valid,
                 block_size,
                 sample_from_anchor,
+                first_predicted_slot=first_predicted_slot,
             )
         )
 
@@ -322,7 +333,12 @@ def compute_metrics(
         metrics["teacher_forced_selector_acc_total"] = recall_sum
         metrics.update(
             _compute_top_k_oracle_accepted_length(
-                correction.contains_target, valid, block_size, top_k, sample_from_anchor
+                correction.contains_target,
+                valid,
+                block_size,
+                top_k,
+                sample_from_anchor,
+                first_predicted_slot=first_predicted_slot,
             )
         )
 

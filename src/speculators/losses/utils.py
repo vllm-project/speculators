@@ -15,38 +15,72 @@ LossConfig = dict[
 ]
 
 
+def resolve_first_predicted_slot(
+    sample_from_anchor: bool,
+    first_predicted_slot: int | None = None,
+    *,
+    block_size: int | None = None,
+) -> int:
+    """Return the first block slot that is a trained draft prediction.
+
+    Earlier slots hold known tokens: the anchor, and for dual-anchor
+    ``[A, T1, MASK, ...]`` blocks also the teacher-forced ``T1``. ``None``
+    keeps the default: slot 0 with ``sample_from_anchor``, else slot 1.
+    """
+    if first_predicted_slot is None:
+        return 0 if sample_from_anchor else 1
+    if first_predicted_slot < 0:
+        raise ValueError(
+            f"first_predicted_slot must be >= 0, got {first_predicted_slot}"
+        )
+    if sample_from_anchor and first_predicted_slot != 0:
+        raise ValueError(
+            "sample_from_anchor predicts from slot 0, got "
+            f"first_predicted_slot={first_predicted_slot}"
+        )
+    if not sample_from_anchor and first_predicted_slot == 0:
+        raise ValueError(
+            "first_predicted_slot cannot be 0 when sample_from_anchor is False"
+        )
+    if block_size is not None and first_predicted_slot >= block_size:
+        raise ValueError(
+            f"first_predicted_slot ({first_predicted_slot}) must be < "
+            f"block_size ({block_size})"
+        )
+    return first_predicted_slot
+
+
 def dflash_loss_decay(
-    pos_idx: torch.Tensor, gamma: float, sample_from_anchor: bool = False, **_kwargs
+    pos_idx: torch.Tensor,
+    gamma: float,
+    sample_from_anchor: bool = False,
+    *,
+    first_predicted_slot: int | None = None,
+    **_kwargs,
 ):
     """Compute DFlash-style exponential decay weights per position.
 
-    When ``sample_from_anchor`` is False (DFlash), position 0 is the anchor and
-    gets weight 0; position 1 gets weight 1, and subsequent positions decay as
-    ``exp(-(pos - 1) / gamma)``.
-
-    When ``sample_from_anchor`` is True (DSpark), position 0 is the first real
-    prediction and gets weight 1; subsequent positions decay as
-    ``exp(-pos / gamma)``.
+    Positions before the first predicted slot get weight 0; that slot gets
+    weight 1, and later positions decay as ``exp(-(pos - start) / gamma)``.
+    The start is slot 1 for DFlash (slot 0 is the anchor input), slot 0 for
+    DSpark (``sample_from_anchor``), or ``first_predicted_slot`` when set.
 
     Args:
         pos_idx: Position indices within each speculative block.
         gamma: Decay rate (higher = slower decay).
         sample_from_anchor: Whether position 0 is a prediction (DSpark) or the
             anchor input (DFlash).
+        first_predicted_slot: First trained slot; see
+            ``resolve_first_predicted_slot``.
 
     Returns:
         Decay multiplier tensor with same shape as pos_idx.
     """
-    if sample_from_anchor:
-        # DSpark: slot 0 predicts the token after the anchor, so decay from 0.
+    start_slot = resolve_first_predicted_slot(sample_from_anchor, first_predicted_slot)
+    if start_slot == 0:
         return torch.exp(-pos_idx / gamma)
-    # DFlash: slot 0 is the anchor (no prediction); decay from slot 1.
-    # pos_idx = 0 1 2 3 0 1 2 3, block_size = 4
-    decay_mult = torch.exp(-((pos_idx - 1).clamp(min=0)) / gamma)
-    # decay_mult = e^-(0 0 1 2 0 0 1 2) / gamma
-    decay_mult = decay_mult * (pos_idx != 0).to(decay_mult.dtype)
-    # w = 0 1 e^-1/gamma e^-2/gamma 0 1 e^-1/gamma e^-2/gamma
-    return decay_mult  # noqa: RET504
+    decay_mult = torch.exp(-((pos_idx - start_slot).clamp(min=0)) / gamma)
+    return decay_mult * (pos_idx >= start_slot).to(decay_mult.dtype)
 
 
 def exp_loss_decay(pos_idx: torch.Tensor, gamma: float, **_kwargs):

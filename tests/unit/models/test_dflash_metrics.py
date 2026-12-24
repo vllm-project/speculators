@@ -1,5 +1,6 @@
 """Unit tests for DFlash metrics and loss functions."""
 
+import math
 from functools import partial
 
 import pytest
@@ -390,3 +391,57 @@ class TestExpectedAcceptedLength:
         )
         assert metrics["eal_total"].item() == pytest.approx(1.0)
         assert metrics["eal_sum"].item() == pytest.approx(4.0)
+
+
+class TestDualAnchorComputeMetrics:
+    def test_fixed_decay_starts_at_first_predicted_slot(self, seed):
+        logits = torch.randn(1, 8, 10)
+        targets = _ids_to_logits(torch.randint(0, 10, (1, 8)), 10)
+        loss_mask = torch.tensor([[0, 1, 1, 1, 0, 1, 1, 1]], dtype=torch.float)
+        loss, _ = compute_metrics(
+            logits, targets, loss_mask, block_size=4, first_predicted_slot=2
+        )
+        weights = torch.tensor([[0.0, 0.0, 1.0, math.exp(-1 / 4.0)] * 2])
+        expected = (kl_div_loss(logits, targets) * weights).sum()
+        torch.testing.assert_close(loss, expected)
+
+    @pytest.mark.parametrize("per_position_loss_weight", ["fixed-exp-decay", "dpace"])
+    def test_known_slots_get_no_loss_or_gradient(self, seed, per_position_loss_weight):
+        logits = torch.randn(1, 8, 10, requires_grad=True)
+        target_ids = torch.randint(0, 10, (1, 8))
+        pred_ids = target_ids.clone()
+        block1_slot2 = 6
+        pred_ids[0, block1_slot2] = (pred_ids[0, block1_slot2] + 1) % 10
+        loss_mask = torch.tensor([[0, 0, 1, 1, 0, 0, 1, 1]], dtype=torch.float)
+        loss, metrics = compute_metrics(
+            logits + _ids_to_logits(pred_ids, 10),
+            _ids_to_logits(target_ids, 10),
+            loss_mask,
+            block_size=4,
+            per_position_loss_weight=per_position_loss_weight,
+            first_predicted_slot=2,
+        )
+        loss.backward()
+
+        assert logits.grad is not None
+        known = torch.tensor([0, 1, 4, 5])
+        drafted = torch.tensor([2, 3, 6, 7])
+        assert torch.count_nonzero(logits.grad[0, known]) == 0
+        assert torch.count_nonzero(logits.grad[0, drafted]) > 0
+        assert not any(f"position_{i}_acc_sum" in metrics for i in (0, 1))
+        assert metrics["position_2_acc_sum"].item() == 1
+        assert metrics["position_3_acc_sum"].item() == 2
+        assert metrics["eal_sum"].item() == pytest.approx((2 + 1) + (0 + 1))
+        assert metrics["eal_total"].item() == 2
+
+    @pytest.mark.parametrize("per_position_loss_weight", ["fixed-exp-decay", "dpace"])
+    def test_rejects_first_predicted_slot_past_block(self, per_position_loss_weight):
+        with pytest.raises(ValueError):
+            compute_metrics(
+                torch.randn(1, 8, 10),
+                torch.randn(1, 8, 10),
+                torch.ones(1, 8),
+                block_size=4,
+                per_position_loss_weight=per_position_loss_weight,
+                first_predicted_slot=4,
+            )

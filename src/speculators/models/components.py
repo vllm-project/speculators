@@ -5,6 +5,8 @@ from typing import NamedTuple
 import torch
 from torch.nn.attention.flex_attention import BlockMask
 
+from speculators.losses import resolve_first_predicted_slot
+
 
 class BlockLayout(NamedTuple):
     """Alignment of flattened draft slots with the original packed sequence.
@@ -12,7 +14,9 @@ class BlockLayout(NamedTuple):
     ``block_positions`` indexes source tokens, not rotary position IDs. Padded
     blocks have zero ``loss_mask``. With
     ``sample_from_anchor``, slot k predicts source token p+k+1; otherwise it
-    predicts p+k and slot zero is an untrained anchor.
+    predicts p+k and slot zero is an untrained anchor. Slots before
+    ``start_slot`` hold known tokens and are not trained; ``first_predicted_slot``
+    moves it past teacher-forced slots, e.g. to 2 for ``[A, T1, MASK, ...]``.
     """
 
     anchor_positions: torch.Tensor  # [num_blocks]
@@ -20,6 +24,15 @@ class BlockLayout(NamedTuple):
     loss_mask: torch.Tensor  # [1, num_blocks * block_size]
     block_size: int
     sample_from_anchor: bool
+    first_predicted_slot: int | None = None
+
+    @property
+    def start_slot(self) -> int:
+        return resolve_first_predicted_slot(
+            self.sample_from_anchor,
+            self.first_predicted_slot,
+            block_size=self.block_size,
+        )
 
     def predecessor_ids(
         self,

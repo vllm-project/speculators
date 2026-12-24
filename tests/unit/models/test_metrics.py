@@ -1,5 +1,6 @@
 """Tests for shared metrics primitives (speculators.models.metrics)."""
 
+import math
 from functools import partial
 
 import pytest
@@ -10,6 +11,7 @@ from speculators.losses import (
     dflash_loss_decay,
     exp_loss_decay,
     loss_function,
+    resolve_first_predicted_slot,
     resolve_loss_config,
 )
 from speculators.losses.eager import (
@@ -24,6 +26,7 @@ from speculators.losses.eager import (
 from speculators.models.metrics import (
     compute_accuracy_single_step,
     compute_analytical_block_acceptance,
+    compute_greedy_block_metrics,
 )
 from speculators.train.utils import normalize_counted_metrics
 
@@ -456,6 +459,99 @@ class TestDecayFunctions:
             0.25
         )
         assert exp_loss_decay(torch.tensor(0.0), gamma=0.5).item() == pytest.approx(1.0)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            ({}, [0.0, 1.0, math.exp(-1 / 4), math.exp(-2 / 4)]),
+            (
+                {"sample_from_anchor": True},
+                [1.0, *(math.exp(-k / 4) for k in (1, 2, 3))],
+            ),
+            (
+                {"first_predicted_slot": 1},
+                [0.0, 1.0, math.exp(-1 / 4), math.exp(-2 / 4)],
+            ),
+            ({"first_predicted_slot": 2}, [0.0, 0.0, 1.0, math.exp(-1 / 4)]),
+        ],
+    )
+    def test_dflash_decay_starts_at_first_predicted_slot(self, kwargs, expected):
+        pos = torch.arange(8, dtype=torch.float) % 4
+        weights = dflash_loss_decay(pos, gamma=4.0, **kwargs)
+        assert weights.tolist() == pytest.approx(expected * 2)
+
+    def test_dflash_decay_rejects_late_start_when_sampling_from_anchor(self):
+        with pytest.raises(ValueError):
+            dflash_loss_decay(
+                torch.arange(4.0), 4.0, sample_from_anchor=True, first_predicted_slot=1
+            )
+
+
+class TestResolveFirstPredictedSlot:
+    @pytest.mark.parametrize(
+        ("sample_from_anchor", "first_predicted_slot", "expected"),
+        [(False, None, 1), (True, None, 0), (False, 2, 2), (True, 0, 0)],
+    )
+    def test_resolves_slot(self, sample_from_anchor, first_predicted_slot, expected):
+        assert (
+            resolve_first_predicted_slot(
+                sample_from_anchor, first_predicted_slot, block_size=4
+            )
+            == expected
+        )
+
+    @pytest.mark.parametrize(
+        ("sample_from_anchor", "first_predicted_slot", "block_size"),
+        [
+            (False, -1, None),
+            (False, 0, None),
+            (True, 1, None),
+            (False, 4, 4),
+            (False, 5, 4),
+        ],
+    )
+    def test_rejects_illegal_slot(
+        self, sample_from_anchor, first_predicted_slot, block_size
+    ):
+        with pytest.raises(ValueError):
+            resolve_first_predicted_slot(
+                sample_from_anchor, first_predicted_slot, block_size=block_size
+            )
+
+
+class TestDualAnchorBlockMetrics:
+    _LOSS_MASK = torch.tensor([[0, 0, 1, 1, 0, 0, 1, 1]])
+
+    def test_greedy_metrics_count_from_first_predicted_slot(self):
+        correct = torch.tensor([[0, 0, 1, 1, 0, 0, 0, 1]], dtype=torch.bool)
+        metrics = compute_greedy_block_metrics(
+            correct, self._LOSS_MASK, 4, False, first_predicted_slot=2
+        )
+        assert {k: v.item() for k, v in metrics.items()} == {
+            "full_acc_sum": 3,
+            "full_acc_total": 4,
+            "eal_sum": (2 + 1) + (0 + 1),
+            "eal_total": 2,
+            "position_2_acc_sum": 1,
+            "position_2_acc_total": 2,
+            "position_3_acc_sum": 2,
+            "position_3_acc_total": 2,
+        }
+
+    def test_analytical_acceptance_counts_from_first_predicted_slot(self):
+        probabilities = torch.tensor([[0.9, 0.9, 0.5, 0.5, 0.9, 0.9, 1.0, 0.25]])
+        metrics, accept_prefix, draft_mask = compute_analytical_block_acceptance(
+            probabilities, self._LOSS_MASK, 4, False, first_predicted_slot=2
+        )
+        assert accept_prefix.tolist() == [[0.5, 0.25], [1.0, 0.25]]
+        assert draft_mask.tolist() == [[1.0, 1.0], [1.0, 1.0]]
+        expected_accept_len_sum = (1.0 + 0.5 + 0.25) + (1.0 + 1.0 + 0.25)
+        assert metrics["accept_len_sum"].item() == pytest.approx(
+            expected_accept_len_sum
+        )
+        assert metrics["accept_len_total"].item() == 2
+        assert metrics["accept_rate_sum"].item() == pytest.approx(2.25)
+        assert metrics["accept_rate_total"].item() == 4
 
 
 class TestBf16GradientPrecision:

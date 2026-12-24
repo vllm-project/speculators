@@ -2,6 +2,8 @@
 
 import torch
 
+from speculators.losses import resolve_first_predicted_slot
+
 
 @torch.no_grad()
 def compute_greedy_block_metrics(
@@ -9,9 +11,13 @@ def compute_greedy_block_metrics(
     loss_mask: torch.Tensor,
     block_size: int,
     sample_from_anchor: bool,
+    *,
+    first_predicted_slot: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Pool greedy accuracy and accepted-length counts across draft blocks."""
-    start_pos = 0 if sample_from_anchor else 1
+    start_pos = resolve_first_predicted_slot(
+        sample_from_anchor, first_predicted_slot, block_size=block_size
+    )
     correct_slots = correct.reshape(-1, block_size)[:, start_pos:]
     valid_slots = loss_mask.to(torch.bool).reshape(-1, block_size)[:, start_pos:]
     correct_and_valid = correct_slots & valid_slots
@@ -46,6 +52,8 @@ def compute_base_metrics(
     loss_mask: torch.Tensor,
     block_size: int,
     sample_from_anchor: bool,
+    *,
+    first_predicted_slot: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Record the final training loss, its distillation terms, and greedy metrics."""
     metrics = {"loss_sum": loss_sum, "loss_total": token_count}
@@ -53,7 +61,13 @@ def compute_base_metrics(
         metrics[f"{name}_sum"] = term_sum
         metrics[f"{name}_total"] = token_count
     metrics.update(
-        compute_greedy_block_metrics(correct, loss_mask, block_size, sample_from_anchor)
+        compute_greedy_block_metrics(
+            correct,
+            loss_mask,
+            block_size,
+            sample_from_anchor,
+            first_predicted_slot=first_predicted_slot,
+        )
     )
     return metrics
 
@@ -81,9 +95,12 @@ def compute_analytical_block_acceptance(
     sample_from_anchor: bool,
     *,
     prefix: str = "",
+    first_predicted_slot: int | None = None,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
     """Report analytical acceptance and return the prefixes and mask for calibration."""
-    start_pos = 0 if sample_from_anchor else 1
+    start_pos = resolve_first_predicted_slot(
+        sample_from_anchor, first_predicted_slot, block_size=block_size
+    )
     draft_slots = probabilities.reshape(-1, block_size)[:, start_pos:]
     draft_mask = loss_mask.to(probabilities.dtype).reshape(-1, block_size)[
         :, start_pos:
