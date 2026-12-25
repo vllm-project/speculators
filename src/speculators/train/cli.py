@@ -3,6 +3,7 @@
 import argparse
 import gc
 import logging
+import os
 import random
 import warnings
 from copy import deepcopy
@@ -14,10 +15,12 @@ import torch
 import torch.distributed as dist
 import transformers
 from packaging import version
+from safetensors import safe_open
 from transformers import DeepseekV3Config, LlamaConfig, PretrainedConfig, Qwen3Config
 from transformers.models.auto.configuration_auto import AutoConfig
 
 from hs_connectors import HiddenStatesBackend
+from speculators.data_generation.preprocessing import get_tokenizer, load_processor
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
@@ -44,6 +47,7 @@ from speculators.train.trainer import Trainer, TrainerConfig
 from speculators.train.utils import resolve_mask_token_id
 from speculators.train.vocab_mapping import (
     build_vocab_mappings_from_distribution,
+    get_reserved_token_ids,
     get_target_vocab_size,
 )
 from speculators.utils.loading import is_config_only_dir
@@ -422,7 +426,65 @@ def _load_mappings(d2t_path, t2d_path, expected_draft_vocab_size: int | None):
     return d2t, t2d, draft_vocab_size
 
 
-def _generate_vocab_mappings(args: argparse.Namespace, data_path: Path):
+def _get_reserved_token_ids(
+    verifier_name_or_path: str,
+    target_vocab_size: int,
+    *,
+    trust_remote_code: bool = False,
+) -> list[int]:
+    processor = load_processor(
+        verifier_name_or_path,
+        trust_remote_code=trust_remote_code,
+    )
+    tokenizer = get_tokenizer(processor)
+    return get_reserved_token_ids(tokenizer, target_vocab_size)
+
+
+def _save_npy_atomic(path: Path, array: np.ndarray) -> None:
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        # Pass an open file handle so np.save does not append a second ".npy".
+        with tmp_path.open("wb") as handle:
+            np.save(handle, array)
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _cached_mappings_valid(
+    d2t: torch.Tensor,
+    t2d: torch.Tensor,
+    draft_vocab_size: int,
+    target_vocab_size: int,
+    reserved_token_ids: list[int],
+) -> bool:
+    if (
+        d2t.ndim != 1
+        or t2d.ndim != 1
+        or d2t.shape[0] != draft_vocab_size
+        or t2d.shape[0] != target_vocab_size
+        or t2d.dtype != torch.bool
+    ):
+        return False
+    selected = t2d.nonzero(as_tuple=False).flatten()
+    if selected.shape[0] != draft_vocab_size:
+        return False
+    if not torch.equal(
+        torch.arange(draft_vocab_size, dtype=torch.long) + d2t.to(torch.long),
+        selected,
+    ):
+        return False
+    return all(bool(t2d[tid]) for tid in reserved_token_ids)
+
+
+def _generate_vocab_mappings(
+    args: argparse.Namespace,
+    data_path: Path,
+    *,
+    target_vocab_size: int | None = None,
+    reserved_token_ids: list[int] | None = None,
+):
     token_freq_path = args.token_freq_path or data_path / "token_freq.pt"
     token_freq_path = Path(token_freq_path)
     if not token_freq_path.exists():
@@ -431,16 +493,24 @@ def _generate_vocab_mappings(args: argparse.Namespace, data_path: Path):
     logger.info("No vocab mappings provided. Regenerating from token frequencies")
     token_freq_dict = torch.load(token_freq_path, weights_only=True)
 
-    target_vocab_size = get_target_vocab_size(
-        None,
-        args.verifier_name_or_path,
-        trust_remote_code=args.trust_remote_code,
-    )
+    if target_vocab_size is None:
+        target_vocab_size = get_target_vocab_size(
+            None,
+            args.verifier_name_or_path,
+            trust_remote_code=args.trust_remote_code,
+        )
+    if reserved_token_ids is None:
+        reserved_token_ids = _get_reserved_token_ids(
+            args.verifier_name_or_path,
+            target_vocab_size,
+            trust_remote_code=args.trust_remote_code,
+        )
 
     d2t, t2d = build_vocab_mappings_from_distribution(
         token_freq_dict=token_freq_dict,
         draft_vocab_size=args.draft_vocab_size,
         target_vocab_size=target_vocab_size,
+        reserved_token_ids=reserved_token_ids,
     )
     draft_vocab_size = d2t.shape[0]
     if args.draft_vocab_size != draft_vocab_size:
@@ -454,10 +524,132 @@ def _generate_vocab_mappings(args: argparse.Namespace, data_path: Path):
     logger.info(
         f"Caching vocab mapping files to '{d2t_cache_path}' and '{t2d_cache_path}'"
     )
-    np.save(d2t_cache_path, d2t.cpu().numpy())
-    np.save(t2d_cache_path, t2d.cpu().numpy())
+    try:
+        _save_npy_atomic(d2t_cache_path, d2t.cpu().numpy())
+        _save_npy_atomic(t2d_cache_path, t2d.cpu().numpy())
+    except OSError as exc:
+        logger.warning(
+            "Failed to persist cached vocab mappings to '%s': %s. "
+            "Continuing with in-memory mappings.",
+            data_path,
+            exc,
+        )
 
     return d2t, t2d, draft_vocab_size
+
+
+def _is_pretrained_checkpoint(args: argparse.Namespace) -> bool:
+    """Return True when ``--from-pretrained`` targets a checkpoint with weights."""
+    from_pretrained = getattr(args, "from_pretrained", "")
+    return bool(from_pretrained) and not is_config_only_dir(from_pretrained)
+
+
+def _latest_resumable_checkpoint_model_path(args: argparse.Namespace) -> Path | None:
+    """Return ``save_path/<last_epoch>/model.safetensors`` if resume will load it."""
+    if getattr(args, "no_resume_from_checkpoint", False):
+        return None
+    save_path = getattr(args, "save_path", None)
+    save_dir = Path(save_path) if save_path else None
+    if save_dir is None or not save_dir.is_dir():
+        return None
+
+    epochs: list[int] = []
+    for entry in save_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            epoch = int(entry.name)
+        except ValueError:
+            continue
+        if epoch >= 0:
+            epochs.append(epoch)
+    if not epochs:
+        return None
+
+    model_path = save_dir / str(max(epochs)) / "model.safetensors"
+    return model_path if model_path.is_file() else None
+
+
+def _load_resumable_checkpoint_vocab_mappings(
+    args: argparse.Namespace,
+) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+    """Load ``(d2t, t2d, draft_vocab_size)`` from the latest resumable checkpoint."""
+    model_path = _latest_resumable_checkpoint_model_path(args)
+    if model_path is None:
+        return None
+
+    with safe_open(str(model_path), framework="pt", device="cpu") as f:
+        keys = set(f.keys())
+        if "d2t" not in keys or "t2d" not in keys:
+            return None
+        d2t = f.get_tensor("d2t")
+        t2d = f.get_tensor("t2d")
+
+    if t2d.ndim != 1 or not bool(torch.any(t2d).item()):
+        return None
+
+    draft_vocab_size = d2t.shape[0]
+    if args.draft_vocab_size is not None and draft_vocab_size != args.draft_vocab_size:
+        raise ValueError(
+            f"Resumed checkpoint '{model_path}' has d2t size {draft_vocab_size}, "
+            f"but --draft-vocab-size requires {args.draft_vocab_size}."
+        )
+    logger.info(
+        "Resuming from checkpoint '%s'; reusing its saved t2d/d2t vocab mappings "
+        "so verifier_lm_head stays aligned with the resumed checkpoint.",
+        model_path,
+    )
+    return d2t, t2d, draft_vocab_size
+
+
+def _load_or_refresh_cached_mappings(
+    args: argparse.Namespace,
+    data_path: Path,
+    default_d2t_path: Path,
+    default_t2d_path: Path,
+    token_freq_path: Path,
+):
+    d2t, t2d, draft_vocab_size = _load_mappings(
+        default_d2t_path, default_t2d_path, args.draft_vocab_size
+    )
+    if not token_freq_path.exists():
+        logger.warning(
+            "Loaded cached vocab mappings '%s' and '%s' without '%s'; "
+            "skipping reserved-token validation and regeneration.",
+            default_d2t_path,
+            default_t2d_path,
+            token_freq_path,
+        )
+        return d2t, t2d, draft_vocab_size
+
+    target_vocab_size = get_target_vocab_size(
+        None,
+        args.verifier_name_or_path,
+        trust_remote_code=args.trust_remote_code,
+    )
+    reserved_token_ids = _get_reserved_token_ids(
+        args.verifier_name_or_path,
+        target_vocab_size,
+        trust_remote_code=args.trust_remote_code,
+    )
+    if _cached_mappings_valid(
+        d2t, t2d, draft_vocab_size, target_vocab_size, reserved_token_ids
+    ):
+        return d2t, t2d, draft_vocab_size
+
+    logger.warning(
+        "Cached vocab mappings '%s' / '%s' are stale or missing verifier "
+        "reserved tokens; regenerating from '%s'.",
+        default_d2t_path,
+        default_t2d_path,
+        token_freq_path,
+    )
+    return _generate_vocab_mappings(
+        args,
+        data_path,
+        target_vocab_size=target_vocab_size,
+        reserved_token_ids=reserved_token_ids,
+    )
 
 
 def _resolve_vocab_mappings(args: argparse.Namespace):
@@ -469,23 +661,35 @@ def _resolve_vocab_mappings(args: argparse.Namespace):
     if args.d2t_path or args.t2d_path:
         return _load_mappings(args.d2t_path, args.t2d_path, args.draft_vocab_size), None
 
+    if _is_pretrained_checkpoint(args):
+        if args.draft_vocab_size is not None:
+            logger.info(
+                "Loading pretrained checkpoint '%s'; skipping cached vocab mapping "
+                "resolution so the checkpoint's saved t2d/d2t buffers are preserved.",
+                args.from_pretrained,
+            )
+        return (None, None, args.draft_vocab_size), None
+
+    resumed_mappings = _load_resumable_checkpoint_vocab_mappings(args)
+    if resumed_mappings is not None:
+        return resumed_mappings, None
+
     data_path = Path(args.data_path)
     if args.draft_vocab_size is not None:
         default_t2d_path = data_path / f"t2d-{args.draft_vocab_size}.npy"
         default_d2t_path = data_path / f"d2t-{args.draft_vocab_size}.npy"
+        token_freq_path = Path(args.token_freq_path or data_path / "token_freq.pt")
         if default_t2d_path.exists() and default_d2t_path.exists():
-            result = _load_mappings(
-                default_d2t_path, default_t2d_path, args.draft_vocab_size
+            result = _load_or_refresh_cached_mappings(
+                args, data_path, default_d2t_path, default_t2d_path, token_freq_path
             )
-            return result, None
-
-        result = _generate_vocab_mappings(args, data_path)
+        else:
+            result = _generate_vocab_mappings(args, data_path)
         if result is not None:
             return result, None
 
         # Falling back to the full vocab here would silently train a different
         # model than the one asked for.
-        token_freq_path = args.token_freq_path or data_path / "token_freq.pt"
         return None, (
             f"--draft-vocab-size {args.draft_vocab_size} needs a vocab mapping, "
             f"but neither '{default_d2t_path}' / '{default_t2d_path}' nor the "
@@ -515,7 +719,13 @@ def parse_vocab_mappings(args: argparse.Namespace):
 
     result, error = None, None
     if not is_distributed() or get_rank() == 0:
-        result, error = _resolve_vocab_mappings(args)
+        try:
+            result, error = _resolve_vocab_mappings(args)
+        except Exception as exc:
+            if not is_distributed():
+                raise
+            logger.exception("Failed to resolve vocabulary mappings on rank 0")
+            result, error = None, f"{type(exc).__name__}: {exc}"
 
     # Only rank 0 resolves the mapping, so its error is broadcast and raised on
     # every rank; raising on rank 0 alone would leave the others blocked here.
@@ -604,6 +814,16 @@ def build_draft_model(
         # the CLI selection before construction -- mirroring from_training_args.
         config = model_class.config_class.from_pretrained(args.from_pretrained)
         config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
+        if (
+            draft_vocab_size is not None
+            and getattr(config, "draft_vocab_size", None) is not None
+            and config.draft_vocab_size != draft_vocab_size
+        ):
+            raise ValueError(
+                f"Pretrained checkpoint '{args.from_pretrained}' has "
+                f"draft_vocab_size={config.draft_vocab_size}, which does not "
+                f"match --draft-vocab-size={draft_vocab_size}."
+            )
         return model_class.from_pretrained(
             args.from_pretrained,
             config=config,
