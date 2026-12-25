@@ -321,3 +321,29 @@ def test_build_training_dataset_with_local_render(model_path):
         VOCAB["hi"],
     ]
     assert result["loss_mask"][1].tolist() == [False] * 7 + [True]
+
+
+def test_get_local_render_config_tracks_parent_configuration(model_path, monkeypatch):
+    assert local_render.get_local_render_config() == (model_path, False)
+    monkeypatch.setattr(local_render, "_config", None)
+    assert local_render.get_local_render_config() is None
+
+
+def test_preprocess_batch_reconfigures_fresh_spawn_worker(model_path, monkeypatch):
+    # Simulate a spawn worker whose module state is not inherited from the
+    # parent; the picklable model path passed to _preprocess_batch must restore
+    # the local renderer inside the worker.
+    monkeypatch.setattr(local_render, "_config", None)
+    monkeypatch.setattr(local_render, "_renderer", None)
+    batch = {"conversations": [CONV]}
+    result = preprocessing._preprocess_batch(
+        batch,
+        is_multimodal=False,
+        render_endpoint=LOCAL_RENDER_ENDPOINT,
+        max_length=64,
+        local_render_model_path=model_path,
+    )
+    assert result["input_ids"][0].tolist() == render_conversation(
+        CONV, add_generation_prompt=False
+    )
+    assert result["loss_mask"][0].tolist() == [False, False, False, True]

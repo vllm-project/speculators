@@ -34,6 +34,7 @@ __all__ = [
     "LOCAL_RENDER_ENDPOINT",
     "configure_local_render",
     "ensure_local_render",
+    "get_local_render_config",
     "render_conversation",
 ]
 
@@ -61,6 +62,19 @@ def configure_local_render(model_path: str, *, trust_remote_code: bool = False) 
         "trust_remote_code": trust_remote_code,
     }
     _renderer = None
+
+
+def get_local_render_config() -> tuple[str, bool] | None:
+    """Return the picklable parent-process local-render config, if any.
+
+    Callers that configure local rendering via ``configure_local_render`` and
+    then invoke ``build_speculator_training_dataset`` can use this to thread
+    the config into ``datasets.map`` workers under ``spawn``/``forkserver``,
+    where module state is not inherited from the parent process.
+    """
+    if _config is None:
+        return None
+    return _config["model_path"], _config["trust_remote_code"]
 
 
 def ensure_local_render(

@@ -18,6 +18,7 @@ from speculators.data_generation.local_render import (
     LOCAL_RENDER_ENDPOINT,
     configure_local_render,
     ensure_local_render,
+    get_local_render_config,
 )
 from speculators.data_generation.local_render import (
     render_conversation as render_conversation_local,
@@ -661,7 +662,25 @@ def build_speculator_training_dataset(
             in-process with the target model's tokenizer (no server). Required
             unless the dataset is already in speculator format.
         minimum_valid_tokens: Minimum supervised tokens for a row to be kept.
+        local_render_model_path: Target model path for ``render_endpoint='local'``.
+            Defaults to the configuration installed by ``configure_local_render``
+            in the parent process so it can be pickled into map workers under
+            spawn/forkserver start methods.
+        local_render_trust_remote_code: Whether to trust remote code when
+            loading the local renderer tokenizer.
     """
+    # Under spawn/forkserver, map workers do not inherit module state from the
+    # parent. Carry the configured local-render path through the picklable map
+    # closure so _preprocess_batch can reconfigure itself in each worker.
+    if render_endpoint == LOCAL_RENDER_ENDPOINT and local_render_model_path is None:
+        configured = get_local_render_config()
+        if configured is not None:
+            model_path, trust_remote_code = configured
+            local_render_model_path = model_path
+            local_render_trust_remote_code = (
+                local_render_trust_remote_code or trust_remote_code
+            )
+
     # Unify the conversation and message column right after dataset loading
     dataset = _unify_conversation_column(dataset)
 
