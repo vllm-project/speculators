@@ -7,10 +7,12 @@ scaffold fallback (needs a template that pre-fills ``<think>``), the unstable
 guard (needs a template that rewrites history), and the client's error paths.
 """
 
+import asyncio
 import json
 import os
 import time
 from typing import cast
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -24,7 +26,10 @@ from speculators.data_generation.preprocessing import (
     ProcessorLike,
     build_speculator_training_dataset,
 )
-from speculators.data_generation.vllm_client import InvalidResponseError
+from speculators.data_generation.vllm_client import (
+    InvalidResponseError,
+    generate_hidden_states_async,
+)
 from speculators.train.data import _add_document_ids, _pad_samples
 from speculators.train.data_types import DatasetRecord
 from speculators.train.hidden_states_source import build_client_item
@@ -50,6 +55,7 @@ def _patch_encode(monkeypatch, renders: dict[tuple[int, bool], list[int]]):
         add_generation_prompt,
         max_length=None,
         tools=None,
+        render_params=None,
     ):
         return renders[(len(conv_prefix), add_generation_prompt)]
 
@@ -67,6 +73,7 @@ def test_encode_render_sends_training_window(monkeypatch):
         tools=None,
         truncate_prompt_tokens=None,
         truncation_side=None,
+        render_params=None,
     ):
         request.update(
             truncate_prompt_tokens=truncate_prompt_tokens,
@@ -100,17 +107,28 @@ def test_scaffold_lcp_fallback(monkeypatch):
     # here. Qwen3-0.6B (the e2e model) does not, so this stays a unit test.
     # The generation prompt ends in a scaffold token the full render replaces;
     # boundary falls back to the common prefix, valid because history agrees.
-    _patch_encode(
-        monkeypatch,
-        {
-            (1, True): [1, 2, 3, 77],  # prompt with scaffold 77
-            (1, False): [1, 2, 3],  # history render
-            (2, False): [1, 2, 3, 4, 5],  # full: diverges from prompt at idx 3
-        },
+    def post(url, *, json, timeout):
+        # The template encodes reasoning effort in the first token.
+        effort = 1 if json.get("reasoning_effort") == "high" else 0
+        renders = {
+            (1, True): [effort, 2, 3, 77],
+            (1, False): [effort, 2, 3],
+            (2, False): [effort, 2, 3, 4, 5],
+        }
+        key = len(json["messages"]), json["add_generation_prompt"]
+        return _Resp(200, {"token_ids": renders[key]})
+
+    monkeypatch.setattr(render_client, "_post", post)
+    metadata = {"sampling_params": {"reasoning_effort": "high"}}
+    rows = preprocessing._preprocess_batch(
+        {"conversations": [_conv(2)], "metadata": [metadata]},
+        is_multimodal=False,
+        render_endpoint="http://x",
+        max_length=100,
     )
-    rows = preprocessing._render_boundary_rows(_conv(2), "http://x", 100)
-    assert len(rows) == 1
-    assert rows[0]["loss_mask"] == [0, 0, 0, 1, 1]
+    assert len(rows["input_ids"]) == 1
+    assert rows["input_ids"][0].tolist() == [1, 2, 3, 4, 5]
+    assert rows["loss_mask"][0].tolist() == [0, 0, 0, 1, 1]
 
 
 def test_boundary_unstable_raises(monkeypatch):
@@ -444,7 +462,9 @@ class _ProcessorMixinStub(ProcessorMixin):
         pass
 
 
-def _build_with_processor(monkeypatch, conversations: list[list[dict]]) -> HFDataset:
+def _build_with_processor(
+    monkeypatch, conversations: list[list[dict]], **columns
+) -> HFDataset:
     # One row per conversation; the conv itself is what `messages` would store.
     monkeypatch.setattr(
         preprocessing,
@@ -454,7 +474,7 @@ def _build_with_processor(monkeypatch, conversations: list[list[dict]]) -> HFDat
         ],
     )
     return build_speculator_training_dataset(
-        HFDataset.from_dict({"conversations": conversations}),
+        HFDataset.from_dict({"conversations": conversations, **columns}),
         cast("ProcessorLike", _ProcessorMixinStub()),
         num_proc=1,
         render_endpoint="http://x",
@@ -499,12 +519,22 @@ def test_processor_multimodal_rows_keep_messages(monkeypatch):
         {"role": "user", "content": [image, text]},
         {"role": "assistant", "content": [{**text, "text": "a cat"}]},
     ]
-    dataset = _build_with_processor(monkeypatch, [conv])
+    metadata = {"sampling_params": {"reasoning_effort": "high", "temperature": 0.7}}
+    dataset = _build_with_processor(monkeypatch, [conv], metadata=[metadata])
     assert "is_multimodal" not in dataset.column_names
     user_parts = dataset[0]["messages"][0]["content"]
     assert user_parts[0]["image_url"] == {"url": "http://x/a.png"}
     record = DatasetRecord.from_arrow_row(dataset[0], storage_index=0)
-    assert build_client_item(record)["messages"] == record.messages
+    item = build_client_item(record)
+    assert item["messages"] == record.messages
+
+    client = Mock()
+    reply = Mock(prompt_token_ids=item["input_ids"], kv_transfer_params={"handle": "h"})
+    client.chat.completions.create = AsyncMock(return_value=reply)
+    asyncio.run(generate_hidden_states_async(client, "model", item))
+    body = client.chat.completions.create.call_args.kwargs["extra_body"]
+    assert body.get("reasoning_effort") == "high"
+    assert "temperature" not in body
 
 
 def test_processor_text_part_lists_do_not_store_messages(monkeypatch):

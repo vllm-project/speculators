@@ -145,6 +145,9 @@ class ClientItem(TypedDict):
     """If provided, pass `messages` to Chat Completions API
     instead of passing `token_ids` to Completions API."""
 
+    render_params: NotRequired[dict]
+    """Prompt-affecting settings to replay on the re-render."""
+
 
 def has_multimodal_content(messages: list[dict]) -> bool:
     """True when any turn carries non-text content (images, video, audio).
@@ -296,6 +299,7 @@ async def generate_hidden_states_async(
                 # Re-render to match the stored ``input_ids`` (model-dependent).
                 "continue_final_message": _continue_final_message_for(model),
                 "return_token_ids": True,
+                **(client_item.get("render_params") or {}),
             },
             timeout=timeout,
         )
@@ -344,6 +348,7 @@ def generate_hidden_states(
                 # Re-render to match the stored ``input_ids`` (model-dependent).
                 "continue_final_message": _continue_final_message_for(model),
                 "return_token_ids": True,
+                **(client_item.get("render_params") or {}),
             },
             timeout=timeout,
         )

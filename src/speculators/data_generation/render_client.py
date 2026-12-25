@@ -62,7 +62,7 @@ def render_conversation(
     *,
     add_generation_prompt: bool,
     tools: list[dict] | None = None,
-    chat_template_kwargs: dict | None = None,
+    render_params: dict | None = None,
     truncate_prompt_tokens: int | None = None,
     truncation_side: Literal["left", "right"] | None = None,
     timeout: float = DEFAULT_RENDER_TIMEOUT,
@@ -72,6 +72,7 @@ def render_conversation(
     ``truncate_prompt_tokens`` and ``truncation_side`` are optional so callers
     that need the complete render can omit them. Preprocessing uses right-side
     truncation to keep the rendered prefix and assistant boundary in-window.
+    ``render_params`` carries the row's prompt-affecting settings to replay.
     """
     url = f"{endpoint.rstrip('/')}/v1/chat/completions/render"
 
@@ -81,8 +82,8 @@ def render_conversation(
     }
     if tools is not None:
         body["tools"] = tools
-    if chat_template_kwargs is not None:
-        body["chat_template_kwargs"] = chat_template_kwargs
+    if render_params:
+        body.update(render_params)
     if truncate_prompt_tokens is not None:
         body["truncate_prompt_tokens"] = truncate_prompt_tokens
     if truncation_side is not None:
