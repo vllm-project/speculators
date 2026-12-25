@@ -4,6 +4,8 @@ Built from vLLM's own KV cache classes, so a change of their API fails here
 instead of at vLLM startup.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -31,6 +33,34 @@ def test_finds_hidden_states_group_and_its_block_size():
 
     assert group_id == 1
     assert block_size == 16
+
+
+@pytest.mark.parametrize(
+    ("aux_hidden_state", "expected_width"),
+    [("hc_mix", 16), ("hc_raw", 64)],
+)
+def test_mooncake_hidden_state_layout_scales_for_hc_raw(
+    aux_hidden_state: str, expected_width: int
+):
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: 16,
+            hf_text_config=SimpleNamespace(hc_count=4),
+            dtype=torch.bfloat16,
+        ),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    eagle_aux_hidden_state_layer_ids=[28],
+                    aux_hidden_state=aux_hidden_state,
+                )
+            )
+        ),
+    )
+    num_layers, hidden_size, dtype = (
+        MooncakeHiddenStatesConnector._get_hidden_state_layout(vllm_config)
+    )
+    assert (num_layers, hidden_size, dtype) == (1, expected_width, torch.bfloat16)
 
 
 def _kv_cache_config(

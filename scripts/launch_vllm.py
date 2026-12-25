@@ -240,6 +240,18 @@ def parse_args():
         ),
     )
     train_parser.add_argument(
+        "--aux-hidden-state",
+        type=str,
+        choices=("hc_mean", "hc_mix", "hc_raw"),
+        default=None,
+        help=(
+            "(Optional) Verifier auxiliary hidden-state tap for Qwen4 "
+            "Hyper-Connection models ('hc_mean', 'hc_mix', or 'hc_raw'). "
+            "Defaults to 'hc_mix' for Qwen4 models; pass 'hc_raw' for "
+            "Qwen4 MTP training to extract pre-mixer multi-stream residuals."
+        ),
+    )
+    train_parser.add_argument(
         "--trust-remote-code",
         action="store_true",
         help=(
@@ -505,7 +517,14 @@ def _build_train_cmd(args, vllm_args):
     draft_hf_config: dict[str, object] = {
         "eagle_aux_hidden_state_layer_ids": target_layer_ids,
     }
-    if model_type in QWEN4_MODEL_TYPES:
+    if args.aux_hidden_state is not None:
+        if model_type not in QWEN4_MODEL_TYPES:
+            raise ValueError(
+                f"--aux-hidden-state={args.aux_hidden_state!r} is only "
+                "supported for Qwen4 models."
+            )
+        draft_hf_config["aux_hidden_state"] = args.aux_hidden_state
+    elif model_type in QWEN4_MODEL_TYPES:
         # Requires vLLM extraction support for hc_mix. The stream mean is
         # not the final mixer output consumed by Qwen4's LM head.
         draft_hf_config["aux_hidden_state"] = "hc_mix"

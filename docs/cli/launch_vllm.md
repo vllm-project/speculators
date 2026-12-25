@@ -24,6 +24,8 @@ python scripts/launch_vllm.py meta-llama/Llama-3.1-8B-Instruct
 
 - **`--include-last-layer` / `--no-include-last-layer`** (flag, default: `True`) Append the last layer (`num_hidden_layers`) to `target_layer_ids` for verifier hidden states extraction.
 
+- **`--aux-hidden-state`** (`hc_mean` | `hc_mix` | `hc_raw`, default: `hc_mix` for Qwen4 models) Auxiliary hidden-state source for Qwen4 Hyper-Connection verifiers. Pass `hc_raw` (with `--target-layer-ids <num_hidden_layers>`) for Qwen4 MTP training to extract the pre-mixer multi-stream residual state.
+
 - **`--dry-run`** (flag) Print the command that would be executed without running it.
 
 ### vLLM Arguments

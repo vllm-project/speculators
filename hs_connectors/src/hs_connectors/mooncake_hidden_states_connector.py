@@ -135,9 +135,14 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                 "extraction"
             )
 
+        hidden_size = vllm_config.model_config.get_hidden_size()
+        if getattr(draft_hf_config, "aux_hidden_state", None) == "hc_raw":
+            text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+            hidden_size *= getattr(text_config, "hc_count", 1)
+
         return (
             len(layer_ids),
-            vllm_config.model_config.get_hidden_size(),
+            hidden_size,
             vllm_config.model_config.dtype,
         )
 
