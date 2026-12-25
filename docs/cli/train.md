@@ -56,7 +56,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--num-layers`** (int, default: `5` for DFlash-family models, `1` otherwise) Number of transformer layers in the draft model.
 
-- **`--draft-arch`** (str, default: `"llama"`) Architecture for the synthesized draft decoder layers. Options: `llama`, `qwen3`, `dense_mla`. Used by Eagle3 and P-EAGLE, which select the decoder layer class from this value; DFlash/DSpark select `qwen3` (GQA) or `dense_mla` (Dense MLA), while `dflash2` and other DFlash-family types always use a Qwen3-style decoder regardless. `dense_mla` is only supported with `--speculator-type dflash` or `dspark` and is meant for GLM-5-family verifiers: the draft shares the verifier's compressed KV page layout (`kv_lora_rank + qk_rope_head_dim`), which is what decode-context parallelism shards. `llama` and `qwen3` are supported in vLLM for inference, and the target and draft architectures do not have to match.
+- **`--draft-arch`** (str, default: `"llama"` for eagle3, `"qwen3"` otherwise) Architecture for the synthesized draft decoder layers. Options: `llama`, `qwen3`, `dense_mla`. Used by Eagle3 and P-EAGLE, which select the decoder layer class from this value; DFlash/DSpark select `qwen3` (GQA) or `dense_mla` (Dense MLA), while `dflash2` and other DFlash-family types always use a Qwen3-style decoder regardless. `dense_mla` is only supported with `--speculator-type dflash` or `dspark` and is meant for GLM-5-family verifiers: the draft shares the verifier's compressed KV page layout (`kv_lora_rank + qk_rope_head_dim`), which is what decode-context parallelism shards. `llama` and `qwen3` are supported in vLLM for inference, and the target and draft architectures do not have to match.
 
 - **`--draft-hidden-act`** (str, default: `"silu"`) Activation function for draft decoder layers. Setting as `None` will inherit activation function from the verifier model.
 
@@ -133,7 +133,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--deterministic-cuda`** (flag) Enable deterministic CUDA operations. May impact performance.
 
-- **`--loss-fn`** (str, default: `"ce"` for dflash, `"kl_div"` otherwise) Loss function specification. Pass a name for a single loss (`kl_div`, `rkl`, `jsd`, `ce`, `tv`, `nla`, `lk_hybrid`) or a JSON dict for a weighted combination, e.g. `'{"ce": 0.1, "tv": 0.9}'`. Required to be `ce` when `--per-position-loss-weight dpace` is used. DSpine uses its own CE/L1 and embedding-supervision objective instead.
+- **`--loss-fn`** (str, default: `"ce"` for dflash and lilicorr, `'{"ce": 0.1, "tv": 0.9}'` for xpress, `"kl_div"` otherwise) Loss function specification. Pass a name for a single loss (`kl_div`, `rkl`, `jsd`, `ce`, `tv`, `nla`, `lk_hybrid`) or a JSON dict for a weighted combination, e.g. `'{"ce": 0.1, "tv": 0.9}'`. Required to be `ce` when `--per-position-loss-weight dpace` is used. DSpine uses its own CE/L1 and embedding-supervision objective instead.
 
 - **`--loss-implementation`** (str, default: `"fused"`) Loss implementation: `fused` (Triton kernels), `eager` (for compatibility and numerical validation; may OOM with DFlash-family models), or `fused_linear` (DFlash only; computes the loss from hidden states without materializing the draft logits, see [Loss Functions](../user_guide/loss_functions.md#memory-efficient-dflash-loss)).
 
