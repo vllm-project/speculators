@@ -320,3 +320,100 @@ def test_save_best_persists_training_state_for_resume(
     assert resume.global_step == 12
     assert resume.current_epoch == 1
     assert resume._resume_local_step == 0
+
+
+def _run_best_metric_epochs(monkeypatch, tmp_path, best_metric, val_metrics):
+    trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=1, save_best=True)
+    trainer.config = trainer.config._replace(
+        num_epochs=len(val_metrics), best_metric=best_metric
+    )
+    trainer.setup_trainer()
+
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int):
+        (tmp_path / str(epoch)).mkdir(exist_ok=True)
+
+    trainer.train_epoch = lambda epoch: None
+    trainer.val_epoch = lambda epoch: val_metrics[epoch]
+    monkeypatch.setattr(
+        trainer.checkpointer, "save_checkpoint", fake_cp_save_checkpoint
+    )
+    monkeypatch.setattr(
+        trainer.checkpointer,
+        "save_scheduler_state_dict",
+        lambda *_args, **_kwargs: None,
+    )
+    trainer.run_training()
+    return trainer
+
+
+# Loss is lowest at epoch 1, eal is highest at epoch 2.
+_LOSS_AND_EAL = [
+    {"loss_epoch": 0.9, "eal_epoch": 2.0},
+    {"loss_epoch": 0.5, "eal_epoch": 2.5},
+    {"loss_epoch": 0.6, "eal_epoch": 3.1},
+    {"loss_epoch": 0.7, "eal_epoch": 3.0},
+]
+
+
+@pytest.mark.parametrize(
+    ("best_metric", "expected_epoch", "expected_best"),
+    [("loss", "1", 0.5), ("eal", "2", 3.1)],
+)
+def test_best_metric_selects_checkpoint_best(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    best_metric: str,
+    expected_epoch: str,
+    expected_best: float,
+):
+    trainer = _run_best_metric_epochs(monkeypatch, tmp_path, best_metric, _LOSS_AND_EAL)
+
+    best_path = tmp_path / "checkpoint_best"
+    assert best_path.resolve() == (tmp_path / expected_epoch).resolve()
+    assert trainer.best_val_loss == expected_best
+    # save_best keeps only the selected epoch
+    assert {d.name for d in tmp_path.iterdir() if d.name.isdigit()} == {expected_epoch}
+
+
+def test_best_metric_missing_from_validation_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    with pytest.raises(ValueError, match="accept_len_epoch"):
+        _run_best_metric_epochs(
+            monkeypatch, tmp_path, "accept_len", [{"loss_epoch": 0.5}]
+        )
+
+
+def test_best_metric_restored_on_resume(tmp_path: Path):
+    (tmp_path / "2").mkdir()
+    cp = SingleGPUCheckpointer(str(tmp_path))
+    cp.save_val_metrics(2, {"loss_epoch": 0.6, "eal_epoch": 3.1}, best_metric="eal")
+    cp.update_best_symlink(2)
+    assert cp.load_best_val_loss("eal_epoch") == pytest.approx(3.1)
+
+    trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=1, save_best=True)
+    trainer.config = trainer.config._replace(best_metric="eal")
+    trainer.resume_from_checkpoint = True
+    trainer.setup_trainer()
+    assert trainer.best_val_loss == pytest.approx(3.1)
+
+    # A later epoch with lower loss but lower eal must not replace it.
+    trainer.maybe_update_best(3, {"loss_epoch": 0.4, "eal_epoch": 3.0})
+    assert cp.read_best_epoch() == 2
+
+
+def test_resume_with_changed_best_metric_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    # Epoch 0 is crowned by loss; resuming with --best-metric eal must not
+    # treat its eal as the best and later delete a better kept epoch.
+    _run_best_metric_epochs(monkeypatch, tmp_path, "loss", _LOSS_AND_EAL[:1])
+    before = sorted(d.name for d in tmp_path.iterdir())
+
+    trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=1, save_best=True)
+    trainer.config = trainer.config._replace(best_metric="eal")
+    trainer.resume_from_checkpoint = True
+    with pytest.raises(ValueError, match="--best-metric loss.*--best-metric eal"):
+        trainer.setup_trainer()
+    assert sorted(d.name for d in tmp_path.iterdir()) == before
+    assert trainer.checkpointer.read_best_epoch() == 0
