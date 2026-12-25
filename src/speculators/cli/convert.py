@@ -13,6 +13,7 @@ class AlgorithmChoice(StrEnum):
     eagle3 = "eagle3"
     mtp = "mtp"
     dflash = "dflash"
+    dflash2 = "dflash2"
 
 
 def convert(
@@ -101,6 +102,14 @@ def convert(
         speculators convert "z-lab/Qwen3-8B-DFlash-b16" \\
             --algorithm dflash \\
             --verifier "Qwen/Qwen3-8B"
+
+    \b
+    algorithm=="dflash2":
+        DFlash2: DFlash with local convolutions and a candidate selector
+        ::
+        speculators convert "incoai/GLM-5.3-Flash-DFlash2" \\
+            --algorithm dflash2 \\
+            --verifier "zai-org/GLM-5.3-Flash"
     """
     if not algorithm_kwargs:
         algorithm_kwargs = {}
