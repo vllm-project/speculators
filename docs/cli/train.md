@@ -56,7 +56,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--num-layers`** (int, default: `5` for DFlash-family models, `1` otherwise) Number of transformer layers in the draft model.
 
-- **`--draft-arch`** (str, default: `"llama"`) Architecture for the synthesized draft decoder layers. Options: `llama`, `qwen3`, `dense_mla`. Used by Eagle3 and P-EAGLE, which select the decoder layer class from this value; DFlash/DSpark select `qwen3` (GQA) or `dense_mla` (Dense MLA), while `dflash2` and other DFlash-family types always use a Qwen3-style decoder regardless. `dense_mla` is only supported with `--speculator-type dflash` or `dspark` and is meant for GLM-5-family verifiers: the draft shares the verifier's compressed KV page layout (`kv_lora_rank + qk_rope_head_dim`), which is what decode-context parallelism shards. `llama` and `qwen3` are supported in vLLM for inference, and the target and draft architectures do not have to match.
+- **`--draft-arch`** (str, default: `"llama"` for eagle3, `"qwen3"` otherwise) Architecture for the synthesized draft decoder layers. Options: `llama`, `qwen3`, `dense_mla`. Used by Eagle3 and P-EAGLE, which select the decoder layer class from this value; DFlash/DSpark select `qwen3` (GQA) or `dense_mla` (Dense MLA), while `dflash2` and other DFlash-family types always use a Qwen3-style decoder regardless. `dense_mla` is only supported with `--speculator-type dflash` or `dspark` and is meant for GLM-5-family verifiers: the draft shares the verifier's compressed KV page layout (`kv_lora_rank + qk_rope_head_dim`), which is what decode-context parallelism shards. `llama` and `qwen3` are supported in vLLM for inference, and the target and draft architectures do not have to match.
 
 - **`--draft-hidden-act`** (str, default: `"silu"`) Activation function for draft decoder layers. Setting as `None` will inherit activation function from the verifier model.
 
@@ -66,7 +66,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 ### Data Arguments
 
-- **`--data-path`** (str, default: `"./data"`) Path to the processed training data directory.
+- **`--data-path`** (str, default: `"./output"`) Path to the processed training data directory.
 
 - **`--on-missing`** (choice: `generate`|`skip`|`warn`|`raise`, default: `generate`) Behavior when cached hidden states are missing. Online training uses `generate`:
 
@@ -81,7 +81,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--vllm-endpoint`** (str, default: `"http://localhost:8000/v1"`) vLLM endpoint address for generating hidden states on-demand (online training). Ignored if `--on-missing` is not set to `generate`.
 
-- **`--request-timeout`** (float, default: `180.0`) Timeout in seconds for each individual vLLM request.
+- **`--request-timeout`** (float, default: `120`) Timeout in seconds for each individual vLLM request.
 
 - **`--max-retries`** (int, default: `3`) Maximum number of retry attempts per vLLM request on failure.
 
@@ -109,7 +109,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 ### Training Arguments
 
-- **`--save-path`** (str, default: `"./checkpoints"`) Directory to save model checkpoints.
+- **`--save-path`** (str, default: `"./output/checkpoints"`) Directory to save model checkpoints.
 
 - **`--epochs`** (int, default: `20`) Number of training epochs.
 
@@ -133,7 +133,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--deterministic-cuda`** (flag) Enable deterministic CUDA operations. May impact performance.
 
-- **`--loss-fn`** (str, default: `"ce"` for dflash, `"kl_div"` otherwise) Loss function specification. Pass a name for a single loss (`kl_div`, `rkl`, `jsd`, `ce`, `tv`, `nla`, `lk_hybrid`) or a JSON dict for a weighted combination, e.g. `'{"ce": 0.1, "tv": 0.9}'`. Required to be `ce` when `--per-position-loss-weight dpace` is used. DSpine uses its own CE/L1 and embedding-supervision objective instead.
+- **`--loss-fn`** (str, default: `"ce"` for dflash and lilicorr, `'{"ce": 0.1, "tv": 0.9}'` for xpress, `"kl_div"` otherwise) Loss function specification. Pass a name for a single loss (`kl_div`, `rkl`, `jsd`, `ce`, `tv`, `nla`, `lk_hybrid`) or a JSON dict for a weighted combination, e.g. `'{"ce": 0.1, "tv": 0.9}'`. Required to be `ce` when `--per-position-loss-weight dpace` is used. DSpine uses its own CE/L1 and embedding-supervision objective instead.
 
 - **`--loss-implementation`** (str, default: `"fused"`) Loss implementation: `fused` (Triton kernels), `eager` (for compatibility and numerical validation; may OOM with DFlash-family models), or `fused_linear` (DFlash only; computes the loss from hidden states without materializing the draft logits, see [Loss Functions](../user_guide/loss_functions.md#memory-efficient-dflash-loss)).
 
@@ -276,7 +276,7 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 
 ### Checkpoint Arguments
 
-- **`--checkpoint-freq`** (int, default: `1`) Save a checkpoint every N epochs. Must be ≥ 1.
+- **`--checkpoint-freq`** (float, default: `1.0`) Save a checkpoint every N epochs. Values < 1 enable sub-epoch checkpointing (e.g. 0.5 = every half epoch). Must be > 0.
 
 - **`--save-best`** (flag) Save a symbolic link to the checkpoint with the lowest validation loss.
 
