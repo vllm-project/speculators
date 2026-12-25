@@ -23,6 +23,100 @@ from speculators.convert.utils import (
 from speculators.models.eagle3 import Eagle3SpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 
+# Known-optional rotary buffers that may be omitted from checkpoints or present
+# in source checkpoints without a matching module on legacy Eagle3Speculator.
+_OPTIONAL_ROTARY_BUFFERS: tuple[str, ...] = (
+    "inv_freq",
+    "original_inv_freq",
+    "cos_cached",
+    "sin_cached",
+)
+
+
+def _build_allowed_optional_buffers(num_hidden_layers: int) -> frozenset[str]:
+    """Build the explicit allowlist of known-optional rotary buffer keys."""
+    allowed = {f"rotary_emb.{buf}" for buf in _OPTIONAL_ROTARY_BUFFERS}
+    allowed.update(
+        f"layers.{layer_idx}.self_attn.rotary_emb.{buf}"
+        for layer_idx in range(num_hidden_layers)
+        for buf in _OPTIONAL_ROTARY_BUFFERS
+    )
+    return frozenset(allowed)
+
+
+def _build_allowed_extra_layer_keys(
+    model: Eagle3Speculator, num_hidden_layers: int
+) -> frozenset[str]:
+    """Build allowed extra-layer keys for multi-layer checkpoints.
+
+    Legacy ``Eagle3Speculator`` only instantiates ``layers.0``, so weights for
+    layers beyond ``len(model.layers)`` appear in ``unexpected_keys`` and are
+    allowed only when within ``num_hidden_layers`` and matching ``layers.0``.
+    """
+    num_model_layers = len(model.layers)
+    if num_hidden_layers <= num_model_layers or num_model_layers == 0:
+        return frozenset()
+    layer_subkeys = tuple(model.layers[0].state_dict().keys())
+    return frozenset(
+        f"layers.{layer_idx}.{subkey}"
+        for layer_idx in range(num_model_layers, num_hidden_layers)
+        for subkey in layer_subkeys
+    )
+
+
+def _validate_loaded_keys(
+    model: Eagle3Speculator,
+    config: Eagle3SpeculatorConfig,
+    missing_keys: list[str],
+    unexpected_keys: list[str],
+) -> None:
+    """Validate missing and unexpected keys against explicit allowlists."""
+    num_model_layers = len(model.layers)
+    raw_num_layers = getattr(config.transformer_layer_config, "num_hidden_layers", None)
+    num_hidden_layers = (
+        int(raw_num_layers) if raw_num_layers is not None else num_model_layers
+    )
+    allowed_optional_buffers = _build_allowed_optional_buffers(
+        max(num_model_layers, num_hidden_layers)
+    )
+    allowed_unexpected_keys = (
+        allowed_optional_buffers
+        | _build_allowed_extra_layer_keys(model, num_hidden_layers)
+    )
+
+    ignored_missing = sorted(
+        key for key in missing_keys if key in allowed_optional_buffers
+    )
+    required_missing = sorted(
+        key for key in missing_keys if key not in allowed_optional_buffers
+    )
+    allowed_unexpected = sorted(
+        key for key in unexpected_keys if key in allowed_unexpected_keys
+    )
+    disallowed_unexpected = sorted(
+        key for key in unexpected_keys if key not in allowed_unexpected_keys
+    )
+
+    if ignored_missing:
+        logger.debug(
+            f"Ignoring allowed optional missing buffer keys: {ignored_missing}"
+        )
+    if allowed_unexpected:
+        logger.warning(
+            f"Ignoring allowed unexpected keys in checkpoint: {allowed_unexpected}"
+        )
+
+    if required_missing or disallowed_unexpected:
+        errors: list[str] = []
+        if required_missing:
+            errors.append(
+                "Missing required keys in checkpoint; refusing to save "
+                f"uninitialized weights: {required_missing}"
+            )
+        if disallowed_unexpected:
+            errors.append(f"Unexpected keys in checkpoint: {disallowed_unexpected}")
+        raise ValueError("; ".join(errors))
+
 
 class Eagle3Converter:
     """
@@ -203,24 +297,24 @@ class Eagle3Converter:
         )
 
         # Remap midlayer.* to layers.0.*
-        remapped_weights = {}
+        remapped_weights: dict[str, torch.Tensor] = {}
         for key, value in weights.items():
             if key.startswith("midlayer."):
-                new_key = key.replace("midlayer.", "layers.0.")
-                remapped_weights[new_key] = value
-                logger.debug(f"Remapped weight key: {key} -> {new_key}")
+                target_key = f"layers.0.{key.removeprefix('midlayer.')}"
+                logger.debug(f"Remapped weight key: {key} -> {target_key}")
             else:
-                remapped_weights[key] = value
+                target_key = key
+            if target_key in remapped_weights:
+                raise ValueError(
+                    f"Key remapping collision: '{key}' maps to '{target_key}', "
+                    "which is already present in the checkpoint."
+                )
+            remapped_weights[target_key] = value
 
         missing_keys, unexpected_keys = model.load_state_dict(
             remapped_weights, strict=False
         )  # type: ignore[attr-defined]
-
-        if missing_keys:
-            logger.warning(f"Missing keys in checkpoint: {missing_keys}")
-
-        if unexpected_keys:
-            logger.warning(f"Unexpected keys in checkpoint: {unexpected_keys}")
+        _validate_loaded_keys(model, config, missing_keys, unexpected_keys)
 
         tl_config = config.transformer_layer_config
         # transformers 5 keeps ``torch_dtype`` only as a deprecated alias.
