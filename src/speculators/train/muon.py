@@ -1,8 +1,10 @@
 """``torch.optim.Muon`` whose Newton-Schulz Gram products skip the mirrored half.
 
 ``A = X @ X.T`` and ``B = b * A + c * A @ A`` are symmetric, so only the upper
-block-triangle is computed and mirrored. Matrices too small or unaligned for the
-split, DTensors, and CUDA builds without Triton take ``torch.optim._muon``'s
+block-triangle is computed and mirrored. Rectangular matrices iterate on the
+short-side Gram matrix instead (Gram Newton-Schulz, Zhang et al. 2026), whose
+products are symmetric too. Matrices too small or unaligned for the split,
+DTensors, and CUDA builds without Triton take ``torch.optim._muon``'s
 reference path.
 """
 
@@ -14,6 +16,9 @@ import torch
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.optim._muon import (
+    DEFAULT_A,
+    DEFAULT_B,
+    DEFAULT_C,
     _adjust_lr,
     _to_scalar,
     _zeropower_via_newtonschulz,
@@ -41,6 +46,20 @@ SYMMETRIC_BLOCKS = 4
 # aspect ratios (H100). A Qwen3-1.7B draft is built from 2048-row matrices.
 _MIN_SYMMETRIC_ROWS = 4096
 _MIRROR_TILE = 64
+# Row blocks for the square [n, n] products of Gram Newton-Schulz; two beat four
+# at 4096 (H100).
+_SQUARE_SYMMETRIC_BLOCKS = 2
+# Long-to-short side ratio from which Gram Newton-Schulz beats iterating on X.
+# On H100, 3:1 [4096, 12288] takes 4.95 ms against 6.54 ms; square matrices are
+# slower in the Gram form (3.9 ms against 3.3 ms).
+_GRAM_MIN_ASPECT = 2
+# Gram Newton-Schulz folds the accumulated transform back into X once, before
+# this step, so rounding errors in the Gram iterates do not compound.
+_GRAM_RESTART_STEP = 2
+_GRAM_MAX_NS_STEPS = 5
+# float16's range is only established for torch's default coefficients, under
+# which |Q| stays near 40; other coefficients keep the bf16 path.
+_GRAM_COEFFICIENTS = (DEFAULT_A, DEFAULT_B, DEFAULT_C)
 
 # Input validation mirroring ``torch.optim._muon._zeropower_via_newtonschulz``.
 _MATRIX_NDIM = 2
@@ -117,6 +136,78 @@ def _symmetric_gram(
     return out
 
 
+def _symmetric_product(
+    a: Tensor, b: Tensor, out: Tensor, blocks: int, *, bias: Tensor, beta: float
+) -> Tensor:
+    """``out = beta * bias + a @ b`` where ``a @ b`` and ``bias`` are symmetric.
+
+    Holds for the commuting polynomials in the Gram matrix that Gram
+    Newton-Schulz multiplies.
+    """
+    block_rows = a.size(0) // blocks
+    for i in range(blocks):
+        start, end = i * block_rows, (i + 1) * block_rows
+        torch.addmm(
+            bias[start:end, start:],
+            a[start:end],
+            b[:, start:],
+            beta=beta,
+            out=out[start:end, start:],
+        )
+    _mirror_lower_blocks(out, block_rows)
+    return out
+
+
+def _gram_newtonschulz(
+    x: Tensor, ns_coefficients: tuple[float, float, float], ns_steps: int
+) -> Tensor:
+    """Newton-Schulz on the Gram matrix of a normalized, wide ``x``.
+
+    Each step ``X <- a X + (b A + c A^2) X`` with ``A = X X^T`` is
+    ``X <- (a I + Z) X`` for ``Z = b R + c R^2``, so the steps accumulate
+    ``Q`` and advance ``R`` on the ``[n, n]`` side and touch ``X`` only at the
+    restart and at the end. See https://github.com/Dao-AILab/gram-newton-schulz.
+    """
+    a, b, c = ns_coefficients
+    rows = x.size(0)
+    gram, z, rz, q, scratch = (x.new_empty(rows, rows) for _ in range(5))
+    _symmetric_gram(x, gram, SYMMETRIC_BLOCKS)
+    q_is_identity = True
+    for step in range(ns_steps):
+        if step == _GRAM_RESTART_STEP:
+            x = q @ x
+            _symmetric_gram(x, gram, SYMMETRIC_BLOCKS)
+            q_is_identity = True
+        _symmetric_gram(gram, z, _SQUARE_SYMMETRIC_BLOCKS, bias=gram, beta=b, alpha=c)
+        if q_is_identity:
+            q.copy_(z).diagonal().add_(a)
+            q_is_identity = False
+        else:
+            _symmetric_product(q, z, scratch, _SQUARE_SYMMETRIC_BLOCKS, bias=q, beta=a)
+            q, scratch = scratch, q
+        if step == ns_steps - 1 or step + 1 == _GRAM_RESTART_STEP:
+            # R is not read again before it is recomputed.
+            continue
+        _symmetric_product(gram, z, rz, _SQUARE_SYMMETRIC_BLOCKS, bias=gram, beta=a)
+        _symmetric_product(z, rz, scratch, _SQUARE_SYMMETRIC_BLOCKS, bias=rz, beta=a)
+        gram, scratch = scratch, gram
+    return q @ x
+
+
+def _use_gram(
+    rows: int,
+    cols: int,
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+) -> bool:
+    return (
+        cols >= _GRAM_MIN_ASPECT * rows
+        and tuple(ns_coefficients) == _GRAM_COEFFICIENTS
+        and ns_steps <= _GRAM_MAX_NS_STEPS
+        and _use_symmetric(rows)
+    )
+
+
 def _use_symmetric(rows: int) -> bool:
     return rows >= _MIN_SYMMETRIC_ROWS and rows % (SYMMETRIC_BLOCKS * _MIRROR_TILE) == 0
 
@@ -150,7 +241,16 @@ def zeropower_via_newtonschulz(
     if grad.size(0) > grad.size(1):
         ortho_grad = ortho_grad.T
     ortho_grad.div_(ortho_grad.norm().clamp(min=eps))
-    rows = ortho_grad.size(0)
+    rows, cols = ortho_grad.shape
+    if _use_gram(rows, cols, ns_coefficients, ns_steps):
+        # Normalized in bf16 above, so float16's range holds R (|entries| <= 1)
+        # and Q (|entries| ~ 40), and its mantissa makes it more accurate.
+        ortho_grad = _gram_newtonschulz(
+            ortho_grad.half(), ns_coefficients, ns_steps
+        ).bfloat16()
+        if grad.size(0) > grad.size(1):
+            ortho_grad = ortho_grad.T
+        return ortho_grad
     gram = ortho_grad.new_empty(rows, rows)
     gram_update = torch.empty_like(gram)
     for _ in range(ns_steps):
