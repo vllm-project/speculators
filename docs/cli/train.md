@@ -66,7 +66,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 ### Data Arguments
 
-- **`--data-path`** (str, default: `"./data"`) Path to the processed training data directory.
+- **`--data-path`** (str, default: `"./output"`) Path to the processed training data directory.
 
 - **`--on-missing`** (choice: `generate`|`skip`|`warn`|`raise`, default: `generate`) Behavior when cached hidden states are missing. Online training uses `generate`:
 
@@ -81,7 +81,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--vllm-endpoint`** (str, default: `"http://localhost:8000/v1"`) vLLM endpoint address for generating hidden states on-demand (online training). Ignored if `--on-missing` is not set to `generate`.
 
-- **`--request-timeout`** (float, default: `180.0`) Timeout in seconds for each individual vLLM request.
+- **`--request-timeout`** (float, default: `120`) Timeout in seconds for each individual vLLM request.
 
 - **`--max-retries`** (int, default: `3`) Maximum number of retry attempts per vLLM request on failure.
 
@@ -109,7 +109,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 ### Training Arguments
 
-- **`--save-path`** (str, default: `"./checkpoints"`) Directory to save model checkpoints.
+- **`--save-path`** (str, default: `"./output/checkpoints"`) Directory to save model checkpoints.
 
 - **`--epochs`** (int, default: `20`) Number of training epochs.
 
@@ -276,7 +276,7 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 
 ### Checkpoint Arguments
 
-- **`--checkpoint-freq`** (int, default: `1`) Save a checkpoint every N epochs. Must be ≥ 1.
+- **`--checkpoint-freq`** (float, default: `1.0`) Save a checkpoint every N epochs. Values < 1 enable sub-epoch checkpointing (e.g. 0.5 = every half epoch). Must be > 0.
 
 - **`--save-best`** (flag) Save a symbolic link to the checkpoint with the lowest validation loss.
 
