@@ -18,6 +18,7 @@ from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.config import DSparkSpeculatorConfig
 from speculators.models.dspark.core import DSparkDraftModel
 from speculators.proposals.greedy import GreedyTokenProposalConfig
+from speculators.train.vocab_mapping import build_vocab_mappings_from_distribution
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -62,6 +63,10 @@ def _make_model(model_cls: type, draft_vocab_size: int) -> DFlashDraftModel:
         else DFlashSpeculatorConfig(**config_kwargs)
     )
     model = model_cls(config)
+    if model.use_draft_vocab:
+        t2d = torch.zeros(model.verifier_vocab_size, dtype=torch.bool)
+        t2d[:draft_vocab_size] = True
+        model.load_vocab_mappings(t2d, torch.arange(draft_vocab_size, dtype=torch.long))
     for param in (
         model.embed_tokens.weight,
         model.lm_head.weight,
@@ -69,10 +74,6 @@ def _make_model(model_cls: type, draft_vocab_size: int) -> DFlashDraftModel:
     ):
         torch.nn.init.normal_(param)
     torch.nn.init.ones_(model.verifier_norm.weight)
-    if model.use_draft_vocab:
-        t2d = torch.zeros(model.verifier_vocab_size, dtype=torch.bool)
-        t2d[:draft_vocab_size] = True
-        model.load_vocab_mappings(t2d, torch.arange(draft_vocab_size, dtype=torch.long))
     return model.eval()
 
 
@@ -170,3 +171,77 @@ def test_checkpoint_weights_take_precedence(monkeypatch: pytest.MonkeyPatch):
 
     assert torch.equal(model.embed_tokens.weight, expected_embed)
     assert torch.equal(model.lm_head.weight, expected_head)
+
+
+def _new_vocab_mapping() -> tuple[torch.Tensor, torch.Tensor]:
+    """A 16-token mapping that differs from the one _make_model sets (0..15)."""
+    token_freq = dict.fromkeys([*range(4, 16), *range(40, 44)], 1)
+    d2t, t2d = build_vocab_mappings_from_distribution(token_freq, 16, VERIFIER_VOCAB)
+    return t2d, d2t
+
+
+@pytest.mark.parametrize("checkpoint_has_mapping", [True, False])
+def test_new_vocab_mapping_reloads_lm_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_has_mapping: bool
+):
+    """A t2d that differs from the checkpoint reloads lm_head from the verifier."""
+    model = _make_model(DFlashDraftModel, draft_vocab_size=16)
+    if not checkpoint_has_mapping:
+        cast("torch.Tensor", model.t2d).zero_()
+        cast("torch.Tensor", model.d2t).zero_()
+    model.save_pretrained(tmp_path)
+    fake = _fake_verifier()
+    monkeypatch.setattr(
+        "speculators.utils.loading.load_model_layers",
+        _make_fake_loader(fake),
+    )
+    t2d, d2t = _new_vocab_mapping()
+
+    with pytest.warns(UserWarning, match="differs from the checkpoint"):
+        loaded = cast(
+            "DFlashDraftModel",
+            DFlashDraftModel.from_pretrained(
+                tmp_path, local_files_only=True, t2d=t2d, d2t=d2t
+            ),
+        )
+
+    assert torch.equal(loaded.lm_head.weight, fake["lm_head.weight"][t2d])
+    assert torch.equal(loaded.verifier_lm_head.weight, fake["lm_head.weight"][t2d])
+
+
+def test_same_vocab_mapping_keeps_checkpoint_lm_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Supplying the checkpoint's own t2d keeps the checkpoint lm_head."""
+    model = _make_model(DFlashDraftModel, draft_vocab_size=16)
+    saved_head = model.lm_head.weight.detach().clone()
+    model.save_pretrained(tmp_path)
+    monkeypatch.setattr(
+        "speculators.utils.loading.load_model_layers",
+        _make_fake_loader(_fake_verifier()),
+    )
+
+    loaded = cast(
+        "DFlashDraftModel",
+        DFlashDraftModel.from_pretrained(
+            tmp_path,
+            local_files_only=True,
+            t2d=cast("torch.Tensor", model.t2d).clone(),
+            d2t=cast("torch.Tensor", model.d2t).clone(),
+        ),
+    )
+
+    assert torch.equal(loaded.lm_head.weight, saved_head)
+
+
+def test_new_vocab_mapping_without_verifier_raises(tmp_path: Path):
+    """lm_head cannot be rebuilt for a new t2d when the verifier is unknown."""
+    model = _make_model(DFlashDraftModel, draft_vocab_size=16)
+    model.config.speculators_config.verifier.name_or_path = None
+    model.save_pretrained(tmp_path)
+    t2d, d2t = _new_vocab_mapping()
+
+    with pytest.raises(ValueError, match="no verifier"):
+        DFlashDraftModel.from_pretrained(
+            tmp_path, local_files_only=True, t2d=t2d, d2t=d2t
+        )
