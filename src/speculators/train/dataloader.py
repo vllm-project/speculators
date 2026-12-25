@@ -21,6 +21,7 @@ from speculators.train.data import (
 from speculators.train.distributed import get_dp_rank, get_dp_size
 from speculators.train.distributed_batch_sampler import (
     MultipackDistributedBatchSamplerV2,
+    NoPackDistributedBatchSampler,
 )
 from speculators.train.hidden_states_source import (
     HiddenStatesSource,
@@ -78,14 +79,24 @@ def _setup_dataloader(
     seed: int = 0,
     pin_device: bool = True,
 ) -> DataLoader:
-    batch_sampler = MultipackDistributedBatchSamplerV2(
-        batch_max_length=total_seq_len,
-        lengths=dataset.approx_lengths,
-        num_replicas=get_dp_size(),
-        rank=get_dp_rank(),
-        seed=seed,
-        max_batches=max_batches,
-    )
+    if os.environ.get("SPECULATORS_MTP_NO_PACK", "0") == "1":
+        batch_sampler = NoPackDistributedBatchSampler(
+            lengths=dataset.approx_lengths,
+            num_replicas=get_dp_size(),
+            rank=get_dp_rank(),
+            seed=seed,
+            max_batches=max_batches,
+        )
+        logger.info("SPECULATORS_MTP_NO_PACK=1: using single-sample batches")
+    else:
+        batch_sampler = MultipackDistributedBatchSamplerV2(
+            batch_max_length=total_seq_len,
+            lengths=dataset.approx_lengths,
+            num_replicas=get_dp_size(),
+            rank=get_dp_rank(),
+            seed=seed,
+            max_batches=max_batches,
+        )
     use_workers = num_workers > 0
     return DataLoader(
         dataset,
