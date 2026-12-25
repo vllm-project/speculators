@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import threading
 from typing import Any
 
 import torch
@@ -62,3 +63,39 @@ def ensure_accelerator_context() -> None:
         torch.zeros(1, device=accelerator)
 
     _initialized_pid = pid
+
+
+_thread_ctx = threading.local()
+
+
+def ensure_thread_context(device_index: int | None = None) -> None:
+    """Bind an accelerator context in the calling thread.
+
+    Some backends (notably Mooncake's Ascend transport) require a per-thread
+    device context, unlike ``ensure_accelerator_context`` which is guarded per
+    process for forked workers. This is safe to use as a
+    ``ThreadPoolExecutor`` initializer.
+
+    ``device_index`` pins the thread to a specific device; when omitted, the
+    current device index is retained so fresh threads do not silently default
+    to device 0.
+    """
+    if getattr(_thread_ctx, "initialized", False):
+        return
+
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is None or not torch.accelerator.is_available():
+        return
+
+    with contextlib.suppress(Exception):
+        if device_index is not None:
+            torch.accelerator.set_device_index(device_index)
+        else:
+            torch.accelerator.set_device_index(
+                torch.accelerator.current_device_index()
+            )
+
+    with contextlib.suppress(Exception):
+        torch.zeros(1, device=accelerator)
+
+    _thread_ctx.initialized = True

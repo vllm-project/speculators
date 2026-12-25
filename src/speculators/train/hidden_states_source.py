@@ -1,7 +1,9 @@
 """Hidden-state acquisition for training data."""
 
 import asyncio
+import contextlib
 import logging
+import os
 import warnings
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -11,12 +13,12 @@ import openai
 import torch
 
 from hs_connectors import HiddenStatesTransfer
+from hs_connectors.device import ensure_thread_context
 from speculators.data_generation.offline import check_hidden_states
 from speculators.data_generation.vllm_client import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_REQUEST_TIMEOUT,
     ClientItem,
-    generate_hidden_states_async,
     has_multimodal_content,
 )
 from speculators.train.data_types import DatasetRecord, GenerationReceipt
@@ -150,19 +152,50 @@ class VllmHiddenStatesSource:
         if self._runner is None:
             self._runner = asyncio.Runner()
         if self._transfer_executor is None:
+            _device_index = None
+            with contextlib.suppress(Exception):
+                if torch.accelerator.is_available():
+                    _device_index = self._rank_device_index()
             self._transfer_executor = ThreadPoolExecutor(
                 max_workers=self.max_transfer_workers,
                 thread_name_prefix="speculators-hidden-state-transfer",
+                initializer=lambda: ensure_thread_context(_device_index),
             )
         self._is_setup = True
 
-    def _load_generated(
+    @staticmethod
+    def _rank_device_index() -> int:
+        """Resolve the accelerator index for this rank, defaulting to current device."""
+        rank = os.environ.get("LOCAL_RANK")
+        if rank is not None and rank.lstrip("-").isdigit():
+            return int(rank)
+        with contextlib.suppress(Exception):
+            return torch.accelerator.current_device_index()
+        return 0
+
+    @classmethod
+    def _h2d_device(cls) -> torch.device:
+        """Resolve the active accelerator/rank device for direct H2D."""
+        accelerator = torch.accelerator.current_accelerator()
+        if accelerator is None:
+            raise RuntimeError("MOONCAKE_H2D_DIRECT requires an available accelerator")
+        return torch.device(accelerator.type, cls._rank_device_index())
+
+    def load_generated(
         self,
         record: DatasetRecord,
         receipt: GenerationReceipt,
     ) -> dict[str, torch.Tensor]:
         try:
-            loaded_hs = self.transfer.get_generated(receipt.transfer_params)
+            # Direct H2D: with MOONCAKE_H2D_DIRECT=1, large tensors are copied
+            # straight into the active accelerator device without a CPU bounce.
+            _h2d = os.environ.get("MOONCAKE_H2D_DIRECT", "0") == "1"
+            if _h2d:
+                loaded_hs = self.transfer.get_generated(
+                    receipt.transfer_params, device=self._h2d_device()
+                )
+            else:
+                loaded_hs = self.transfer.get_generated(receipt.transfer_params)
             if loaded_hs is None:
                 raise ValueError(
                     f"Failed to load hidden states for handle {receipt.handle}"

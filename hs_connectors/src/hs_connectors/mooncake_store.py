@@ -9,8 +9,10 @@ response so the two sides can run on different nodes.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -30,6 +32,52 @@ _TENSOR_ALIGN = 64
 _STAGING_GRANULE = 64 << 20
 _OBJECT_NOT_FOUND = -704
 _MIN_POLL_INTERVAL = 0.001
+_H2D_DIRECT_MIN_BYTES = 256 * 1024 * 1024
+
+
+def _host_rss_gib() -> float:
+    """Host RSS of this process in GiB (diagnostics only)."""
+    try:
+        with open(f"/proc/{os.getpid()}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS"):
+                    return int(line.split()[1]) / 1048576
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
+    return -1.0
+
+
+class _StagingLease:
+    """Keep a staging buffer alive until all copies issued from it complete.
+
+    Direct H2D ``copy_`` calls are asynchronous on CUDA/NPU, so events are
+    recorded on the copy stream and awaited in ``release()`` before the buffer
+    can be reused by the next read.
+
+    For zero-copy reads, ``handle`` keeps the engine-owned buffer alive until
+    release. Without it, the Python handle could be GC'd while the raw-pointer
+    tensor view is still in use.
+    """
+
+    def __init__(self, ptr: int, buffer: Any = None, handle: Any = None):
+        self.ptr = ptr
+        self._buffer = buffer
+        self._handle = handle
+        self._events: list[Any] = []
+        self._released = False
+
+    def add_event(self, event: Any) -> None:
+        self._events.append(event)
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        for event in self._events:
+            event.synchronize()
+        self._events.clear()
+        self._buffer = None
+        self._handle = None
 
 
 class MooncakeIntegrityError(RuntimeError):
@@ -317,11 +365,14 @@ class MooncakeHiddenStatesStore:
         transfer_manifest: dict[str, Any],
         timeout: float = 120.0,
         poll_interval: float = 0.05,
+        device: Any = None,
     ) -> dict[str, torch.Tensor]:
         """Wait for and decode a sample described by ``transfer_manifest``.
 
         Mooncake contains only the packed tensor bytes. The manifest returned
-        by vLLM supplies the layout needed to reconstruct each tensor.
+        by vLLM supplies the layout needed to reconstruct each tensor. When
+        ``device`` is set, tensors of at least ``_H2D_DIRECT_MIN_BYTES`` are
+        copied directly into device memory.
         """
 
         if (manifest_version := transfer_manifest.get("version", 0)) != VERSION:
@@ -336,15 +387,31 @@ class MooncakeHiddenStatesStore:
         handle = transfer_manifest["handle"]
         tensor_specs = transfer_manifest["tensors"]
         expected_payload_size = transfer_manifest["metadata"]["total_aligned_bytes"]
-        staging_tensor = self._read_from_store(handle, expected_payload_size)
+        staging_tensor, lease = self._read_from_store(handle, expected_payload_size)
 
-        return {
-            name: self._extract_tensor(handle, name, staging_tensor, spec)
-            for name, spec in tensor_specs.items()
-        }
+        try:
+            return {
+                name: self._extract_tensor(
+                    handle,
+                    name,
+                    staging_tensor,
+                    spec,
+                    device=device,
+                    lease=lease,
+                )
+                for name, spec in tensor_specs.items()
+            }
+        finally:
+            lease.release()
 
     def _read_from_store(self, key, expected_payload_size: int = 0):
-        """Read one raw Mooncake object into the registered get buffer."""
+        """Read one raw Mooncake object and return ``(view, lease)``.
+
+        ``MOONCAKE_ZERO_COPY_GET=1`` uses ``get_buffer`` to view the object in
+        the engine's registered memory without an extra copy; otherwise the
+        object is read into the registered staging buffer via ``get_into``.
+        The view is invalid after ``lease.release()``.
+        """
         store = self._require_store()
         size = store.get_size(key)
         if not isinstance(size, int) or size < 0:
@@ -357,6 +424,37 @@ class MooncakeHiddenStatesStore:
                 f"size {expected_payload_size}"
             )
 
+        if os.environ.get("MOONCAKE_ZERO_COPY_GET", "0") == "1":
+            get_buffer = getattr(store, "get_buffer", None)
+            if get_buffer is not None:
+                try:
+                    handle = get_buffer(key)
+                except Exception:  # noqa: BLE001 - zero-copy is best effort
+                    handle = None
+                if handle is not None:
+                    _ptr = handle.ptr() if callable(handle.ptr) else handle.ptr
+                    _n = handle.size() if callable(handle.size) else handle.size
+                    if isinstance(_ptr, int) and _ptr != 0 and _n == size:
+                        if os.environ.get("TRAIN_PHASE_RSS_LOG") == "1":
+                            logger.info(
+                                "[PHASE] mooncake_get_zero key=%s len=%d ptr=%#x "
+                                "rss=%.2fG pid=%d tid=%d",
+                                key,
+                                _n,
+                                _ptr,
+                                _host_rss_gib(),
+                                os.getpid(),
+                                threading.get_ident(),
+                            )
+                        view = torch.frombuffer(
+                            (ctypes.c_ubyte * _n).from_address(_ptr),
+                            dtype=torch.uint8,
+                        )
+                        # Retain the Mooncake handle for the lifetime of the
+                        # raw-pointer view; releasing it early may invalidate
+                        # the engine-owned buffer.
+                        return view, _StagingLease(_ptr, view, handle=handle)
+
         staging = self._staging_buffer("get", size)
         received = store.get_into(key, staging.data_ptr(), size)
         if received != size:
@@ -364,14 +462,16 @@ class MooncakeHiddenStatesStore:
                 f"Mooncake get_into for key={key} returned {received}, "
                 f"expected {size} bytes"
             )
-
-        return staging[:size]
+        return staging[:size], _StagingLease(staging.data_ptr(), staging)
 
     def _process_error(self, error_handle, transfer_manifest: dict[str, Any]):
         """Read a producer error marker and raise it as an integrity error."""
-        obj = self._read_from_store(error_handle)
+        obj, lease = self._read_from_store(error_handle)
+        try:
+            raw = obj.numpy().tobytes()
+        finally:
+            lease.release()
 
-        raw = obj.numpy().tobytes()
         try:
             error_dict = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -392,8 +492,27 @@ class MooncakeHiddenStatesStore:
         )
 
     @staticmethod
+    def _record_h2d_event(tensor: torch.Tensor) -> Any | None:
+        """Record an event on the stream that ran the host-to-device copy."""
+        if tensor.device.type == "cpu":
+            return None
+        device_module = torch.get_device_module(tensor.device.type)
+        try:
+            stream = device_module.current_stream(tensor.device)
+        except TypeError:
+            stream = device_module.current_stream()
+        event = device_module.Event()
+        event.record(stream)
+        return event
+
     def _extract_tensor(
-        key: str, name: str, obj: torch.Tensor, spec: Any
+        self,
+        key: str,
+        name: str,
+        obj: torch.Tensor,
+        spec: Any,
+        device: Any = None,
+        lease: _StagingLease | None = None,
     ) -> torch.Tensor:
         """Copy one tensor out of the staging buffer, which the next get reuses."""
         try:
@@ -412,7 +531,21 @@ class MooncakeHiddenStatesStore:
                 f"offset={offset}, nbytes={nbytes}, expected_nbytes={expected}, "
                 f"object={obj.numel()} bytes"
             )
-        return obj[offset : offset + nbytes].view(dtype).view(shape).clone()
+        view = obj[offset : offset + nbytes].view(dtype).view(shape)
+
+        # Direct H2D for large tensors avoids a CPU heap copy. Do not use
+        # .to(device): the staging view can point into Mooncake-registered
+        # memory that the device allocator does not own. copy_() may be async,
+        # so the caller's lease waits on the recorded event before release.
+        if device is not None and nbytes >= _H2D_DIRECT_MIN_BYTES:
+            out = torch.empty(shape, dtype=dtype, device=device)
+            out.copy_(view)
+            event = self._record_h2d_event(out)
+            if event is not None and lease is not None:
+                lease.add_event(event)
+            return out
+
+        return view.clone()
 
     def _wait_for(
         self,

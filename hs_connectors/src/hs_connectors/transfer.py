@@ -69,9 +69,12 @@ class HiddenStatesTransfer(ABC):
 
     @abstractmethod
     def get_generated(
-        self, hs_transfer_params: dict[str, Any]
+        self, hs_transfer_params: dict[str, Any], *, device: Any = None
     ) -> dict[str, torch.Tensor] | None:
-        """Retrieve a sample using vLLM's complete transfer parameters."""
+        """Retrieve a sample using vLLM's complete transfer parameters.
+
+        ``device`` is an optional accelerator device for direct H2D backends.
+        """
 
     def delete(self, handle: str) -> None:  # noqa: B027
         """Clean up a generated sample (e.g. delete a temp file)."""
@@ -157,7 +160,7 @@ class FileTransfer(HiddenStatesTransfer):
         return _load_hs_file(path)
 
     def get_generated(
-        self, hs_transfer_params: dict[str, Any]
+        self, hs_transfer_params: dict[str, Any], *, device: Any = None  # noqa: ARG002
     ) -> dict[str, torch.Tensor] | None:
         handle = hs_transfer_params.get("hidden_states_path") or hs_transfer_params.get(
             "handle"
@@ -257,9 +260,11 @@ class FP8Transfer(FileTransfer):
         return self._dequantize(super().get_cached(file_idx))
 
     def get_generated(
-        self, hs_transfer_params: dict[str, Any]
+        self, hs_transfer_params: dict[str, Any], *, device: Any = None
     ) -> dict[str, torch.Tensor] | None:
-        return self._dequantize(super().get_generated(hs_transfer_params))
+        return self._dequantize(
+            super().get_generated(hs_transfer_params, device=device)
+        )
 
 
 def _add_argument_if_absent(
@@ -345,9 +350,9 @@ class MooncakeTransfer(HiddenStatesTransfer):
         return None
 
     def get_generated(
-        self, hs_transfer_params: dict[str, Any]
+        self, hs_transfer_params: dict[str, Any], *, device: Any = None
     ) -> dict[str, torch.Tensor] | None:
-        return self.store.get_sample(hs_transfer_params)
+        return self.store.get_sample(hs_transfer_params, device=device)
 
     def delete(self, handle: str) -> None:
         self.store.delete_sample(handle)
