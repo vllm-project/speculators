@@ -320,3 +320,51 @@ def test_save_best_persists_training_state_for_resume(
     assert resume.global_step == 12
     assert resume.current_epoch == 1
     assert resume._resume_local_step == 0
+
+
+def test_run_training_stops_outer_epoch_loop_at_max_steps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """max_steps must halt the whole run, not just the current epoch.
+
+    Regression test: ``train_epoch`` breaks mid-epoch once ``global_step``
+    reaches ``max_steps``, but the outer epoch loop in ``run_training`` used to
+    keep iterating and re-ran validation + checkpointing on an already-finished
+    model for every remaining epoch.
+    """
+    trainer = _make_minimal_trainer(tmp_path, checkpoint_freq=99, save_best=False)
+    trainer.config = trainer.config._replace(num_epochs=4, max_steps=10)
+
+    started_epochs: list[int] = []
+    validated_epochs: list[int] = []
+
+    def fake_train_epoch(epoch: int):
+        started_epochs.append(epoch)
+        # Reach the max_steps budget during the very first epoch, mirroring the
+        # real trainer where train_epoch breaks mid-epoch on the budget.
+        trainer.global_step = trainer.config.max_steps
+
+    def fake_val_epoch(epoch: int):
+        validated_epochs.append(epoch)
+        return {"loss_epoch": 0.5}
+
+    def fake_cp_save_checkpoint(_model, _opt, epoch: int | str):
+        (tmp_path / str(epoch)).mkdir(exist_ok=True)
+
+    trainer.train_epoch = fake_train_epoch
+    trainer.val_epoch = fake_val_epoch
+    monkeypatch.setattr(
+        trainer.checkpointer, "save_checkpoint", fake_cp_save_checkpoint
+    )
+    monkeypatch.setattr(
+        trainer.checkpointer,
+        "save_scheduler_state_dict",
+        lambda *_args, **_kwargs: None,
+    )
+
+    trainer.run_training()
+
+    # Only the epoch that hit the budget should have run; the remaining three
+    # epochs (1, 2, 3) must be skipped entirely.
+    assert started_epochs == [0]
+    assert validated_epochs == [0]

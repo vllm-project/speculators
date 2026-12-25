@@ -1036,3 +1036,19 @@ class Trainer:
 
             if self.is_distributed:
                 dist.barrier()
+
+            # A ``max_steps`` budget bounds the whole run, not just the current
+            # epoch: ``train_epoch`` stops mid-epoch once the budget is reached,
+            # so any further epochs would only re-run validation and checkpoint
+            # saving on an already-finished model. Stop the outer loop as well.
+            if (
+                self.config.max_steps is not None
+                and self.global_step >= self.config.max_steps
+            ):
+                root_logger.info(
+                    "Reached max_steps=%d, stopping training loop before epoch %d/%d.",
+                    self.config.max_steps,
+                    epoch + 2,
+                    n_epochs,
+                )
+                break
