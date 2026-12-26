@@ -70,6 +70,16 @@ class DFlashBackbone(nn.Module):
     def post_init(self) -> None:
         """Run variant initialization after the enclosing model initializes weights."""
 
+    def project_context(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Project target hidden states to the backbone context width."""
+        return self.hidden_norm(self.fc(target_hidden))
+
+    def compute_position_embeddings(
+        self, reference: torch.Tensor, position_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute RoPE embeddings with the dtype and device of ``reference``."""
+        return self.rotary_emb(reference, position_ids)
+
     def forward(
         self,
         token_embeddings: torch.Tensor,  # [1, num_blocks * block_size, hidden_size]
@@ -83,25 +93,31 @@ class DFlashBackbone(nn.Module):
         full_attn_mask: torch.Tensor | BlockMask | None = None,
         *,
         aux_outputs: tuple[str, ...] = (),
+        projected_context: torch.Tensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
     ) -> BackboneOutput:
-        """Run the draft blocks. ``projected_context`` has one row per source token."""
+        """Run the draft blocks.
 
-        fc_output = self.fc(target_hidden)
-        fc_output = self.hidden_norm(fc_output)
+        ``projected_context`` and ``position_embeddings`` may be supplied by a
+        caller that reuses the sequence-wide context across several forwards.
+        """
+        if projected_context is None:
+            projected_context = self.project_context(target_hidden)
         # shape: [1, total_seq_len, hidden_size]
-        available = {"projected_context": fc_output}
+        available = {"projected_context": projected_context}
         aux = {name: available[name] for name in aux_outputs}
 
-        # the hidden_states shape doesn't match position_ids but doesn't need
-        # to, as hidden_states is only used to set dtype and device in rotary_emb
-        position_embeddings = self.rotary_emb(target_hidden, position_ids)
+        if position_embeddings is None:
+            position_embeddings = self.compute_position_embeddings(
+                target_hidden, position_ids
+            )
 
         hidden = token_embeddings
         for layer_idx, layer in enumerate(self.layers):
             hidden = layer(
                 hidden_states=hidden,
-                target_hidden=fc_output,
+                target_hidden=projected_context,
                 attention_mask=sliding_window_attn_mask
                 if layer_idx in self.sliding_window_indices
                 else full_attn_mask,
