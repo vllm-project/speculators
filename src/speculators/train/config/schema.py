@@ -30,6 +30,7 @@ from speculators.data_generation.vllm_client import (
 )
 from speculators.losses import resolve_loss_config
 from speculators.models.dspine.config import DSpineSettings
+from speculators.models.mamba_attn_hybrid.config import DEFAULT_BLOCK_PATTERN
 
 # A bool that must render as an argparse ``--x/--no-x`` (``BooleanOptionalAction``)
 # even though it defaults to False. Bools defaulting to True or None get that form
@@ -608,6 +609,17 @@ class DSparkArgs(_Group):
     )
 
 
+class MambaAttnHybridArgs(_Group):
+    block_pattern: list[str] = Field(
+        default_factory=lambda: list[str](DEFAULT_BLOCK_PATTERN)
+    )
+    attn_kv_layer_ids: list[int] | None = None
+    mamba_num_heads: int = 48
+    mamba_head_dim: int = 64
+    mamba_d_state: int = 4
+    mamba_n_groups: int = 4
+
+
 class XPressArgs(_Group):
     """XPress-exclusive knobs (causal-refiner head + Jacobi consistency)."""
 
@@ -713,6 +725,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
     "dspine": DSpineArgs,
+    "mamba_attn_hybrid": MambaAttnHybridArgs,
     "xpress": XPressArgs,
     "lilicorr": LiLiCorrArgs,
     "peagle": PEagleArgs,
@@ -812,7 +825,8 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, dspine, xpress, lilicorr, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, dspine, mamba_attn_hybrid, "
+        "xpress, lilicorr, peagle, mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -840,6 +854,7 @@ class TrainConfig(BaseSettings):
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
     dspine: DSpineArgs = Field(default_factory=DSpineArgs)
+    mamba_attn_hybrid: MambaAttnHybridArgs = Field(default_factory=MambaAttnHybridArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
     lilicorr: LiLiCorrArgs = Field(default_factory=LiLiCorrArgs)
     peagle: PEagleArgs = Field(default_factory=PEagleArgs)
@@ -968,6 +983,20 @@ class TrainConfig(BaseSettings):
                 f"--draft-attn-impl=simple_flex_attention, got "
                 f"{self.data.total_seq_len}"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _resolve_mamba_attn_hybrid(self) -> "TrainConfig":
+        if self.speculator_type != "mamba_attn_hybrid" or self.draft.from_pretrained:
+            return self
+        if not self.mamba_attn_hybrid.attn_kv_layer_ids:
+            raise ValueError("--attn-kv-layer-ids is required for mamba_attn_hybrid")
+        num_layers = self.mamba_attn_hybrid.block_pattern.count("attention")
+        if len(self.mamba_attn_hybrid.attn_kv_layer_ids) != num_layers:
+            raise ValueError(
+                "Provide one --attn-kv-layer-ids entry per attention layer"
+            )
+        self.draft.num_layers = num_layers
         return self
 
     def flatten(self) -> dict[str, Any]:
