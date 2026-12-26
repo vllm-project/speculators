@@ -1,8 +1,7 @@
 """Tests for speculators.train.vocab_mapping."""
 
-import torch
-
 import pytest
+import torch
 
 from speculators.train.vocab_mapping import (
     build_vocab_mappings_from_distribution,
@@ -182,6 +181,12 @@ def test_language_shares_reject_bad_arguments():
         select_tokens_with_language_shares({"en": _EN}, 4, reserved_tokens={"ja": 1})
     with pytest.raises(ValueError, match="exceed"):
         select_tokens_with_language_shares({"en": _EN}, 4, reserved_tokens={"en": 5})
+    with pytest.raises(ValueError, match="must be >= 0"):
+        select_tokens_with_language_shares(
+            {"en": _EN, "ja": _JA}, 4, reserved_tokens={"en": 6, "ja": -2}
+        )
+    with pytest.raises(ValueError, match="must be >= 0"):
+        select_tokens_with_language_shares({"en": _EN}, 4, reserved_tokens={"en": -1})
 
 
 def test_language_token_coverage():

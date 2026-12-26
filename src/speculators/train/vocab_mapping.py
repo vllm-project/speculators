@@ -112,6 +112,34 @@ def build_vocab_mappings_from_distribution(
     return draft_to_target, target_to_draft
 
 
+def _language_quotas(
+    token_freqs: dict[str, dict[int, int]],
+    draft_vocab_size: int,
+    reserved_fraction: float,
+    reserved_tokens: dict[str, int] | None,
+) -> dict[str, int]:
+    """Check the arguments and return the number of tokens reserved per language."""
+    if not 0.0 <= reserved_fraction <= 1.0:
+        raise ValueError(
+            f"reserved_fraction must be in [0, 1], got {reserved_fraction}"
+        )
+    reserved_tokens = reserved_tokens or {}
+    unknown = set(reserved_tokens) - set(token_freqs)
+    if unknown:
+        raise ValueError(f"reserved_tokens names unknown languages: {sorted(unknown)}")
+    negative = {lang: n for lang, n in reserved_tokens.items() if n < 0}
+    if negative:
+        raise ValueError(f"reserved_tokens values must be >= 0, got {negative}")
+    even_share = int(reserved_fraction * draft_vocab_size / max(len(token_freqs), 1))
+    quotas = {lang: reserved_tokens.get(lang, even_share) for lang in token_freqs}
+    if sum(quotas.values()) > draft_vocab_size:
+        raise ValueError(
+            f"Reserved tokens ({sum(quotas.values())}) exceed draft_vocab_size "
+            f"({draft_vocab_size})."
+        )
+    return quotas
+
+
 def select_tokens_with_language_shares(
     token_freqs: dict[str, dict[int, int]],
     draft_vocab_size: int,
@@ -130,22 +158,12 @@ def select_tokens_with_language_shares(
     :param reserved_fraction: Share of ``draft_vocab_size`` reserved for the
         languages, split evenly between them.
     :param reserved_tokens: Optional per-language number of reserved tokens, which
-        replaces the even split for the languages it names.
+        replaces the even split for the languages it names. Must not be negative.
     :return: Sorted token ids, at most ``draft_vocab_size`` of them.
     """
-    if not 0.0 <= reserved_fraction <= 1.0:
-        raise ValueError(f"reserved_fraction must be in [0, 1], got {reserved_fraction}")
-    reserved_tokens = reserved_tokens or {}
-    unknown = set(reserved_tokens) - set(token_freqs)
-    if unknown:
-        raise ValueError(f"reserved_tokens names unknown languages: {sorted(unknown)}")
-    even_share = int(reserved_fraction * draft_vocab_size / max(len(token_freqs), 1))
-    quotas = {lang: reserved_tokens.get(lang, even_share) for lang in token_freqs}
-    if sum(quotas.values()) > draft_vocab_size:
-        raise ValueError(
-            f"Reserved tokens ({sum(quotas.values())}) exceed draft_vocab_size "
-            f"({draft_vocab_size})."
-        )
+    quotas = _language_quotas(
+        token_freqs, draft_vocab_size, reserved_fraction, reserved_tokens
+    )
 
     pooled: Counter[int] = Counter()
     for counts in token_freqs.values():
