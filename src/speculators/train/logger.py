@@ -316,7 +316,35 @@ class TensorBoardHandler(logging.Handler):
             )
             raise RuntimeError(msg) from e
 
-        Path.mkdir(self.tboard_init_kwargs["log_dir"], parents=True, exist_ok=True)
+        _log_dir = Path(self.tboard_init_kwargs["log_dir"])
+        if not _log_dir.is_dir():
+            _log_dir.mkdir(parents=True, exist_ok=True)
+
+        # TensorBoard's event-file writer calls tf.io.gfile.makedirs(logdir)
+        # even when the directory already exists. On CephFS that mkdir can hang
+        # in D state while the MDS lock is contended; skip the syscall when the
+        # directory is present. isdir() uses stat(), which stays responsive.
+        # Patch the resolved tensorboard.compat.tf module so the guard applies
+        # whether TensorBoard uses the stub or a real tensorflow install.
+        try:
+            from tensorboard.compat import tf as _tb_tf  # noqa: PLC0415
+
+            _tb_gfile = _tb_tf.io.gfile
+
+            if not getattr(_tb_gfile.makedirs, "_cephfs_guard", False):
+                _orig_makedirs = _tb_gfile.makedirs
+
+                def _guarded_makedirs(path, __orig=_orig_makedirs):
+                    import os as _os
+
+                    if not _os.path.isdir(path):
+                        __orig(path)
+
+                _guarded_makedirs._cephfs_guard = True
+                _tb_gfile.makedirs = _guarded_makedirs
+        except Exception:  # noqa: BLE001 - guard failure must not break logging
+            pass
+
         return SummaryWriter(**self.tboard_init_kwargs)
 
     @staticmethod
@@ -689,8 +717,10 @@ def setup_root_logger(level="INFO"):
         level=level, format="%(message)s", datefmt="[%X]", handlers=[handler]
     )
 
-    # Disable verbose HTTP response logs from httpx
-    logging.getLogger("httpx").propagate = False
+    # Quiet per-request INFO logs from httpx (one line per POST to the vLLM
+    # endpoint; the streaming loader fires them continuously). Warnings and
+    # errors still surface.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def setup_metric_logger(loggers, run_name, output_dir):

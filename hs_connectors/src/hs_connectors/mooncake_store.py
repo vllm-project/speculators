@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -22,6 +23,18 @@ import torch
 from hs_connectors.device import ensure_accelerator_context
 
 logger = logging.getLogger(__name__)
+
+
+def _host_rss_gib() -> float:
+    """Host RSS of this process in GiB (diagnostics only)."""
+    try:
+        with open(f"/proc/{os.getpid()}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS"):
+                    return int(line.split()[1]) / 1048576
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
+    return -1.0
 
 
 VERSION = 1
@@ -359,6 +372,16 @@ class MooncakeHiddenStatesStore:
 
         staging = self._staging_buffer("get", size)
         received = store.get_into(key, staging.data_ptr(), size)
+        if os.environ.get("TRAIN_PHASE_RSS_LOG") == "1":
+            logger.info(
+                "[PHASE] mooncake_get key=%s len=%d rss=%.2fG pid=%d tid=%d",
+                key,
+                size,
+                _host_rss_gib(),
+                os.getpid(),
+                threading.get_ident(),
+                extra={"override_rank0_filter": True},
+            )
         if received != size:
             raise MooncakeIntegrityError(
                 f"Mooncake get_into for key={key} returned {received}, "
