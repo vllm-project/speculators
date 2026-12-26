@@ -2,6 +2,8 @@
 
 This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, **DSpine**, **LiLiCorr**, and **MTP**, in both online and offline training modes.
 
+For **Eagle-4**, follow the data preparation steps below and use the [Eagle-4 Stage 1 training instructions](../algorithms/eagle4.md) with `--speculator-type eagle4`. Stop after training the dense draft model. Stage 1 checkpoints cannot yet be served as Eagle-4 in vLLM.
+
 > ⚠️ **Warning: P-EAGLE is deprecated**
 >
 > P-EAGLE training is scheduled for removal in Speculators 0.11. Selecting it emits a `FutureWarning`.

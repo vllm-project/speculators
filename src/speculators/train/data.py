@@ -2,7 +2,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from os import PathLike
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import torch
 from datasets import load_from_disk
@@ -96,6 +96,13 @@ class ArrowDataset(Dataset):
         return [self[index] for index in indices]
 
 
+class CaptureLayout(NamedTuple):
+    """Draft inputs come first; the teacher can reuse one of those layers."""
+
+    layer_ids: list[int]
+    teacher_index: int
+
+
 class SpeculatorsDataset(Dataset):
     """Combine Arrow records with hidden states for training."""
 
@@ -108,10 +115,12 @@ class SpeculatorsDataset(Dataset):
         hidden_states_dtype=torch.bfloat16,
         num_target_layers: int = 3,
         preprocess: Callable[[BatchType], BatchType] | None = None,
+        capture_layout: CaptureLayout | None = None,
     ):
         self.max_len = max_len
         self.hidden_size = hidden_size
         self.num_target_layers = num_target_layers
+        self.capture_layout = capture_layout
         self.preprocess = preprocess
         self.hidden_states_dtype = hidden_states_dtype
         self.records = records
@@ -153,33 +162,41 @@ class SpeculatorsDataset(Dataset):
                 reason=f"Extracted token ids do not match sample {index}"
             )
 
-        # The payload carries one entry per captured layer, ordered by layer id,
-        # and its trailing entry is the verifier's final hidden state -- the input
-        # of `verifier_lm_head`, i.e. the distilling target.
-        #
-        # The capture list normally ends one layer past the draft's target layers
-        # (launch_vllm.py appends the final layer unless it is already listed), so
-        # the payload is one entry wider than `fc` and the trailing entry is
-        # split off. When the capture list already ends at the verifier's final
-        # layer, the launcher appends nothing and the payload is exactly as wide
-        # as `fc`: every entry feeds `fc` and the trailing one doubles as the
-        # verifier's final hidden state. Any other width keeps the original
-        # behaviour of dropping the trailing entry, so no configuration that ran
-        # before this change can start failing.
-        num_payload_layers = loaded_hs["hidden_states"].shape[1]
-        if num_payload_layers == self.num_target_layers:
-            hs_features = loaded_hs["hidden_states"]
-        else:
-            hs_features = loaded_hs["hidden_states"][:, :-1]
-
+        states = loaded_hs["hidden_states"]
         seq_len = loaded_hs["token_ids"].shape[0]
+        teacher_index = -1
+        if self.capture_layout is not None:
+            expected, teacher_index = self.capture_layout
+            if states.shape != (seq_len, len(expected), self.hidden_size):
+                raise ValueError(
+                    f"Sample {record.storage_index}: expected capture layers "
+                    f"{expected} including the final verifier layer, "
+                    f"got shape {tuple(states.shape)}. "
+                    "Regenerate hidden states with --include-last-layer."
+                )
+            # Untagged vLLM captures follow verifier execution order.
+            capture_ids = sorted(expected)
+            if "layer_ids" in loaded_hs:
+                capture_ids = loaded_hs["layer_ids"].tolist()
+                if sorted(capture_ids) != sorted(expected):
+                    raise ValueError(
+                        f"Sample {record.storage_index}: expected layer IDs "
+                        f"{expected}, got {capture_ids}"
+                    )
+            if capture_ids != expected:
+                states = states[:, [capture_ids.index(layer) for layer in expected]]
+
+        # Keep the legacy split: if the teacher is also a draft input, every
+        # captured layer feeds the projection. Otherwise the last slot is extra.
+        if states.shape[1] == self.num_target_layers:
+            hs_features = states
+        else:
+            hs_features = states[:, :-1]
 
         sample = {
             "hidden_states": hs_features.flatten(1),  # [seq_len, n_feat * h]
             "input_ids": loaded_hs["token_ids"],  # [seq_len]
-            "verifier_last_hidden_states": loaded_hs["hidden_states"][
-                :, -1
-            ],  # [seq_len, hidden_size]
+            "verifier_last_hidden_states": states[:, teacher_index],
             "loss_mask": record.loss_mask,  # [seq_len]
             "lengths": torch.tensor([seq_len], dtype=torch.long),
             "position_ids": torch.arange(seq_len, dtype=torch.long),
