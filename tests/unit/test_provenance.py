@@ -98,6 +98,12 @@ class TestGitDiff:
         result = git_diff(root)
         assert isinstance(result, str)
 
+    def test_preserves_trailing_blank_context_line(self, tmp_path: Path):
+        diff = "@@ -1,2 +1,2 @@\n-old\n+new\n \n"
+        completed = subprocess.CompletedProcess(["git", "diff", "HEAD"], 0, stdout=diff)
+        with patch("speculators.provenance.subprocess.run", return_value=completed):
+            assert git_diff(tmp_path) == diff
+
     def test_fallback_on_oserror(self):
         with patch("speculators.provenance.subprocess.run", side_effect=OSError):
             assert git_diff(Path("/tmp")) is None
