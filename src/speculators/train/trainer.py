@@ -879,6 +879,9 @@ class Trainer:
         recovery = BatchRecoveryCoordinator("validation")
         for i, batch in enumerate(val_loader):
             self._maybe_val_sync(i)
+            from speculators.train.data import batch_from_ipc
+
+            batch = batch_from_ipc(batch)
             recovery.consume(
                 batch,
                 synchronize=_should_sync_recovery(i, num_batches - 1),

@@ -4,8 +4,6 @@ from os import PathLike
 from pathlib import Path
 from typing import Any, Literal
 
-import os
-
 import numpy as np
 import torch
 from datasets import load_from_disk
