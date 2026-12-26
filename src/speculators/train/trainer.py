@@ -110,27 +110,27 @@ class _StepTimer:
                             for _l in _f
                             if _l.startswith("VmRSS")
                         ) / 1048576
-                    _high_anon_kb = 0
+                    _anon_nopath_kb = 0
                     _track = False
                     with open(f"/proc/{os.getpid()}/smaps") as _f:
                         for _l in _f:
                             _h = _l.split()
                             if _h and "-" in _h[0]:
-                                _start = _h[0].split("-", 1)[0]
                                 _pathname = _h[5] if len(_h) > 5 else ""
-                                # Coarse diagnostic: anonymous high-address maps
-                                # (exclude named vsyscall/vvar/vdso mappings).
-                                _track = _start.startswith("fff") and not _pathname
+                                # Coarse diagnostic: anonymous maps with no
+                                # pathname (excludes [heap]/[stack]/[vdso]/file
+                                # mappings). Useful for host-memory leak bisect.
+                                _track = _pathname == ""
                             elif _track and _l.startswith("Size:"):
-                                _high_anon_kb += int(_h[1])
+                                _anon_nopath_kb += int(_h[1])
                                 _track = False
                     root_logger.info(
-                        "[PHASE] %s pid=%d tid=%d rss=%.2fG high_anon_fff=%.2fG",
+                        "[PHASE] %s pid=%d tid=%d rss=%.2fG anon_nopath=%.2fG",
                         name,
                         os.getpid(),
                         _th.get_ident(),
                         _rss,
-                        _high_anon_kb / 1048576,
+                        _anon_nopath_kb / 1048576,
                         extra={"override_rank0_filter": True},
                     )
                 except Exception:  # noqa: BLE001 - diagnostics only

@@ -324,10 +324,12 @@ class TensorBoardHandler(logging.Handler):
         # even when the directory already exists. On CephFS that mkdir can hang
         # in D state while the MDS lock is contended; skip the syscall when the
         # directory is present. isdir() uses stat(), which stays responsive.
+        # Patch the resolved tensorboard.compat.tf module so the guard applies
+        # whether TensorBoard uses the stub or a real tensorflow install.
         try:
-            from tensorboard.compat.tensorflow_stub import io as _tb_io  # noqa: PLC0415
+            from tensorboard.compat import tf as _tb_tf  # noqa: PLC0415
 
-            _tb_gfile = _tb_io.gfile
+            _tb_gfile = _tb_tf.io.gfile
 
             if not getattr(_tb_gfile.makedirs, "_cephfs_guard", False):
                 _orig_makedirs = _tb_gfile.makedirs
