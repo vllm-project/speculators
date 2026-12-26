@@ -45,7 +45,9 @@ from benchmark import (  # type: ignore[import-not-found]
     measured_step_window,
     report_benchmark,
     select_measured_profiles,
+    select_measured_wall_times,
     shutdown_dataloader_workers,
+    validate_step_timing_consistency,
 )
 
 # ---------------------------------------------------------------------------
@@ -90,6 +92,18 @@ def test_compute_aggregate_throughput_is_time_weighted():
     assert result["measured_time_s"] == 4.0
     assert result["rank0_tokens"] == 1000.0
     assert result["effective_rank0_tokens_per_s"] == 250.0
+
+
+def test_compute_aggregate_throughput_includes_wall_time_when_provided():
+    profiles = [
+        {"step_ms": 1000.0, "tokens_per_s": 100.0},
+        {"step_ms": 3000.0, "tokens_per_s": 300.0},
+    ]
+
+    result = compute_aggregate_throughput(profiles, wall_step_ms=[2000.0, 3000.0])
+
+    assert result["wall_time_s"] == pytest.approx(5.0)
+    assert result["effective_wall_tokens_per_s"] == pytest.approx(200.0)
 
 
 def test_shutdown_dataloader_workers():
@@ -355,6 +369,7 @@ class TestMetricCapture:
         )
         capture.emit(record)
         assert len(capture.profiles) == 1
+        assert len(capture.timestamps) == 1
         assert capture.profiles[0] is profile
 
     def test_ignores_records_without_profile(self):
@@ -413,6 +428,8 @@ class TestMetricCapture:
             )
             capture.emit(record)
         assert len(capture.profiles) == 5
+        assert len(capture.timestamps) == 5
+        assert capture.timestamps == sorted(capture.timestamps)
         assert capture.profiles[3]["step_ms"] == 3.0
 
 
@@ -550,6 +567,68 @@ class TestWarmupMeasuredSplit:
             6.0,
             7.0,
         ]
+
+
+class TestSelectMeasuredWallTimes:
+    def test_uses_inter_step_diffs_after_warmup(self):
+        timestamps = [10.0, 10.5, 11.2, 12.0, 13.5]
+        wall_ms = select_measured_wall_times(timestamps, measured_step_window(2, 3))
+        assert wall_ms == pytest.approx([700.0, 800.0, 1500.0])
+
+    def test_zero_warmup_uses_run_start_for_first_step(self):
+        timestamps = [10.4, 11.0, 11.5]
+        wall_ms = select_measured_wall_times(
+            timestamps, measured_step_window(0, 3), run_start=10.0
+        )
+        assert wall_ms == pytest.approx([400.0, 600.0, 500.0])
+
+    def test_zero_warmup_without_run_start_raises(self):
+        with pytest.raises(ValueError, match="run_start"):
+            select_measured_wall_times([1.0, 2.0], measured_step_window(0, 2))
+
+    def test_insufficient_timestamps_raises(self):
+        with pytest.raises(RuntimeError, match="got 2, requested 4"):
+            select_measured_wall_times([1.0, 2.0], measured_step_window(2, 2))
+
+
+class TestValidateStepTimingConsistency:
+    def test_matching_timings_pass(self):
+        profiles = [{"step_ms": 100.0} for _ in range(5)]
+        walls = [102.0, 99.0, 101.0, 100.5, 99.5]
+        validate_step_timing_consistency(profiles, walls)
+
+    def test_small_absolute_noise_below_floor_passes(self):
+        # Fast CPU steps can exceed 10% relative jitter with < 5 ms absolute gap.
+        profiles = [{"step_ms": 1.0} for _ in range(4)]
+        walls = [3.0, 3.0, 3.0, 3.0]
+        validate_step_timing_consistency(profiles, walls)
+
+    def test_under_reported_step_ms_raises(self):
+        # Mirrors the loop-header prefetcher artifact (477 ms vs 1443 ms wall).
+        profiles = [{"step_ms": 477.0} for _ in range(5)]
+        walls = [1443.0 for _ in range(5)]
+        with pytest.raises(RuntimeError, match="under-reports.*_StepTimer"):
+            validate_step_timing_consistency(profiles, walls)
+
+    def test_over_reported_step_ms_raises(self):
+        profiles = [{"step_ms": 1443.0} for _ in range(5)]
+        walls = [477.0 for _ in range(5)]
+        with pytest.raises(RuntimeError, match="over-reports"):
+            validate_step_timing_consistency(profiles, walls)
+
+    def test_skip_first_step_ignores_step_zero_startup_overhead(self):
+        profiles = [{"step_ms": 100.0} for _ in range(4)]
+        walls = [5000.0, 101.0, 99.0, 100.0]
+        validate_step_timing_consistency(profiles, walls, skip_first_step=True)
+
+        # Still catches real mismatch on steps 1..N when skip_first_step=True.
+        bad_walls = [5000.0, 400.0, 400.0, 400.0]
+        with pytest.raises(RuntimeError, match="under-reports"):
+            validate_step_timing_consistency(profiles, bad_walls, skip_first_step=True)
+
+    def test_length_mismatch_raises(self):
+        with pytest.raises(RuntimeError, match="does not match"):
+            validate_step_timing_consistency([{"step_ms": 10.0}], [10.0, 10.0])
 
 
 # ---------------------------------------------------------------------------
@@ -944,6 +1023,17 @@ class TestPhaseMeans:
         assert next(mean for _, label, mean, _ in phases if label == "Other") == (
             pytest.approx(overhead_ms)
         )
+
+    def test_inter_step_ms_is_drawn_without_double_counting_other(self):
+        per_step = _make_per_step()
+        for step in per_step:
+            step["inter_step_ms"] = 15.0
+            step["step_ms"] += 15.0
+        phases = _get_phase_means(per_step)
+        by_label = {label: mean for _, label, mean, _ in phases}
+        assert by_label["Inter-step"] == pytest.approx(15.0)
+        assert by_label["Other"] == pytest.approx(0.0)
+        assert sum(by_label.values()) == pytest.approx(per_step[0]["step_ms"])
 
 
 class TestKernelPie:
