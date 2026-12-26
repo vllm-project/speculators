@@ -42,6 +42,11 @@ class MambaAttnHybridSpeculatorConfig(SpeculatorModelConfig):
         default_factory=lambda: list(DEFAULT_BLOCK_PATTERN)
     )
     attn_kv_layer_ids: list[int] = Field(default_factory=list)
+    attn_rope: list[dict] | None = Field(
+        default=None,
+        description="One rope_parameters entry per draft attention layer. "
+        "Cached verifier keys are already rotated.",
+    )
     latent_fusion_layer_ids: list[int] = Field(default_factory=list)
     mamba_num_heads: int = 48
     mamba_head_dim: int = 64

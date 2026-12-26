@@ -67,6 +67,11 @@ class KVCacheHiddenStatesConnector(base.ExampleHiddenStatesConnector):
         self._kv_caches: list[torch.Tensor] = []
         self._pending_kv: dict[str, torch.Tensor] = {}
 
+    def on_new_request(self, request: Request) -> None:
+        # Recompute the full prompt so every saved KV row comes from this prefill.
+        # Hybrid models still need prefix caching enabled for block allocation.
+        request.prefix_cache_hit_limit = 0
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         super().register_kv_caches(kv_caches)
         self._kv_caches = [kv_caches[name] for name in self._kv_layer_names]

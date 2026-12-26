@@ -1,14 +1,11 @@
-from typing import ClassVar, cast
+from copy import copy
+from typing import ClassVar
 
 import torch
 from torch import nn
 from torch.nn.attention.flex_attention import create_block_mask
 from transformers import PretrainedConfig
-from transformers.models.qwen3.modeling_qwen3 import (
-    Qwen3Config,
-    Qwen3RMSNorm,
-    Qwen3RotaryEmbedding,
-)
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.losses import LossConfig
@@ -29,11 +26,15 @@ from speculators.models.mamba_attn_hybrid.model_definitions import (
     MambaSubLayer,
     MLPSubLayer,
 )
+from speculators.models.mamba_attn_hybrid.rotary import (
+    attention_rope,
+    build_rotary_tables,
+)
 from speculators.models.utils import (
     conditional_torch_compile,
-    flatten_rope_parameters,
     resolve_target_layer_ids,
     resolve_verifier_norm_class,
+    uses_gemma_style_final_norm,
 )
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.utils.loading import load_model_layers
@@ -49,6 +50,7 @@ _UNTRAINED_ROW_NORM = 1e-4
 @SpeculatorModel.register("mamba_attn_hybrid")
 class MambaAttnHybridDraftModel(DraftVocabMixin, SpeculatorModel):
     config_class = MambaAttnHybridSpeculatorConfig  # type: ignore[misc]
+    supports_gradient_checkpointing = True  # noqa: D003
     _no_split_modules = ["MambaSubLayer", "AttentionSubLayer", "MLPSubLayer"]
     _keys_to_ignore_on_load_missing = [  # type: ignore[misc]
         "embed_tokens.weight",
@@ -100,8 +102,12 @@ class MambaAttnHybridDraftModel(DraftVocabMixin, SpeculatorModel):
 
         hidden_size = tl_config.hidden_size
         self.norm = Qwen3RMSNorm(hidden_size, eps=tl_config.rms_norm_eps)
-        self.rotary_emb = Qwen3RotaryEmbedding(
-            cast("Qwen3Config", flatten_rope_parameters(tl_config))
+        if config.attn_rope is None:
+            config.attn_rope = attention_rope(tl_config, list(range(num_attention)))
+        if len(config.attn_rope) != num_attention:
+            raise ValueError("Expected one attn_rope entry per attention layer")
+        self.rotary_emb, self._rope_index = build_rotary_tables(
+            tl_config, config.attn_rope
         )
         self.fc = nn.Linear(
             len(config.latent_fusion_layer_ids) * hidden_size, hidden_size, bias=False
@@ -183,6 +189,7 @@ class MambaAttnHybridDraftModel(DraftVocabMixin, SpeculatorModel):
             raise ValueError("mamba_attn_hybrid does not support sample_from_anchor.")
         if kwargs.get("markov_head_type", "vanilla") != "vanilla":
             raise ValueError("H-Spec requires --markov-head-type vanilla")
+        verifier_config = copy(verifier_config)
         if kwargs.get("causal_attention") is not None:
             verifier_config.is_causal = kwargs["causal_attention"]
         verifier = kwargs["verifier_name_or_path"]
@@ -199,6 +206,7 @@ class MambaAttnHybridDraftModel(DraftVocabMixin, SpeculatorModel):
                 trust_remote_code=kwargs.get("trust_remote_code", False),
             ),
             attn_kv_layer_ids=kwargs["attn_kv_layer_ids"],
+            attn_rope=vars(verifier_config).pop("attn_rope", None),
             block_pattern=kwargs["block_pattern"],
             mamba_num_heads=kwargs["mamba_num_heads"],
             mamba_head_dim=kwargs["mamba_head_dim"],
@@ -224,6 +232,7 @@ class MambaAttnHybridDraftModel(DraftVocabMixin, SpeculatorModel):
 
     def init_from_verifier(self, verifier: str) -> None:
         names = ("q_proj", "k_proj", "v_proj", "q_norm", "k_norm")
+        unit_offset = uses_gemma_style_final_norm(self.config)
         weights = load_model_layers(
             [
                 f"model.layers.{layer_id}.self_attn.{name}.weight"
@@ -239,6 +248,12 @@ class MambaAttnHybridDraftModel(DraftVocabMixin, SpeculatorModel):
                 weight = weights.get(f"model.layers.{layer_id}.self_attn.{name}.weight")
                 param = getattr(layer.self_attn, name).weight
                 if weight is not None:
+                    if name == "q_proj" and weight.shape[0] == 2 * param.shape[0]:
+                        # Gated attention stores [query, gate] within each head.
+                        dim = layer.self_attn.head_dim
+                        weight = weight.unflatten(0, (-1, 2, dim))[:, 0].flatten(0, 1)
+                    if unit_offset and name in ("q_norm", "k_norm"):
+                        weight = 1.0 + weight.float()
                     param.data.copy_(weight)
                 param.requires_grad = name.endswith("proj") or weight is None
 
@@ -315,7 +330,10 @@ class MambaAttnHybridDraftModel(DraftVocabMixin, SpeculatorModel):
         block_position_ids = get_base_indices_for_anchored_blocks(
             position_ids[0, anchor_positions], block
         )
-        position_embeddings = self.rotary_emb(hidden, block_position_ids.unsqueeze(0))
+        position_embeddings = [
+            rotary(hidden, block_position_ids.unsqueeze(0))
+            for rotary in self.rotary_emb
+        ]
 
         seed = self.hidden_norm(
             self.fc(hidden_states[0, (anchor_positions - 1).clamp(min=0)])
@@ -346,7 +364,7 @@ class MambaAttnHybridDraftModel(DraftVocabMixin, SpeculatorModel):
                 hidden = layer(
                     hidden,
                     verifier_kv[self._kv_index[attention_idx]],
-                    position_embeddings,
+                    position_embeddings[self._rope_index[attention_idx]],
                     masks[layer.self_attn.sliding_window],
                 )
                 attention_idx += 1

@@ -21,6 +21,7 @@ from hs_connectors import HiddenStatesBackend
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
+from speculators.models.mamba_attn_hybrid.rotary import attention_rope
 from speculators.models.mla import mla_kwargs_from_verifier
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import (
@@ -144,6 +145,7 @@ def create_transformer_layer_config(  # noqa: C901
     full_attention_indices: list[int],
     mrope_full_head_hack: bool = True,
     trust_remote_code: bool = False,
+    attn_kv_layer_ids: list[int] | None = None,
 ) -> PretrainedConfig:
     """Build the draft decoder ``transformer_layer_config`` from shaping flags.
 
@@ -214,7 +216,8 @@ def create_transformer_layer_config(  # noqa: C901
         head_dim = mla_kwargs["qk_rope_head_dim"]
         num_key_value_heads = num_attention_heads
     elif (
-        head_dim
+        attn_kv_layer_ids is None
+        and head_dim
         and resolved_hidden_size % num_attention_heads != 0
         and resolved_hidden_size % head_dim == 0
     ):
@@ -261,6 +264,12 @@ def create_transformer_layer_config(  # noqa: C901
         layer_types=layer_types,
         **mla_kwargs,
     )
+
+    if attn_kv_layer_ids:
+        # A draft that reads verifier keys must use the source layers' frequencies.
+        config.attn_rope = attention_rope(verifier_config, attn_kv_layer_ids)
+        config.rope_parameters = config.attn_rope[0]["rope_parameters"].copy()
+        return config
 
     # New rope parameters definition introduced in transformers 5.0
     if version.parse(transformers.__version__) >= version.parse("5.0.0"):
@@ -359,7 +368,10 @@ def load_draft_transformer_layer_config(
     config_dict, _ = PretrainedConfig.get_config_dict(draft_config)
     if "transformer_layer_config" in config_dict:
         # A full speculator config was passed; use only the decoder definition.
-        config_dict = config_dict["transformer_layer_config"]
+        outer = config_dict
+        config_dict = outer["transformer_layer_config"]
+        if speculator_type == "mamba_attn_hybrid" and outer.get("attn_rope"):
+            config_dict["attn_rope"] = outer["attn_rope"]
 
     model_type = config_dict.get("model_type")
     if not model_type:
@@ -648,6 +660,11 @@ def build_draft_model(
                 sliding_window=args.sliding_window,
                 full_attention_indices=full_attention_indices,
                 mrope_full_head_hack=args.draft_mrope_full_head_hack,
+                attn_kv_layer_ids=(
+                    args.attn_kv_layer_ids
+                    if args.speculator_type == "mamba_attn_hybrid"
+                    else None
+                ),
                 trust_remote_code=args.trust_remote_code,
             )
 
