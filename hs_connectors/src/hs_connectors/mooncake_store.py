@@ -186,7 +186,10 @@ class MooncakeHiddenStatesStore:
         # while earlier ranks still hold engine memory. Use a fresh store
         # instance on every attempt with a backoff between retries.
         last_result: Any = None
-        max_attempts = int(os.environ.get("MOONCAKE_SETUP_RETRIES", "8"))
+        try:
+            max_attempts = max(1, int(os.environ.get("MOONCAKE_SETUP_RETRIES", "8")))
+        except ValueError:
+            max_attempts = 8
         for attempt in range(1, max_attempts + 1):
             store = MooncakeDistributedStore()
             ensure_accelerator_context()
@@ -294,6 +297,7 @@ class MooncakeHiddenStatesStore:
             expected_dtype = _parse_dtype(
                 transfer_manifest["handle"], name, spec["dtype"]
             )
+            expected_shape = tuple(spec["shape"])
             if isinstance(tensor, list):
                 # Chunked device tensor gathered in token slices by the
                 # connector; validate every chunk and the total byte size.
@@ -312,11 +316,21 @@ class MooncakeHiddenStatesStore:
                             f"{chunk.dtype} does not match manifest dtype "
                             f"{expected_dtype}"
                         )
+                    # Chunks split along the leading token dimension; trailing
+                    # dims must match the manifest or equal-byte wrong-shape
+                    # chunks would silently corrupt the packed payload.
+                    if chunk.ndim != len(expected_shape) or (
+                        tuple(chunk.shape[1:]) != expected_shape[1:]
+                    ):
+                        raise MooncakeIntegrityError(
+                            f"Producer tensor {name!r} chunk {idx} shape "
+                            f"{tuple(chunk.shape)} does not match manifest shape "
+                            f"{expected_shape}"
+                        )
                 actual_nbytes = sum(
                     chunk.numel() * chunk.element_size() for chunk in tensor
                 )
             else:
-                expected_shape = tuple(spec["shape"])
                 if tuple(tensor.shape) != expected_shape:
                     raise MooncakeIntegrityError(
                         f"Producer tensor {name!r} shape {tuple(tensor.shape)} does not "

@@ -422,6 +422,18 @@ def test_put_sample_rejects_chunk_byte_mismatch(store):
     assert store._store.is_exist("req-chunk-bytes") == 0
 
 
+def test_put_sample_rejects_chunk_trailing_shape_mismatch(store):
+    tensors = {"hidden_states": torch.zeros(4, 2, 8)}
+    manifest = _manifest("req-chunk-shape", tensors)
+    # Same byte count (4*2*8 == 8*1*8) but wrong trailing dimensions.
+    chunks = [torch.zeros(4, 1, 8), torch.zeros(4, 1, 8)]
+
+    with pytest.raises(MooncakeIntegrityError, match="chunk 0 shape"):
+        store.put_sample(manifest, {"hidden_states": chunks})
+
+    assert store._store.is_exist("req-chunk-shape") == 0
+
+
 def test_pickle_round_trip_clears_process_local_state(store):
     import pickle
 
@@ -519,3 +531,32 @@ def test_setup_positive_status_raises_after_retries(monkeypatch):
     assert not store.is_setup
     assert len(instances) == 3
     assert sleeps == [5.0, 10.0]
+
+
+@pytest.mark.parametrize("raw", ["0", "-3"])
+def test_setup_clamps_non_positive_retries(monkeypatch, raw):
+    instances: list = []
+    sleeps = _fake_setup_module(monkeypatch, lambda _attempt: -7, instances)
+    monkeypatch.setenv("MOONCAKE_SETUP_RETRIES", raw)
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+
+    with pytest.raises(RuntimeError, match="status=-7"):
+        store.setup()
+
+    assert len(instances) == 1
+    assert sleeps == []
+
+
+def test_setup_falls_back_to_default_retries_on_invalid_value(monkeypatch):
+    instances: list = []
+    sleeps = _fake_setup_module(monkeypatch, lambda _attempt: -7, instances)
+    monkeypatch.setenv("MOONCAKE_SETUP_RETRIES", "bogus")
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreConfig())
+
+    with pytest.raises(RuntimeError, match="status=-7"):
+        store.setup()
+
+    assert len(instances) == 8
+    assert len(sleeps) == 7
