@@ -226,6 +226,50 @@ def test_tool_role_text_part_content_is_joined(model_path):
     assert ids == [VOCAB["TOOLRESULT"], VOCAB["hello"]]
 
 
+def test_non_tool_text_parts_are_joined_for_every_role():
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "first"},
+                {"type": "text", "text": "second"},
+            ],
+        },
+    ]
+    normalized = local_render._normalize_messages(messages)
+    assert normalized[0]["content"] == "hello"
+    assert normalized[1]["content"] == "first\nsecond"
+    assert messages[0]["content"] == [{"type": "text", "text": "hello"}]
+
+
+def test_non_tool_render_uses_joined_text_part_content(model_path):
+    ids = render_conversation(
+        [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        add_generation_prompt=False,
+    )
+    assert ids == [VOCAB["USER"], VOCAB["hello"]]
+
+
+def test_developer_turn_becomes_system_when_template_lacks_developer():
+    messages = [
+        {"role": "developer", "content": "rules"},
+        {"role": "system", "content": "policy"},
+        {"role": "user", "content": "hi"},
+    ]
+    normalized = local_render._normalize_messages(messages, "{{ m.content }}")
+    assert normalized == [{"role": "system", "content": "rules\n\npolicy"}, messages[2]]
+    assert messages[0]["role"] == "developer"
+
+
+def test_developer_turn_preserved_when_template_supports_developer():
+    messages = [{"role": "developer", "content": "rules"}]
+    normalized = local_render._normalize_messages(
+        messages, "{{ 'developer' in m.role }}"
+    )
+    assert normalized[0]["role"] == "developer"
+
+
 def test_normalize_tool_call_rejects_non_function_type():
     with pytest.raises(InvalidResponseError, match="type 'function'"):
         local_render._normalize_tool_call({"type": "code", "function": {}})

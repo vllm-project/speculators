@@ -6,12 +6,12 @@ render can be reproduced in-process with ``transformers`` alone: vLLM calls
 ``tokenizer.apply_chat_template(tokenize=True)`` and truncates to
 ``truncate_prompt_tokens``, after normalizing request messages to the shape
 chat templates expect (tool_calls ``arguments`` parsed from their JSON
-string to a dict, empty ``tool_calls`` dropped, tool-role text-part content
-joined to a string). This module applies the same normalization
-(:func:`_normalize_messages`) before rendering. Token parity with the served
-endpoint is verified for text conversations against vLLM 0.30; newer vLLM
-versions may normalize additional cases (for example non-tool text-part joins
-or role normalization) that this in-process path does not yet mirror.
+string to a dict, empty ``tool_calls`` dropped, typed text-part content
+joined with ``"\\n"`` for every role, and ``developer`` turns converted to
+``system`` when the template lacks developer support). This module applies the
+same normalization (:func:`_normalize_messages`) before rendering. Token
+parity with the served endpoint is verified for text conversations against
+vLLM 0.30.
 
 Pass ``--render-endpoint local`` to ``prepare-data`` to use this instead of a
 running vLLM server. Multimodal conversations still require a server: the
@@ -163,17 +163,53 @@ def _normalize_tool_call(item: dict) -> dict:
     return item
 
 
-def _normalize_messages(messages: list[dict]) -> list[dict]:
+def _consolidate_system_messages(messages: list[dict]) -> list[dict]:
+    """Merge system messages into one leading system message like vLLM."""
+    system_contents: list[str] = []
+    non_system: list[dict] = []
+    needs_consolidation = False
+    for i, msg in enumerate(messages):
+        if msg.get("role") == "system":
+            if i > 0 or system_contents:
+                needs_consolidation = True
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                parts = [
+                    part.get("text", "") if isinstance(part, dict) else part
+                    for part in content
+                    if (isinstance(part, dict) and "text" in part)
+                    or isinstance(part, str)
+                ]
+                content = "\n".join(parts)
+            if content:
+                system_contents.append(content)
+        else:
+            non_system.append(msg)
+    if not needs_consolidation:
+        return messages
+    return [{"role": "system", "content": "\n\n".join(system_contents)}, *non_system]
+
+
+def _normalize_messages(
+    messages: list[dict], chat_template: str | None = None
+) -> list[dict]:
     """Replicate vLLM's server-side message normalization before the template.
 
     The render endpoint does not hand the request messages straight to the
     chat template: ``_postprocess_messages`` and the message parser first
     coerce them to the shape templates expect (see vLLM
-    ``entrypoints/chat_utils.py``). The same coercion must happen in-process,
-    or the two backends render the same conversation differently -- e.g. GLM
-    templates call ``arguments.items()``, so tool_calls arguments that
-    arrive as a JSON string (the OpenAI wire format) fail locally but render
-    fine through the server, which parses them to a dict first.
+    ``entrypoints/chat_utils.py`` and ``renderers/hf.py``). The same coercion
+    must happen in-process, or the two backends render the same conversation
+    differently -- e.g. GLM templates call ``arguments.items()``, so
+    tool_calls arguments that arrive as a JSON string (the OpenAI wire format)
+    fail locally but render fine through the server, which parses them to a
+    dict first.
+
+    Under vLLM's default string content format, text-part content is joined
+    with ``"\\n"`` for every role; structured parts are left for the template.
+    When a ``developer`` turn is present and the chat template does not
+    mention ``developer``, vLLM converts it to ``system`` and consolidates
+    system messages.
 
     Returns a shallow copy of every message so the caller's data (reused
     across the per-turn renders) is never mutated.
@@ -182,6 +218,24 @@ def _normalize_messages(messages: list[dict]) -> list[dict]:
     for message in messages:
         msg = dict(message)
         role = msg.get("role")
+
+        # Typed text parts become a plain string for every role; structured
+        # (multimodal) parts are kept as a list for the template.
+        content = msg.get("content")
+        if isinstance(content, list):
+            has_non_text = any(
+                not (
+                    (isinstance(item, dict) and item.get("type") == "text")
+                    or isinstance(item, str)
+                )
+                for item in content
+            )
+            if not has_non_text:
+                texts = [
+                    item.get("text", "") if isinstance(item, dict) else item
+                    for item in content
+                ]
+                msg["content"] = "\n".join(texts)
 
         if role == "assistant":
             # A `reasoning` field is aliased to `reasoning_content`, the key
@@ -198,24 +252,25 @@ def _normalize_messages(messages: list[dict]) -> list[dict]:
                 else:
                     msg["tool_calls"] = [_normalize_tool_call(tc) for tc in tool_calls]
 
-        elif role == "tool":
-            # Tool-role content sent as OpenAI text parts becomes a plain
-            # string; structured (non-text) parts are kept for the template.
-            content = msg.get("content")
-            if isinstance(content, list):
-                has_non_text = any(
-                    isinstance(item, dict) and item.get("type") != "text"
-                    for item in content
-                )
-                if not has_non_text:
-                    texts = [
-                        item.get("text", "")
-                        for item in content
-                        if isinstance(item, dict) and item.get("type") == "text"
-                    ]
-                    msg["content"] = "\n".join(texts) if texts else ""
-
         normalized.append(msg)
+
+    if (
+        chat_template is not None
+        and any(msg.get("role") == "developer" for msg in normalized)
+        and not (
+            '"developer"' in chat_template or "'developer'" in chat_template
+        )
+    ):
+        converted: list[dict] = []
+        for msg in normalized:
+            if msg.get("role") == "developer":
+                new_msg = dict(msg)
+                new_msg["role"] = "system"
+                new_msg.pop("tools", None)
+                converted.append(new_msg)
+            else:
+                converted.append(msg)
+        normalized = _consolidate_system_messages(converted)
     return normalized
 
 
@@ -260,7 +315,7 @@ def render_conversation(
     tokenizer = _load_renderer()
     try:
         token_ids = tokenizer.apply_chat_template(
-            _normalize_messages(messages),
+            _normalize_messages(messages, getattr(tokenizer, "chat_template", None)),
             add_generation_prompt=add_generation_prompt,
             tools=tools,
             tokenize=True,
