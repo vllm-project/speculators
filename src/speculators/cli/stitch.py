@@ -40,12 +40,18 @@ from rich.progress import (
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from speculators.convert.mtp import MTP_EXACT_REMAP, MTP_PREFIX_REMAP
+from speculators.convert.mtp import (
+    GLM_MTP_EXACT_REMAP,
+    MTP_EXACT_REMAP,
+    MTP_PREFIX_REMAP,
+    find_glm_mtp_layer_index,
+)
 
 console = Console()
 
 INVERSE_MTP_EXACT_REMAP = {v: k for k, v in MTP_EXACT_REMAP.items()}
 INVERSE_MTP_PREFIX_REMAP = [(dst, src) for src, dst in MTP_PREFIX_REMAP]
+INVERSE_GLM_MTP_EXACT_REMAP = {v: k for k, v in GLM_MTP_EXACT_REMAP.items()}
 
 _FROZEN_KEYS = {"embed_tokens.weight", "lm_head.weight"}
 
@@ -73,14 +79,34 @@ def _bar() -> Progress:
     )
 
 
-def _remap_key(key: str) -> str:
+def _remap_key(key: str, *, glm_layer_index: int | None = None) -> str:
     """Map a speculators-format weight key back to its native HF name."""
+    if glm_layer_index is not None:
+        if key in INVERSE_GLM_MTP_EXACT_REMAP:
+            return f"model.layers.{glm_layer_index}.{INVERSE_GLM_MTP_EXACT_REMAP[key]}"
+        prefix = "mtp_layers.0."
+        if key.startswith(prefix):
+            return f"model.layers.{glm_layer_index}.{key[len(prefix) :]}"
     if key in INVERSE_MTP_EXACT_REMAP:
         return INVERSE_MTP_EXACT_REMAP[key]
     for src, dst in INVERSE_MTP_PREFIX_REMAP:
         if key.startswith(src):
             return dst + key[len(src) :]
     return key
+
+
+def _verifier_glm_layer_index(verifier_path: Path) -> int | None:
+    """Return the GLM MTP layer index present in a local verifier checkpoint."""
+    index_path = verifier_path / "model.safetensors.index.json"
+    if index_path.exists():
+        with index_path.open() as f:
+            keys = list(json.load(f)["weight_map"])
+        return find_glm_mtp_layer_index(keys)
+    single = verifier_path / "model.safetensors"
+    if single.exists():
+        with safe_open(str(single), framework="pt") as f:
+            return find_glm_mtp_layer_index(list(f.keys()))
+    return None
 
 
 def _filter_frozen_keys(
@@ -290,7 +316,10 @@ def stitch(
         )
 
     weights = _unfuse_moe_experts(weights)
-    native_weights = {_remap_key(k): v for k, v in weights.items()}
+    glm_layer_index = _verifier_glm_layer_index(verifier_path)
+    native_weights = {
+        _remap_key(k, glm_layer_index=glm_layer_index): v for k, v in weights.items()
+    }
     console.print(f"  Remapped [cyan]{len(native_weights)}[/] keys to native format")
 
     if output_path.exists():

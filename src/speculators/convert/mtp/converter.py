@@ -12,6 +12,7 @@ and lm_head are loaded from the verifier at runtime via
 
 import json
 import re
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import torch
@@ -32,6 +33,17 @@ __all__ = ["MTPConverter"]
 
 _MTP_PREFIX = "mtp."
 
+_GLM_LAYER_KEY_PATTERN = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+
+GLM_MTP_EXACT_REMAP: dict[str, str] = {
+    "eh_proj.weight": "mtp_layers.0.input_proj.weight",
+    "enorm.weight": "mtp_layers.0.token_layernorm.weight",
+    "hnorm.weight": "mtp_layers.0.hidden_layernorm.weight",
+    "shared_head.norm.weight": "mtp_layers.0.final_layernorm.weight",
+}
+# The shared LM head is frozen and loaded from the verifier at runtime.
+_GLM_FROZEN_SUFFIXES = ("shared_head.head.",)
+
 MTP_EXACT_REMAP: dict[str, str] = {
     "mtp.fc.weight": "mtp_layers.0.input_proj.weight",
     "mtp.norm.weight": "mtp_layers.0.final_layernorm.weight",
@@ -46,6 +58,32 @@ MTP_PREFIX_REMAP: list[tuple[str, str]] = [
 _EXPERT_PATTERN = re.compile(
     r"^(.+\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$"
 )
+
+
+def find_glm_mtp_layer_index(keys: Iterable[str]) -> int | None:
+    """Return the GLM decoder layer index that holds the native MTP head.
+
+    GLM-MoE-DSA stores its MTP head on the extra decoder layer after the main
+    stack (``model.layers.{num_hidden_layers}.*``) using DeepSeek-style names
+    (``eh_proj``, ``enorm``, ``hnorm``, ``shared_head.norm``) rather than a
+    ``mtp.`` prefix.
+    """
+    markers = set(GLM_MTP_EXACT_REMAP)
+    found: dict[int, set[str]] = {}
+    for key in keys:
+        match = _GLM_LAYER_KEY_PATTERN.match(key)
+        if match is None or match.group(2) not in markers:
+            continue
+        found.setdefault(int(match.group(1)), set()).add(match.group(2))
+    complete = sorted(index for index, seen in found.items() if seen == markers)
+    if not complete:
+        return None
+    if len(complete) > 1:
+        raise ValueError(
+            "Multiple GLM MTP layers found at indices "
+            f"{complete}; expected a single MTP head."
+        )
+    return complete[0]
 
 
 class MTPConverter:
@@ -70,9 +108,9 @@ class MTPConverter:
 
         local_path = ensure_checkpoint_is_local(input_path, cache_dir)
         all_keys = list_checkpoint_keys(local_path)
-        self._verify_mtp_format(all_keys)
+        source = self._verify_mtp_format(all_keys)
 
-        weights = self._extract_weights(local_path, all_keys)
+        weights = self._extract_weights(local_path, all_keys, source)
         weights = self._fuse_moe_experts(weights)
         logger.info(f"Extracted {len(weights)} MTP weight tensors")
         return weights
@@ -103,16 +141,29 @@ class MTPConverter:
         if validate:
             self._validate(saved_path)
 
-    def _verify_mtp_format(self, keys: list[str]) -> None:
-        if not any(k.startswith(_MTP_PREFIX) for k in keys):
-            raise ValueError(
-                f"No keys with prefix '{_MTP_PREFIX}' found. "
-                "This converter requires checkpoints with native "
-                "MTP layers (e.g. Qwen3-Next, Qwen3.5, Qwen3.5-MoE)."
-            )
+    def _verify_mtp_format(self, keys: list[str]) -> tuple[str, int | None]:
+        if any(k.startswith(_MTP_PREFIX) for k in keys):
+            return "mtp", None
+        glm_index = find_glm_mtp_layer_index(keys)
+        if glm_index is not None:
+            return "glm", glm_index
+        raise ValueError(
+            f"No keys with prefix '{_MTP_PREFIX}' found and no GLM-MoE-DSA "
+            "MTP layer found. This converter requires checkpoints with native "
+            "MTP layers (e.g. Qwen3-Next, Qwen3.5, Qwen3.5-MoE, or a "
+            "GLM-MoE-DSA checkpoint whose extra decoder layer has "
+            f"{sorted(GLM_MTP_EXACT_REMAP)})."
+        )
 
     @staticmethod
-    def _remap_key(key: str) -> str:
+    def _remap_key(key: str, *, glm_layer_index: int | None = None) -> str:
+        if glm_layer_index is not None:
+            prefix = f"model.layers.{glm_layer_index}."
+            if key.startswith(prefix):
+                suffix = key[len(prefix) :]
+                if suffix in GLM_MTP_EXACT_REMAP:
+                    return GLM_MTP_EXACT_REMAP[suffix]
+                return f"mtp_layers.0.{suffix}"
         if key in MTP_EXACT_REMAP:
             return MTP_EXACT_REMAP[key]
         for src, dst in MTP_PREFIX_REMAP:
@@ -186,20 +237,41 @@ class MTPConverter:
         return non_expert
 
     def _extract_weights(
-        self, checkpoint_dir: Path, all_keys: list[str]
+        self,
+        checkpoint_dir: Path,
+        all_keys: list[str],
+        source: tuple[str, int | None] = ("mtp", None),
     ) -> dict[str, torch.Tensor]:
-        needed = {k for k in all_keys if k.startswith(_MTP_PREFIX)}
+        layout, glm_layer_index = source
+        if layout == "mtp":
+            needed = {k for k in all_keys if k.startswith(_MTP_PREFIX)}
+        else:
+            prefix = f"model.layers.{glm_layer_index}."
+            needed = {
+                k
+                for k in all_keys
+                if k.startswith(prefix)
+                and not k[len(prefix) :].startswith(_GLM_FROZEN_SUFFIXES)
+            }
+
+        def remap(key: str) -> str:
+            return self._remap_key(
+                key,
+                glm_layer_index=glm_layer_index if layout == "glm" else None,
+            )
 
         index_path = checkpoint_dir / "model.safetensors.index.json"
         if index_path.exists():
-            return self._extract_from_shards(checkpoint_dir, index_path, needed)
+            return self._extract_from_shards(
+                checkpoint_dir, index_path, needed, remap=remap
+            )
 
         single = checkpoint_dir / "model.safetensors"
         if single.exists():
             weights: dict[str, torch.Tensor] = {}
             with safe_open(str(single), framework="pt") as f:
                 for key in needed & set(f.keys()):
-                    weights[self._remap_key(key)] = f.get_tensor(key)
+                    weights[remap(key)] = f.get_tensor(key)
             return weights
 
         raise FileNotFoundError(
@@ -212,6 +284,8 @@ class MTPConverter:
         checkpoint_dir: Path,
         index_path: Path,
         needed_keys: set[str],
+        *,
+        remap: Callable[[str], str] | None = None,
     ) -> dict[str, torch.Tensor]:
         with index_path.open() as f:
             weight_map: dict[str, str] = json.load(f)["weight_map"]
@@ -227,7 +301,9 @@ class MTPConverter:
             logger.debug(f"Reading {len(keys)} key(s) from shard {shard_filename}")
             with safe_open(str(shard_path), framework="pt") as f:
                 for key in keys:
-                    weights[self._remap_key(key)] = f.get_tensor(key)
+                    weights[remap(key) if remap else self._remap_key(key)] = (
+                        f.get_tensor(key)
+                    )
 
         return weights
 

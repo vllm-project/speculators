@@ -185,7 +185,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 ### Attention Backend Arguments
 
-- **`--draft-attn-impl`** (str, default: `"simple_flex_attention"`) Attention implementation for draft layers. Options: `simple_flex_attention`, `sdpa`, `eager`. Use `sdpa` or `eager` on hardware where flex attention is unavailable (e.g. Ascend NPU). Applies to Eagle3, P-EAGLE, and DFlash-family models. Not supported for MTP.
+- **`--draft-attn-impl`** (str, default: `"simple_flex_attention"`) Attention implementation for draft layers. Options: `simple_flex_attention`, `sdpa`, `eager`. Use `sdpa` or `eager` on hardware where flex attention is unavailable (e.g. Ascend NPU). Applies to Eagle3, P-EAGLE, DFlash-family models, and GLM-MoE-DSA MTP (where `sdpa` or `eager` is required; `simple_flex_attention` is rejected by the DSA indexer). Other MTP families ignore this flag.
 
 ### DFlash-Specific Arguments
 
