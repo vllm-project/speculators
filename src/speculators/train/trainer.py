@@ -77,6 +77,45 @@ def _accumulate_metrics(
         accumulated[key] = detached if previous is None else previous + detached
 
 
+def _log_phase_rss(name: str) -> None:
+    """Opt-in host-RSS / anonymous-mapped probe for host-memory leak bisection.
+
+    Reads /proc on Linux; silently skipped elsewhere. Called only when
+    ``TRAIN_PHASE_RSS_LOG=1``.
+    """
+    import threading as _th  # noqa: PLC0415
+
+    try:
+        with open(f"/proc/{os.getpid()}/status") as _f:
+            _rss = next(
+                int(_l.split()[1]) for _l in _f if _l.startswith("VmRSS")
+            ) / 1048576
+        _anon_nopath_kb = 0
+        _track = False
+        with open(f"/proc/{os.getpid()}/smaps") as _f:
+            for _l in _f:
+                _h = _l.split()
+                if _h and "-" in _h[0]:
+                    _pathname = _h[5] if len(_h) > 5 else ""
+                    # Coarse diagnostic: anonymous maps with no pathname
+                    # (excludes [heap]/[stack]/[vdso]/file mappings).
+                    _track = _pathname == ""
+                elif _track and _l.startswith("Size:"):
+                    _anon_nopath_kb += int(_h[1])
+                    _track = False
+        root_logger.info(
+            "[PHASE] %s pid=%d tid=%d rss=%.2fG anon_nopath=%.2fG",
+            name,
+            os.getpid(),
+            _th.get_ident(),
+            _rss,
+            _anon_nopath_kb / 1048576,
+            extra={"override_rank0_filter": True},
+        )
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
+
+
 class _StepTimer:
     # Profile a complete optimizer update, including every accumulation microbatch.
     # Synchronization makes phase timings explicit but adds profiling overhead.
@@ -99,42 +138,7 @@ class _StepTimer:
             torch.accelerator.synchronize()
             self._marks[name] = time.perf_counter()
             if os.environ.get("TRAIN_PHASE_RSS_LOG") == "1":
-                # Opt-in host-RSS / mapped-GB probe for host-memory leak
-                # bisection. Reads /proc on Linux; silently skipped elsewhere.
-                import threading as _th
-
-                try:
-                    with open(f"/proc/{os.getpid()}/status") as _f:
-                        _rss = next(
-                            int(_l.split()[1])
-                            for _l in _f
-                            if _l.startswith("VmRSS")
-                        ) / 1048576
-                    _anon_nopath_kb = 0
-                    _track = False
-                    with open(f"/proc/{os.getpid()}/smaps") as _f:
-                        for _l in _f:
-                            _h = _l.split()
-                            if _h and "-" in _h[0]:
-                                _pathname = _h[5] if len(_h) > 5 else ""
-                                # Coarse diagnostic: anonymous maps with no
-                                # pathname (excludes [heap]/[stack]/[vdso]/file
-                                # mappings). Useful for host-memory leak bisect.
-                                _track = _pathname == ""
-                            elif _track and _l.startswith("Size:"):
-                                _anon_nopath_kb += int(_h[1])
-                                _track = False
-                    root_logger.info(
-                        "[PHASE] %s pid=%d tid=%d rss=%.2fG anon_nopath=%.2fG",
-                        name,
-                        os.getpid(),
-                        _th.get_ident(),
-                        _rss,
-                        _anon_nopath_kb / 1048576,
-                        extra={"override_rank0_filter": True},
-                    )
-                except Exception:  # noqa: BLE001 - diagnostics only
-                    pass
+                _log_phase_rss(name)
             if torch.accelerator.is_available():
                 acc = torch.accelerator.current_accelerator()
                 # torch.accelerator.memory_allocated() may raise on backends
