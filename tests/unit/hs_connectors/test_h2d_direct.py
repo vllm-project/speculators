@@ -5,7 +5,9 @@ the 256 MiB direct-H2D threshold, and lease lifetime across asynchronous
 host-to-device copies.
 """
 
+import asyncio
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -21,6 +23,7 @@ from hs_connectors.mooncake_store import (  # noqa: E402
     MooncakeStoreConfig,
 )
 from speculators.train.data_types import DatasetRecord, GenerationReceipt  # noqa: E402
+import speculators.train.hidden_states_source as hidden_states_source  # noqa: E402
 from speculators.train.hidden_states_source import VllmHiddenStatesSource  # noqa: E402
 
 
@@ -424,6 +427,45 @@ def test_load_generated_default_keeps_transfer_signature(monkeypatch):
     receipt = GenerationReceipt("handle-2", {"handle": "handle-2"})
 
     out = source.load_generated(record, receipt)
+    assert out["hidden_states"].shape == (3, 4)
+
+
+def test_worker_submits_renamed_load_generated(monkeypatch):
+    """generate_and_transfer must submit the renamed load_generated method."""
+    monkeypatch.delenv("MOONCAKE_H2D_DIRECT", raising=False)
+
+    async def _fake_generate(*_args, **_kwargs):
+        return "handle-3", {"handle": "handle-3"}
+
+    monkeypatch.setattr(
+        hidden_states_source, "generate_hidden_states_async", _fake_generate
+    )
+    monkeypatch.setattr(hidden_states_source, "build_client_item", lambda _record: {})
+
+    class _Transfer:
+        def get_generated(self, transfer_params):
+            return {
+                "token_ids": torch.tensor([1, 2, 3]),
+                "hidden_states": torch.zeros(3, 4),
+            }
+
+        def delete(self, handle):
+            return None
+
+    source = VllmHiddenStatesSource(
+        transfer=_Transfer(),  # type: ignore[arg-type]
+        model="model",
+    )
+    record = DatasetRecord(
+        input_ids=torch.tensor([1, 2, 3]),
+        storage_index=3,
+        loss_mask=torch.tensor([1, 1, 1]),
+        seq_len=3,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        out = asyncio.Runner().run(source._worker(None, record, executor))
+
     assert out["hidden_states"].shape == (3, 4)
 
 

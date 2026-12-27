@@ -19,6 +19,7 @@ from speculators.data_generation.vllm_client import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_REQUEST_TIMEOUT,
     ClientItem,
+    generate_hidden_states_async,
     has_multimodal_content,
 )
 from speculators.train.data_types import DatasetRecord, GenerationReceipt
@@ -292,7 +293,7 @@ class VllmHiddenStatesSource:
                 max_retries=self.max_retries,
             )
             receipt = GenerationReceipt(handle, transfer_params)
-            future = transfer_executor.submit(self._load_generated, record, receipt)
+            future = transfer_executor.submit(self.load_generated, record, receipt)
             while not future.done():  # noqa: ASYNC110 - keep request tasks running
                 await asyncio.sleep(0.001)
             return future.result()
