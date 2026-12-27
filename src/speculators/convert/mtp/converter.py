@@ -335,10 +335,20 @@ class MTPConverter:
                 architectures=verifier_config_dict.get("architectures", []),
             ),
         )
-        return MTPSpeculatorConfig(
+        config = MTPSpeculatorConfig(
             transformer_layer_config=source_config,  # type: ignore[arg-type]
             speculators_config=speculators_config,
         )
+        # transformers does not serialize ``_attn_implementation``; set the
+        # GLM default here so conversion and later loads construct the layer
+        # with a backend it accepts (see MTPDraftModel.__init__ for reload).
+        tlc = config.transformer_layer_config
+        if (
+            getattr(tlc, "model_type", None) == "glm_moe_dsa"
+            and tlc._attn_implementation is None  # noqa: SLF001
+        ):
+            tlc._attn_implementation = "sdpa"  # noqa: SLF001
+        return config
 
     def _save(
         self,

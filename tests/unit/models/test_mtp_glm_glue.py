@@ -12,6 +12,7 @@ from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (
     GlmMoeDsaRotaryEmbedding,
 )
 
+from speculators.convert.mtp.converter import MTPConverter
 from speculators.models.eagle3.attention import extend_dense_mask_for_draft_tokens
 from speculators.models.mtp.core import _TTTCache
 from speculators.models.mtp.glm_glue import GlmMTPLayer
@@ -162,9 +163,7 @@ def test_cache_is_updated_and_indexer_keys_accumulate(layer, config):
     assert cache.new_indexer_k.shape[0] == BATCH
     assert cache.new_indexer_k.shape[1] == SEQ_LEN
 
-    next_cache = _TTTCache(
-        [cache.new_k], [cache.new_v], [cache.new_indexer_k]
-    )
+    next_cache = _TTTCache([cache.new_k], [cache.new_v], [cache.new_indexer_k])
     base_mask = torch.zeros(BATCH, 1, SEQ_LEN, SEQ_LEN)
     next_mask = extend_dense_mask_for_draft_tokens(base_mask, SEQ_LEN)
     with torch.no_grad():
@@ -200,3 +199,23 @@ def test_flex_attention_is_rejected(config):
     config._attn_implementation = "simple_flex_attention"
     with pytest.raises(ValueError, match="sdpa or eager"):
         GlmMTPLayer(config, layer_idx=0)
+
+
+def test_mtp_converter_defaults_glm_attn_impl_to_sdpa(monkeypatch):
+    """Converting a GLM config without _attn_implementation selects sdpa."""
+    source_config = make_tiny_config().to_dict()
+    source_config.pop("_attn_implementation", None)
+    verifier_config = {
+        "hidden_size": HIDDEN,
+        "architectures": ["GlmMoeDsaForCausalLM"],
+    }
+    monkeypatch.setattr(
+        "speculators.convert.mtp.converter.PretrainedConfig.get_config_dict",
+        staticmethod(lambda *args, **kwargs: (verifier_config, None)),
+    )
+
+    config = MTPConverter()._build_config(
+        source_config, "dummy-glm-verifier", num_speculative_steps=1
+    )
+
+    assert config.transformer_layer_config._attn_implementation == "sdpa"

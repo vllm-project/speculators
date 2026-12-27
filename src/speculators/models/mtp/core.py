@@ -32,6 +32,23 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["MTPDraftModel", "compute_step_weights"]
 
+
+def _resolve_mtp_attn_implementation(config: PretrainedConfig) -> str:
+    """Pick the default attention backend when the config sets none.
+
+    GLM-MoE-DSA rejects ``simple_flex_attention``; use ``sdpa`` (a dense mask
+    for GLM's short draft step) unless the caller picked another backend.
+    """
+    impl = getattr(config, "_attn_implementation", None)
+    if impl is not None:
+        return impl
+    return (
+        "sdpa"
+        if getattr(config, "model_type", None) == "glm_moe_dsa"
+        else "simple_flex_attention"
+    )
+
+
 _QWEN3_5_MODEL_TYPES = {"qwen3_5_text", "qwen3_5_moe_text"}
 _QWEN3_5_MROPE_POSITION_ID_RANK = 3
 _QWEN3_5_MROPE_SECTIONS = 3
@@ -196,12 +213,12 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
 
     def __init__(self, config: MTPSpeculatorConfig) -> None:
         # Same attention backends as Eagle3: flex by default, sdpa / eager (dense
-        # masks) for hardware without flex attention.
-        if config.transformer_layer_config._attn_implementation is None:  # noqa: SLF001
-            config.transformer_layer_config._attn_implementation = (  # noqa: SLF001
-                "simple_flex_attention"
-            )
-        self._attn_impl = config.transformer_layer_config._attn_implementation  # noqa: SLF001
+        # masks) for hardware without flex attention. GLM-MoE-DSA rejects flex,
+        # so it defaults to sdpa (also re-applied on load since HF configs do
+        # not serialize ``_attn_implementation``).
+        tlc = config.transformer_layer_config
+        tlc._attn_implementation = _resolve_mtp_attn_implementation(tlc)  # noqa: SLF001
+        self._attn_impl = tlc._attn_implementation  # noqa: SLF001
         self._create_mask_fn = (
             create_block_mask
             if self._attn_impl == "simple_flex_attention"
