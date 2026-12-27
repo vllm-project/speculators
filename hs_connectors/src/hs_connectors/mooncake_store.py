@@ -432,28 +432,34 @@ class MooncakeHiddenStatesStore:
                 except Exception:  # noqa: BLE001 - zero-copy is best effort
                     handle = None
                 if handle is not None:
-                    _ptr = handle.ptr() if callable(handle.ptr) else handle.ptr
-                    _n = handle.size() if callable(handle.size) else handle.size
-                    if isinstance(_ptr, int) and _ptr != 0 and _n == size:
-                        if os.environ.get("TRAIN_PHASE_RSS_LOG") == "1":
-                            logger.info(
-                                "[PHASE] mooncake_get_zero key=%s len=%d ptr=%#x "
-                                "rss=%.2fG pid=%d tid=%d",
-                                key,
-                                _n,
-                                _ptr,
-                                _host_rss_gib(),
-                                os.getpid(),
-                                threading.get_ident(),
+                    ptr_attr = getattr(handle, "ptr", None)
+                    size_attr = getattr(handle, "size", None)
+                    if ptr_attr is not None and size_attr is not None:
+                        try:
+                            _ptr = ptr_attr() if callable(ptr_attr) else ptr_attr
+                            _n = size_attr() if callable(size_attr) else size_attr
+                        except Exception:  # noqa: BLE001 - zero-copy is best effort
+                            _ptr, _n = None, None
+                        if isinstance(_ptr, int) and _ptr != 0 and _n == size:
+                            if os.environ.get("TRAIN_PHASE_RSS_LOG") == "1":
+                                logger.info(
+                                    "[PHASE] mooncake_get_zero key=%s len=%d ptr=%#x "
+                                    "rss=%.2fG pid=%d tid=%d",
+                                    key,
+                                    _n,
+                                    _ptr,
+                                    _host_rss_gib(),
+                                    os.getpid(),
+                                    threading.get_ident(),
+                                )
+                            view = torch.frombuffer(
+                                (ctypes.c_ubyte * _n).from_address(_ptr),
+                                dtype=torch.uint8,
                             )
-                        view = torch.frombuffer(
-                            (ctypes.c_ubyte * _n).from_address(_ptr),
-                            dtype=torch.uint8,
-                        )
-                        # Retain the Mooncake handle for the lifetime of the
-                        # raw-pointer view; releasing it early may invalidate
-                        # the engine-owned buffer.
-                        return view, _StagingLease(_ptr, view, handle=handle)
+                            # Retain the Mooncake handle for the lifetime of the
+                            # raw-pointer view; releasing it early may invalidate
+                            # the engine-owned buffer.
+                            return view, _StagingLease(_ptr, view, handle=handle)
 
         staging = self._staging_buffer("get", size)
         received = store.get_into(key, staging.data_ptr(), size)

@@ -163,6 +163,31 @@ def test_zero_copy_get_buffer_path_and_diagnostics(monkeypatch):
     assert torch.equal(out["hidden_states"], tensors["hidden_states"])
 
 
+def test_zero_copy_falls_back_when_handle_shape_is_invalid(monkeypatch):
+    """A get_buffer handle without ptr/size should fall back to get_into."""
+    monkeypatch.setenv("MOONCAKE_ZERO_COPY_GET", "1")
+    store = _make_store()
+    tensors = {"hidden_states": torch.arange(16, dtype=torch.float32)}
+    manifest = _manifest("req-bad-handle", tensors)
+    store.put_sample(manifest, tensors)
+
+    class _BadHandle:
+        pass
+
+    def bad_get_buffer(key):
+        store._store.get_buffer_calls += 1
+        assert key in store._store.objects
+        return _BadHandle()
+
+    store._store.get_buffer = bad_get_buffer
+
+    out = store.get_sample(manifest)
+
+    assert store._store.get_buffer_calls == 1
+    assert store._store.get_into_calls == 1
+    assert torch.equal(out["hidden_states"], tensors["hidden_states"])
+
+
 def test_zero_copy_lease_retains_handle_until_release(monkeypatch):
     """Zero-copy reads must keep the Mooncake handle alive for the view."""
     monkeypatch.setenv("MOONCAKE_ZERO_COPY_GET", "1")
