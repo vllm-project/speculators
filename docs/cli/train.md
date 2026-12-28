@@ -280,6 +280,17 @@ All speculator types (except `mtp`) use sliding window attention on all draft la
 
 - **`--save-best`** (flag) Save a symbolic link to the checkpoint with the lowest validation loss.
 
+### Performance and Shutdown Environment Variables
+
+These opt-in knobs are inert by default and leave upstream training behavior unchanged.
+
+- **`TRAIN_UNCHECKPOINTED_LAYERS`** (str, default: empty) Comma-separated indices of gradient-checkpointed modules (in `named_modules()` order) to run *without* checkpointing, e.g. `TRAIN_UNCHECKPOINTED_LAYERS=1,2`. Trades resident activations for less recomputation. Only applies when `--gradient-checkpointing` is enabled.
+- **`TRAIN_BF16_MASTERS`** (`0` | `1`, default: `0`) Cast DDP model parameters to bf16, matching FSDP's `param_dtype` and reducing fixed HBM for master weights, gradients, and optimizer states.
+- **`DDP_BUCKET_CAP_MB`** (int, default: DDP's 25) DDP gradient bucket cap in MiB; increase on high-latency inter-node links to reduce all-reduce round trips (e.g. `200`).
+- **`DDP_GRADIENT_AS_BUCKET_VIEW`** (`0` | `1`, default: `0`) Pass `gradient_as_bucket_view=True` to DDP to avoid one gradient copy.
+- **`DDP_STATIC_GRAPH`** (`0` | `1`, default: `0`) Pass `static_graph=True` to DDP for constant-shape training graphs.
+- **Graceful shutdown**: the coordinated checkpoint-save timeout is 600 seconds (previously 120 seconds, which could expire on large rank-0 saves). On interruption, `training_state.json` is now written into the `interrupted/` checkpoint directory alongside the model and optimizer, recording the last completed epoch, local step, global step, and gradient accumulation steps so it can be renamed (e.g. `mv interrupted 0`) and resumed mid-epoch.
+
 ### Learning Rate Scheduler Arguments
 
 - **`--scheduler-type`** (str, default: `"linear"`) Type of learning rate scheduler. Options: `linear`, `cosine`, `none`

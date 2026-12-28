@@ -172,7 +172,10 @@ class BaseCheckpointer:
     @_rank0_only
     def save_val_metrics(self, epoch: int, val_metrics: dict[str, float]):
         path = self.val_metrics_path(epoch)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # CephFS metadata hang guard: is_dir() avoids an mkdir syscall on
+        # an existing directory, which can hang in D state.
+        if not path.parent.is_dir():
+            path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(val_metrics))
 
     def load_best_val_loss(self) -> float | None:
