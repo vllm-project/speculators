@@ -12,10 +12,13 @@ from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (
     GlmMoeDsaRotaryEmbedding,
 )
 
+from speculators import SpeculatorsConfig, VerifierConfig
 from speculators.convert.mtp.converter import MTPConverter
 from speculators.models.eagle3.attention import extend_dense_mask_for_draft_tokens
+from speculators.models.mtp import MTPDraftModel, MTPSpeculatorConfig
 from speculators.models.mtp.core import _TTTCache
 from speculators.models.mtp.glm_glue import GlmMTPLayer
+from speculators.proposals import GreedyTokenProposalConfig
 
 BATCH = 1
 SEQ_LEN = 128
@@ -199,6 +202,49 @@ def test_flex_attention_is_rejected(config):
     config._attn_implementation = "simple_flex_attention"
     with pytest.raises(ValueError, match="sdpa or eager"):
         GlmMTPLayer(config, layer_idx=0)
+
+
+def test_mtp_draft_model_glm_forward_and_backward():
+    """End-to-end GLM-MoE-DSA MTP forward/backward through MTPDraftModel."""
+    spec_config = MTPSpeculatorConfig(
+        transformer_layer_config=make_tiny_config(),
+        speculators_config=SpeculatorsConfig(
+            algorithm="mtp",
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(
+                name_or_path=None,
+                architectures=["GlmMoeDsaForCausalLM"],
+            ),
+        ),
+    )
+    torch.manual_seed(0)
+    model = MTPDraftModel(spec_config)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            if parameter.is_floating_point():
+                parameter.normal_(std=0.02)
+    model.train()
+    seq_len = 32
+    input_ids = torch.randint(0, spec_config.vocab_size, (BATCH, seq_len))
+    hidden_states = torch.randn(BATCH, seq_len, HIDDEN)
+    document_ids = torch.zeros(BATCH, seq_len, dtype=torch.long)
+
+    draft_tokens, loss, _ = model(
+        input_ids=input_ids,
+        hidden_states=hidden_states,
+        document_ids=document_ids,
+    )
+
+    assert [tuple(tokens.shape) for tokens in draft_tokens] == [
+        (seq_len - step - 2,) for step in range(spec_config.num_speculative_steps)
+    ]
+    assert torch.isfinite(loss)
+    loss.backward()
+    for name, parameter in model.named_parameters():
+        if parameter.requires_grad:
+            assert parameter.grad is not None, name
+            assert torch.isfinite(parameter.grad).all(), name
 
 
 def test_mtp_converter_defaults_glm_attn_impl_to_sdpa(monkeypatch):
