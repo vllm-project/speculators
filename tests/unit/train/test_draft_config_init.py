@@ -19,6 +19,8 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+import torch
+from safetensors.torch import save_file
 from transformers import DeepseekV3Config
 from transformers.integrations.heterogeneity.configuration_utils import (
     AmbiguousGlobalPerLayerAttributeError,
@@ -28,6 +30,7 @@ from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHCon
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from speculators import SpeculatorsConfig, VerifierConfig
+from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
 from speculators.models.eagle3 import Eagle3DraftModel, Eagle3SpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.train.cli import (
@@ -599,6 +602,104 @@ def test_build_from_config_only_reapplies_draft_attn_impl(tmp_path):
         )
 
     assert built.config.transformer_layer_config._attn_implementation == "sdpa"
+
+
+def test_build_draft_model_from_pretrained_auto_converts_external_dflash(
+    tmp_path, monkeypatch
+):
+    """--from-pretrained with an external DFlash checkpoint auto-converts before
+    loading the speculator config and still applies --draft-attn-impl."""
+    convert_tmp = tmp_path / "converted"
+    convert_tmp.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(convert_tmp))
+    hidden, vocab = 16, 32
+    verifier_dir = tmp_path / "verifier"
+    verifier_dir.mkdir()
+    (verifier_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "architectures": ["Qwen3ForCausalLM"],
+                "hidden_size": hidden,
+                "vocab_size": vocab,
+                "num_hidden_layers": 8,
+            }
+        )
+    )
+    save_file(
+        {
+            "embed_tokens.weight": torch.ones(vocab, hidden),
+            "lm_head.weight": torch.ones(vocab, hidden),
+            "model.norm.weight": torch.ones(hidden),
+        },
+        str(verifier_dir / "model.safetensors"),
+    )
+
+    # Create valid external DFlash weights matching DFlashDraftModel's flat names.
+    seed_cfg = DFlashSpeculatorConfig(
+        transformer_layer_config=Qwen3Config(
+            vocab_size=vocab,
+            hidden_size=hidden,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            max_position_embeddings=32,
+        ),
+        draft_vocab_size=vocab,
+        block_size=4,
+        aux_hidden_state_layer_ids=[2, 4],
+        mask_token_id=1,
+        speculators_config=SpeculatorsConfig(
+            algorithm="dflash",
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(name_or_path=str(verifier_dir), architectures=[]),
+        ),
+    )
+    seed_model = DFlashDraftModel(config=seed_cfg)
+    ext_dir = tmp_path / "external_dflash"
+    ext_dir.mkdir()
+    (ext_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "architectures": ["DFlashDraftModel"],
+                "block_size": 4,
+                "dflash_config": {
+                    "mask_token_id": 1,
+                    "target_layer_ids": [1, 3],
+                },
+                "vocab_size": vocab,
+                "hidden_size": hidden,
+                "intermediate_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "max_position_embeddings": 32,
+            }
+        )
+    )
+    flat_weights = {
+        k.removeprefix("backbone."): v
+        for k, v in seed_model.state_dict().items()
+        if k.startswith("backbone.")
+    }
+    save_file(flat_weights, str(ext_dir / "model.safetensors"))
+
+    args = argparse.Namespace(
+        from_pretrained=str(ext_dir),
+        verifier_name_or_path=str(verifier_dir),
+        draft_attn_impl="sdpa",
+    )
+    built = build_draft_model(args, DFlashDraftModel, None, None, vocab)
+
+    assert isinstance(built, DFlashDraftModel)
+    assert built.config.transformer_layer_config._attn_implementation == "sdpa"
+    assert not torch.isnan(built.backbone.fc.weight).any()
+    assert not torch.isnan(built.embed_tokens.weight).any()
 
 
 # ---------------------------------------------------------------------------
