@@ -1,3 +1,4 @@
+import copy
 import warnings
 from collections.abc import Callable, Sequence
 from os import PathLike
@@ -56,6 +57,7 @@ class ArrowDataset(Dataset):
         datapath: str | PathLike,
         train_ratio: float = 1.0,
         split: Literal["train", "val"] = "train",
+        group_column: str | None = None,
     ):
         self.datapath = Path(datapath)
         self.data = load_from_disk(self.datapath)
@@ -63,6 +65,11 @@ class ArrowDataset(Dataset):
             raise ValueError(f"train_ratio must be in (0.0, 1.0], got {train_ratio}")
         if split == "val" and train_ratio == 1.0:
             raise ValueError("train_ratio=1.0 leaves no validation split")
+        if group_column is not None and group_column not in self.data.column_names:
+            raise ValueError(
+                f"group_column {group_column!r} not found in dataset columns "
+                f"{self.data.column_names}"
+            )
 
         # Both splits derive their boundary from this one expression,
         # so they are exactly complementary.
@@ -76,11 +83,39 @@ class ArrowDataset(Dataset):
                 f"train_ratio={train_ratio} gives split_idx={split_idx}"
             )
         self.start_storage_index = start
+        self.group_column = group_column
+        self.storage_indices: list[int] | None = None
         self.data = self.data.select(range(start, stop))
         self.approx_lengths = list(self.data.with_format(None)["seq_len"])
 
     def _map_to_storage_index(self, index: int) -> int:
+        if self.storage_indices is not None:
+            return self.storage_indices[index]
         return index + self.start_storage_index
+
+    def group_indices(self, group_column: str) -> dict[str, list[int]]:
+        """Return dataset row indices partitioned by the unique values of a column."""
+        if group_column not in self.data.column_names:
+            raise ValueError(
+                f"group_column {group_column!r} not found in dataset columns "
+                f"{self.data.column_names}"
+            )
+        values = self.data.with_format(None)[group_column]
+        groups: dict[str, list[int]] = {}
+        for index, value in enumerate(values):
+            groups.setdefault(str(value), []).append(index)
+        return groups
+
+    def subset(self, indices: Sequence[int]) -> "ArrowDataset":
+        """Return a view containing the selected dataset rows."""
+        selected = list(indices)
+        subset = copy.copy(self)
+        subset.storage_indices = [
+            self._map_to_storage_index(index) for index in selected
+        ]
+        subset.data = self.data.select(selected)
+        subset.approx_lengths = [self.approx_lengths[index] for index in selected]
+        return subset
 
     def __len__(self) -> int:
         return len(self.data)

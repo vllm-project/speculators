@@ -2,6 +2,7 @@
 
 import pickle
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -134,3 +135,54 @@ def test_loaders_pin_workers_unless_transfer_loads_to_cpu(
     )
 
     assert setup_calls == [expected_pin, expected_pin]
+
+
+def test_create_train_val_loaders_builds_one_loader_per_validation_group(monkeypatch):
+    train_records = Mock(datapath=Path("data"))
+    train_records.group_indices.return_value = {}
+    val_records = Mock(datapath=Path("data"))
+    val_records.group_indices.return_value = {"ja": [0, 2], "ko": [1]}
+    ja_records = Mock(name="ja-records")
+    ko_records = Mock(name="ko-records")
+
+    def subset(indices):
+        return ja_records if indices == [0, 2] else ko_records
+
+    val_records.subset.side_effect = subset
+
+    def arrow_factory(*, split, **_kwargs):
+        return train_records if split == "train" else val_records
+
+    monkeypatch.setattr(dataloader, "ArrowDataset", arrow_factory)
+    monkeypatch.setattr(
+        dataloader,
+        "SpeculatorsDataset",
+        lambda records, **_kwargs: SimpleNamespace(records=records),
+    )
+
+    def setup(dataset, *_args, **_kwargs):
+        return dataset.records
+
+    monkeypatch.setattr(dataloader, "_setup_dataloader", setup)
+
+    train_loader, val_loader = dataloader.create_train_val_loaders(
+        data_path="data",
+        total_seq_len=8,
+        hidden_states_dtype=dataloader.torch.bfloat16,
+        vllm_endpoint="",
+        on_missing="raise",
+        verifier_name_or_path="",
+        request_timeout=None,
+        max_retries=0,
+        generation_validation_retries=0,
+        max_consecutive_generation_failures=1,
+        hidden_size=4,
+        num_target_layers=1,
+        num_workers=0,
+        prefetch_factor=2,
+        preprocess=None,
+        val_group_column="language",
+    )
+
+    assert train_loader is train_records
+    assert val_loader == {"ja": ja_records, "ko": ko_records}

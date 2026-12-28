@@ -413,6 +413,8 @@ def _append_boundary_rows(
     rows: list[BoundaryRow],
     max_length: int,
     minimum_valid_tokens: int | None,
+    group_column: str | None = None,
+    group_value: object = None,
 ) -> tuple[int, int, int]:
     """Append rendered rows and return kept, unsupervised, and
     maybe-truncated counts.
@@ -437,6 +439,8 @@ def _append_boundary_rows(
         num_maybe_truncated += maybe_truncated and status == "kept"
         if status == "kept":
             num_kept += 1
+            if group_column is not None:
+                results[group_column].append(group_value)
             if "messages" in results:
                 messages = _adapt_conv_for_vllm(row["conv"])
                 results["messages"].append(messages)
@@ -466,7 +470,10 @@ def _warn_seq_length(
 
 
 def _passthrough_pretokenized(
-    examples: dict, max_length: int, minimum_valid_tokens: int | None = None
+    examples: dict,
+    max_length: int,
+    minimum_valid_tokens: int | None = None,
+    group_column: str | None = None,
 ) -> dict[str, list]:
     """Carry speculator-format ``(input_ids, loss_mask)`` rows through.
 
@@ -480,6 +487,8 @@ def _passthrough_pretokenized(
     if messages is not None:
         results["messages"] = []
         results["is_multimodal"] = []
+    if group_column is not None:
+        results[group_column] = []
     pairs = zip(examples["input_ids"], examples["loss_mask"], strict=True)
     for i, (ids, mask) in enumerate(pairs):
         # A per-row length skew survives strict= column pairing; the collator
@@ -491,9 +500,14 @@ def _passthrough_pretokenized(
             )
         status = _append_row(results, ids, mask, max_length, minimum_valid_tokens)
         num_unsupervised += status == "unsupervised"
-        if status == "kept" and messages is not None:
-            results["messages"].append(messages[i])
-            results["is_multimodal"].append(has_multimodal_content(messages[i] or []))
+        if status == "kept":
+            if group_column is not None:
+                results[group_column].append(examples[group_column][i])
+            if messages is not None:
+                results["messages"].append(messages[i])
+                results["is_multimodal"].append(
+                    has_multimodal_content(messages[i] or [])
+                )
         # Kept-but-truncated only: a row clipped past its boundary reports as
         # unsupervised above, and would otherwise be counted twice.
         num_maybe_truncated += status == "kept" and len(ids) > max_length
@@ -507,13 +521,16 @@ def _preprocess_batch(
     render_endpoint: str | None,
     max_length: int,
     minimum_valid_tokens: int | None = None,
+    group_column: str | None = None,
 ) -> dict[str, list]:
     """Convert on-policy conversations or speculator-format rows for training."""
 
     # Speculator-format rows already carry their supervision mask; pass them
     # through instead of re-rendering.
     if "input_ids" in examples and "loss_mask" in examples:
-        return _passthrough_pretokenized(examples, max_length, minimum_valid_tokens)
+        return _passthrough_pretokenized(
+            examples, max_length, minimum_valid_tokens, group_column
+        )
 
     if render_endpoint is None:
         raise ValueError(
@@ -523,6 +540,9 @@ def _preprocess_batch(
 
     results: dict[str, list] = {"input_ids": [], "loss_mask": [], "seq_len": []}
     conversations: list[list[dict]] = examples.get("conversations", [])
+    if group_column is not None:
+        results[group_column] = []
+        group_values = examples[group_column]
 
     # MM inputs are extracted via the Chat Completions API, which needs the
     # original messages -- token ids alone cannot carry the images.
@@ -565,6 +585,8 @@ def _preprocess_batch(
             rows,
             max_length,
             minimum_valid_tokens,
+            group_column=group_column,
+            group_value=group_values[idx] if group_column is not None else None,
         )
         num_unsupervised += row_unsupervised
         num_maybe_truncated += row_maybe_truncated
@@ -615,6 +637,7 @@ def build_speculator_training_dataset(
     *,
     render_endpoint: str | None = None,
     minimum_valid_tokens: int | None = None,
+    group_column: str | None = None,
 ) -> HFDataset:
     """Build a speculator training dataset with render-boundary loss masks.
 
@@ -635,6 +658,19 @@ def build_speculator_training_dataset(
             is already in speculator format.
         minimum_valid_tokens: Minimum supervised tokens for a row to be kept.
     """
+    if group_column is not None:
+        reserved = {"input_ids", "loss_mask", "seq_len", "messages", "is_multimodal"}
+        if group_column in reserved:
+            raise ValueError(
+                f"group_column {group_column!r} conflicts with a reserved "
+                f"training column: {sorted(reserved)}"
+            )
+        if group_column not in dataset.column_names:
+            raise ValueError(
+                f"group_column {group_column!r} not found in dataset columns "
+                f"{dataset.column_names}"
+            )
+
     # These rows carry their supervision mask, so _preprocess_batch passes them
     # through without rendering or boundary derivation.
     pretokenized = {"input_ids", "loss_mask"} <= set(dataset.column_names)
@@ -671,6 +707,7 @@ def build_speculator_training_dataset(
                 render_endpoint,
                 max_length,
                 minimum_valid_tokens,
+                group_column,
             ),
             batched=True,
             num_proc=num_proc,
@@ -880,6 +917,7 @@ def load_and_preprocess_dataset(
     allow_empty_output: bool = False,
     trust_remote_code: bool = False,
     skip_token_freq: bool = True,
+    group_column: str | None = None,
 ) -> tuple[HFDataset, ProcessorLike]:
     """Load, tokenize, and preprocess a dataset for speculator training.
 
@@ -964,6 +1002,7 @@ def load_and_preprocess_dataset(
             num_proc=build_dataset_num_proc,
             render_endpoint=render_endpoint,
             minimum_valid_tokens=minimum_valid_tokens,
+            group_column=group_column,
         )
         if minimum_valid_tokens is not None:
             log.info(f"Kept {len(preprocessed_dataset)} samples after filtering")

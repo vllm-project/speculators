@@ -230,6 +230,12 @@ class DataArgs(_Group):
         description="Fraction of the dataset used for training; the remainder is held "
         "out for validation.",
     )
+    val_group_column: str | None = Field(
+        default=None,
+        description="Optional column in the preprocessed dataset used to partition "
+        "validation metrics by group (e.g. 'language' preserved by prepare-data "
+        "--group-column).",
+    )
     hidden_states_dtype: str = Field(
         default="bfloat16",
         description="Data type for dataloader hidden states and autocast compute. "

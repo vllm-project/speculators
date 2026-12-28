@@ -119,6 +119,8 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--train-data-ratio`** (float, default: `0.9`) Ratio of data to use for training, the rest of the provided data will be used for validation.
 
+- **`--val-group-column`** (str, default: `None`) Partition validation rows by this column and log metrics as `val/<group>/...` for each group in addition to the overall `val/...` metrics. Preserve the column during preprocessing with `speculators prepare-data --group-column`.
+
 - **`--no-resume-from-checkpoint`** (flag) Disable automatic checkpoint resumption. Without this flag, this script will automatically load the latest checkpoint in `{save-path}` if one exists.
 
 - **`--logger`** (str, default: `""`) Metric logging backend(s). Options: `trackio`, `wandb`, `tensorboard`, `mlflow` Can specify multiple comma-separated: `--logger tensorboard,wandb`. **Warning:** backend must be pip installed before using.

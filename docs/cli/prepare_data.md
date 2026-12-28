@@ -60,6 +60,8 @@ speculators prepare-data \
 
 - **`--minimum-valid-tokens`** (int, default: `None`) Drop samples whose loss mask contains fewer than this many trainable tokens.
 
+- **`--group-column`** (str, default: `None`) Preserve this input column on every preprocessed row so training can report validation metrics per group with `--val-group-column`. Each data source must contain the column.
+
 ### Output Arguments
 
 - **`--output`** (str, default: `./output`) Directory to save the processed dataset.
