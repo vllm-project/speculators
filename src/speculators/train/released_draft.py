@@ -24,6 +24,10 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
     top level wins, then ``dflash_config``, then ``dspark_config``.  The
     returned dict is flat and architecture-neutral so callers never have to
     re-implement the merge order.
+
+    ``target_layer_ids`` is returned in released/z-lab convention (unshifted).
+    Callers converting it to speculators auxiliary hidden-state layer ids must
+    apply the same +1 shift as ``DFlashConverter``.
     """
     path = Path(released_dir)
     config_path = path / "config.json"
@@ -77,9 +81,12 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
     if rope_theta is None:
         rope_theta = 10000.0
 
-    def int_or_default(key: str, default: int) -> int:
+    def value_or_default(key: str, default: Any) -> Any:
         value = merged.get(key)
-        return int(default if value is None else value)
+        return default if value is None else value
+
+    def int_or_default(key: str, default: int) -> int:
+        return int(value_or_default(key, default))
 
     return {
         # Decoder dimensions.
@@ -90,28 +97,31 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
         "num_attention_heads": int(merged["num_attention_heads"]),
         "num_key_value_heads": int(merged["num_key_value_heads"]),
         "head_dim": merged.get("head_dim"),
-        "hidden_act": merged.get("hidden_act", "silu"),
-        "max_position_embeddings": merged.get("max_position_embeddings", 4096),
-        "initializer_range": merged.get("initializer_range", 0.02),
-        "rms_norm_eps": merged.get("rms_norm_eps", 1e-5),
-        "sliding_window": merged.get("sliding_window", 2048),
+        "hidden_act": value_or_default("hidden_act", "silu"),
+        "max_position_embeddings": value_or_default("max_position_embeddings", 4096),
+        "initializer_range": value_or_default("initializer_range", 0.02),
+        "rms_norm_eps": value_or_default("rms_norm_eps", 1e-5),
+        "sliding_window": value_or_default("sliding_window", 2048),
         "layer_types": list(merged.get("layer_types") or []),
         "rope_theta": rope_theta,
         "rope_parameters": rope_parameters,
-        "is_causal": merged.get("is_causal", True),
+        "is_causal": value_or_default("is_causal", True),
         # Speculator-level fields (dflash_config / dspark_config / top level).
         "draft_vocab_size": int_or_default(
             "draft_vocab_size", int(merged["vocab_size"])
         ),
         "block_size": int_or_default("block_size", 8),
         "mask_token_id": merged.get("mask_token_id"),
+        # Released/z-lab convention (unshifted); see docstring.
         "target_layer_ids": [int(i) for i in target_layer_ids],
         # DSpark extras.
         "markov_rank": int_or_default("markov_rank", 256),
-        "markov_head_type": merged.get("markov_head_type", "vanilla"),
-        "enable_confidence_head": bool(merged.get("enable_confidence_head", True)),
+        "markov_head_type": value_or_default("markov_head_type", "vanilla"),
+        "enable_confidence_head": bool(
+            value_or_default("enable_confidence_head", True)
+        ),
         "confidence_head_with_markov": bool(
-            merged.get("confidence_head_with_markov", True)
+            value_or_default("confidence_head_with_markov", True)
         ),
         # DFlash2 extras.
         "conv_kernel_size": int_or_default("conv_kernel_size", 2),

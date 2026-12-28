@@ -201,6 +201,36 @@ def test_explicit_null_optional_integer_fields_use_defaults(tmp_path):
     assert desc["selector_top_k"] == 16
 
 
+def test_explicit_null_optional_fields_use_defaults(tmp_path):
+    payload = _base()
+    payload.update(
+        {
+            "hidden_act": None,
+            "max_position_embeddings": None,
+            "initializer_range": None,
+            "rms_norm_eps": None,
+            "sliding_window": None,
+            "is_causal": None,
+            "markov_head_type": None,
+            "enable_confidence_head": None,
+            "confidence_head_with_markov": None,
+        }
+    )
+    _write(tmp_path, payload)
+
+    desc = read_released_draft_config(tmp_path)
+
+    assert desc["hidden_act"] == "silu"
+    assert desc["max_position_embeddings"] == 4096
+    assert desc["initializer_range"] == 0.02
+    assert desc["rms_norm_eps"] == 1e-5
+    assert desc["sliding_window"] == 2048
+    assert desc["is_causal"] is True
+    assert desc["markov_head_type"] == "vanilla"
+    assert desc["enable_confidence_head"] is True
+    assert desc["confidence_head_with_markov"] is True
+
+
 def test_explicit_null_required_dimension_is_rejected(tmp_path):
     payload = _base()
     payload["hidden_size"] = None
