@@ -137,10 +137,7 @@ class DFlashConverter:
                 )
             ],
             default_proposal_method="greedy",
-            verifier=VerifierConfig(
-                name_or_path=base_model,
-                architectures=verifier_config_dict.get("architectures", []),
-            ),
+            verifier=VerifierConfig.from_config_dict(base_model, verifier_config_dict),
         )
 
         return DFlashSpeculatorConfig(

@@ -77,7 +77,7 @@ class VerifierConfig(BaseModel):
                 or config_dict.get("name_or_path", None)
             )
 
-        return cls._from_config_dict(name_or_path, config_dict)
+        return cls.from_config_dict(name_or_path, config_dict)
 
     @classmethod
     def from_pretrained(cls, name_or_path: str, **kwargs: Any) -> "VerifierConfig":
@@ -96,12 +96,13 @@ class VerifierConfig(BaseModel):
         :return: A VerifierConfig with the verifier's name_or_path and architectures.
         """
         config_dict, _ = PretrainedConfig.get_config_dict(name_or_path, **kwargs)
-        return cls._from_config_dict(name_or_path, config_dict)
+        return cls.from_config_dict(name_or_path, config_dict)
 
     @classmethod
-    def _from_config_dict(
+    def from_config_dict(
         cls, name_or_path: str | None, config: dict
     ) -> "VerifierConfig":
+        """Build a VerifierConfig from a verifier's raw config.json dict."""
         # Model implementations import this config module during registration.
         from speculators.models.utils import get_verifier_properties  # noqa: PLC0415
 
