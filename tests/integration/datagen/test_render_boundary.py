@@ -348,7 +348,7 @@ def test_loss_mask_stays_boolean_after_save_load_and_collation(tmp_path, mask):
     assert batch["loss_mask"].tolist() == [[False, False, True, True, False, False]]
 
 
-@pytest.mark.parametrize("status", [404, 405])
+@pytest.mark.parametrize("status", [404, 405, 501])
 def test_preprocess_aborts_when_render_route_disappears(monkeypatch, status):
     requests = []
 
@@ -372,6 +372,34 @@ def test_preprocess_aborts_when_render_route_disappears(monkeypatch, status):
                 {"conversations": conversations}, False, "http://render.test", 2048
             )
     assert len(requests) == 3  # two valid renders, then one permanent route failure
+
+
+@pytest.mark.parametrize("failure", ["connection", 429, 500])
+def test_preprocess_aborts_on_systemic_render_failure(monkeypatch, failure):
+    def handle(request):
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == "bad":
+            if failure == "connection":
+                raise httpx.ConnectError("connection refused", request=request)
+            return httpx.Response(failure, text="render unavailable")
+        ids = [1, 2] if body["add_generation_prompt"] else [1, 2, 3]
+        return httpx.Response(200, json={"token_ids": ids})
+
+    conversations = [
+        [{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}]
+        for text in ["good", "bad"]
+    ]
+    expected = (
+        httpx.ConnectError if failure == "connection" else render_client.RenderError
+    )
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(render_client, "_client", client)
+        monkeypatch.setattr(render_client, "_client_pid", os.getpid())
+        with pytest.raises(expected):
+            preprocessing._preprocess_batch(
+                {"conversations": conversations}, False, "http://render.test", 2048
+            )
 
 
 @pytest.mark.parametrize("status", [200, 400, 422])

@@ -90,7 +90,11 @@ def render_conversation(
 
     resp = _post(url, json=body, timeout=timeout)
 
-    if resp.status_code in {HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED}:
+    if resp.status_code in {
+        HTTPStatus.NOT_FOUND,
+        HTTPStatus.METHOD_NOT_ALLOWED,
+        HTTPStatus.NOT_IMPLEMENTED,
+    }:
         raise RenderRouteError(
             f"Render endpoint {url} returned {resp.status_code}: {resp.text}"
         )
