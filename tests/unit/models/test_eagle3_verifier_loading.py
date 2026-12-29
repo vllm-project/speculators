@@ -93,3 +93,31 @@ def test_hidden_size_mismatch_raises(tmp_path: Path):
 
     with pytest.raises(ValueError, match="does not match draft hidden size"):
         model.load_verifier_weights()
+
+
+@pytest.mark.parametrize("trust_remote_code", [True, False])
+def test_reload_remote_code_verifier_honors_trust_remote_code(
+    tmp_path: Path, trust_remote_code: bool
+):
+    verifier = tmp_path / "verifier"
+    _write_remote_code_verifier(verifier)
+    (verifier / "configuration_tiny_omni.py").write_text(
+        "from transformers import PretrainedConfig\n\n\n"
+        "class TinyOmniConfig(PretrainedConfig):\n"
+        "    model_type = 'tiny_omni'\n"
+        "    num_hidden_layers = 6\n"
+    )
+    model = _make_model(verifier)
+    model.config.eagle_aux_hidden_state_layer_ids = [1, 3, 5]
+    model.save_pretrained(tmp_path / "draft")
+
+    if trust_remote_code:
+        reloaded = Eagle3DraftModel.from_pretrained(
+            tmp_path / "draft", trust_remote_code=True
+        )
+        assert reloaded.config.eagle_aux_hidden_state_layer_ids == [1, 3, 5]
+    else:
+        with pytest.raises(ValueError, match="custom code"):
+            Eagle3DraftModel.from_pretrained(
+                tmp_path / "draft", trust_remote_code=False
+            )

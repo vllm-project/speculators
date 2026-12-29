@@ -610,6 +610,7 @@ def build_draft_model(
             t2d=t2d,
             d2t=d2t,
             verifier=args.verifier_name_or_path,
+            trust_remote_code=args.trust_remote_code,
         )
 
     if args.speculator_type == "mtp":
