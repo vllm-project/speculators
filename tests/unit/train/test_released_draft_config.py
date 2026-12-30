@@ -39,7 +39,7 @@ def test_defaults_are_filled_without_mutating_source(tmp_path):
     assert desc["sliding_window"] == 2048
     assert desc["layer_types"] == []
     assert desc["rope_theta"] == 10000.0
-    assert desc["is_causal"] is True
+    assert desc["is_causal"] is None
     assert desc["draft_vocab_size"] == 128
     assert desc["block_size"] == 8
     assert desc["markov_rank"] == 256
@@ -225,7 +225,7 @@ def test_explicit_null_optional_fields_use_defaults(tmp_path):
     assert desc["initializer_range"] == 0.02
     assert desc["rms_norm_eps"] == 1e-5
     assert desc["sliding_window"] == 2048
-    assert desc["is_causal"] is True
+    assert desc["is_causal"] is None
     assert desc["markov_head_type"] == "vanilla"
     assert desc["enable_confidence_head"] is True
     assert desc["confidence_head_with_markov"] is True

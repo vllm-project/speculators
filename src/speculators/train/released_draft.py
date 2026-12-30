@@ -105,7 +105,7 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
         "layer_types": list(merged.get("layer_types") or []),
         "rope_theta": rope_theta,
         "rope_parameters": rope_parameters,
-        "is_causal": value_or_default("is_causal", True),
+        "is_causal": value_or_default("is_causal", None),
         # Speculator-level fields (dflash_config / dspark_config / top level).
         "draft_vocab_size": int_or_default(
             "draft_vocab_size", int(merged["vocab_size"])
