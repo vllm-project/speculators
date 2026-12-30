@@ -606,6 +606,36 @@ def test_build_from_config_only_reapplies_draft_attn_impl(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_build_draft_model_from_pretrained_passes_trust_remote_code(monkeypatch):
+    monkeypatch.setattr("speculators.train.cli.is_config_only_dir", lambda _p: False)
+    captured = {}
+
+    class _FakeConfigClass:
+        @classmethod
+        def from_pretrained(cls, _path):
+            return SimpleNamespace(transformer_layer_config=SimpleNamespace())
+
+    class _FakeModel:
+        config_class = _FakeConfigClass
+
+        @classmethod
+        def from_pretrained(cls, _path, **kwargs):
+            captured.update(kwargs)
+            return "MODEL"
+
+    args = SimpleNamespace(
+        from_pretrained="ckpt",
+        draft_attn_impl="eager",
+        verifier_name_or_path="some-verifier",
+        trust_remote_code=True,
+    )
+
+    built = build_draft_model(args, _FakeModel, None, None, None)  # type: ignore[arg-type]
+
+    assert built == "MODEL"
+    assert captured["trust_remote_code"] is True
+
+
 def test_build_draft_model_mtp_from_scratch_uses_verifier_decoder(monkeypatch):
     """MTP without --from-pretrained reuses the verifier's own decoder config and
     must not synthesize a decoder or resolve a draft mask token."""
