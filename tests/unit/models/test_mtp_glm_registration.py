@@ -26,5 +26,5 @@ def test_glm_moe_dsa_is_registered():
 
 def test_glm_moe_dsa_reports_minimum_transformers_version(monkeypatch):
     monkeypatch.delitem(model_definitions.mtp_model_classes, "glm_moe_dsa")
-    with pytest.raises(ValueError, match="glm_moe_dsa.*5.14.1"):
+    with pytest.raises(ValueError, match="glm_moe_dsa.*5.17.0"):
         model_definitions.resolve_model_type("glm_moe_dsa")

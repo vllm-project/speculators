@@ -25,7 +25,7 @@ _MIN_TRANSFORMERS_VERSION: dict[str, str] = {
     "qwen3_next": "4.57.0",
     "qwen3_5_text": "5.2.0",
     "qwen3_5_moe_text": "5.2.0",
-    "glm_moe_dsa": "5.14.1",
+    "glm_moe_dsa": "5.17.0",
 }
 
 
@@ -213,8 +213,9 @@ try:
 
     from speculators.models.mtp.glm_glue import GlmMTPLayer
 except ImportError:
-    # transformers < 5.14.1 does not ship glm_moe_dsa. ``resolve_model_type``
-    # turns this into a version error via ``_MIN_TRANSFORMERS_VERSION``.
+    # transformers < 5.14.1 does not ship glm_moe_dsa; the supported floor
+    # (5.17.0) is enforced by GlmMTPLayer and carried in
+    # ``_MIN_TRANSFORMERS_VERSION``.
     pass
 else:
     mtp_model_classes["glm_moe_dsa"] = base_components.ModelComponents(

@@ -33,6 +33,7 @@ from speculators.models.mtp.model_definitions import MTPLayerMixin
 
 __all__ = ["GlmMTPLayer"]
 
+_MIN_TRANSFORMERS_VERSION = version.parse("5.17.0")
 _MAX_TRANSFORMERS_VERSION = version.parse("5.26.0")
 
 
@@ -40,9 +41,16 @@ class GlmMTPLayer(MTPLayerMixin, GlmMoeDsaDecoderLayer):
     """Upstream GLM decoder layer plus the MTP input/final projections."""
 
     def __init__(self, config: GlmMoeDsaConfig, layer_idx: int = 0) -> None:
-        if version.parse(transformers.__version__) >= _MAX_TRANSFORMERS_VERSION:
+        current_version = version.parse(transformers.__version__)
+        if current_version < _MIN_TRANSFORMERS_VERSION:
             raise ValueError(
-                "GLM-MoE-DSA MTP currently requires transformers>=5.14.1,<5.26.0; "
+                "GLM-MoE-DSA MTP currently requires transformers>=5.17.0,<5.26.0; "
+                "transformers <5.17.0 lacks bool-mask support in the DSA indexer, "
+                "which silently breaks causality with sdpa."
+            )
+        if current_version >= _MAX_TRANSFORMERS_VERSION:
+            raise ValueError(
+                "GLM-MoE-DSA MTP currently requires transformers>=5.17.0,<5.26.0; "
                 "transformers >=5.26 changed the DSA indexer cache/mask contract."
             )
         attn_impl = getattr(config, "_attn_implementation", None)
@@ -95,7 +103,7 @@ class GlmMTPLayer(MTPLayerMixin, GlmMoeDsaDecoderLayer):
         **kwargs: Any,
     ) -> torch.Tensor:
         if attention_mask is None:
-            # transformers 5.14-5.25 index ``attention_mask[:, 0, :, :]`` as a
+            # transformers 5.17-5.25 index ``attention_mask[:, 0, :, :]`` as a
             # dense 4D additive causal mask.
             seq_len = hidden_states.shape[1]
             additive = torch.full(

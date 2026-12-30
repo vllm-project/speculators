@@ -16,7 +16,7 @@ The MTP head consists of a single prediction layer that takes two inputs at each
   `shared_head.norm` plus the decoder block). `MTPConverter` and `stitch-mtp`
   remap this layout automatically. GLM-MoE-DSA MTP training requires
   `--draft-attn-impl sdpa` or `eager` (`simple_flex_attention` is rejected by
-  the DSA indexer) and `transformers>=5.14.1,<5.26.0`.
+  the DSA indexer) and `transformers>=5.17.0,<5.26.0`.
 
 ### Training Process
 

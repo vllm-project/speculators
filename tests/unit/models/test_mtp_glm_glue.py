@@ -184,6 +184,14 @@ def test_cache_is_updated_and_indexer_keys_accumulate(layer, config):
     assert next_cache.new_indexer_k.shape[1] == SEQ_LEN
 
 
+def test_transformers_before_5_17_is_rejected(config, monkeypatch):
+    import transformers
+
+    monkeypatch.setattr(transformers, "__version__", "5.16.0")
+    with pytest.raises(ValueError, match=">=5.17.0"):
+        GlmMTPLayer(config, layer_idx=0)
+
+
 def test_transformers_5_26_is_rejected(config, monkeypatch):
     import transformers
 
