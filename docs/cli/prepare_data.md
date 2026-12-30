@@ -42,7 +42,7 @@ speculators prepare-data \
   --output ./training_data
 ```
 
-vLLM's `/render` endpoint applies the same template with the same tokenizer files. The in-process path mirrors vLLM 0.30 message normalization for text conversations (tool-call argument parsing, text-part joining across all roles, and developer-to-system conversion when the template lacks developer support) and is verified to match the served endpoint on text conversations; prefer a served `/render` endpoint when exact parity for multimodal or custom server-side normalization is required. Multimodal conversations (images, video, audio) still require a vLLM server, since the in-process path has no multimodal processor.
+vLLM's `/render` endpoint applies the same template with the same tokenizer files. The in-process path mirrors vLLM message normalization for text conversations (tool-call argument parsing, developer-to-system conversion when the template lacks developer support, and text-part joining for string-format templates while preserving content-part lists for templates that iterate over `message.content`); prefer a served `/render` endpoint when exact parity for multimodal or custom server-side normalization is required. Multimodal conversations (images, video, audio) still require a vLLM server, since the in-process path has no multimodal processor.
 
 ## Arguments
 

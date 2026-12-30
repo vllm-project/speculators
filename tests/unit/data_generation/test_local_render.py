@@ -391,3 +391,44 @@ def test_preprocess_batch_reconfigures_fresh_spawn_worker(model_path, monkeypatc
         CONV, add_generation_prompt=False
     )
     assert result["loss_mask"][0].tolist() == [False, False, False, True]
+
+
+def test_openai_content_format_template_preserves_text_parts(tmp_path):
+    # Templates that iterate over message.content expect OpenAI-style content
+    # part dicts (vLLM "openai" format). Joining parts into a string would make
+    # the loop iterate characters and silently drop the text.
+    tok = Tokenizer(models.WordLevel(vocab=VOCAB, unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    template = (
+        "{% for m in messages %}"
+        "{{ m.role }} "
+        "{% for part in m.content %}"
+        "{% if part['type'] == 'text' %}{{ part['text'] }} {% endif %}"
+        "{% endfor %}"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}ASSISTANT{% endif %}"
+    )
+    hf_tok = PreTrainedTokenizerFast(
+        tokenizer_object=tok, chat_template=template, unk_token="<unk>"
+    )
+    model_dir = tmp_path / "openai-content-model"
+    hf_tok.save_pretrained(str(model_dir))
+    configure_local_render(str(model_dir))
+    try:
+        conv = [
+            {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+        ]
+        ids = render_conversation(conv, add_generation_prompt=False)
+        assert VOCAB["hello"] in ids
+        assert VOCAB["hi"] in ids
+
+        # Direct normalization keeps the list for openai-format templates.
+        from speculators.data_generation.local_render import _normalize_messages
+
+        normalized = _normalize_messages(conv, template)
+        assert normalized[0]["content"] == [{"type": "text", "text": "hello"}]
+        assert normalized[1]["content"] == [{"type": "text", "text": "hi"}]
+    finally:
+        local_render._config = None
+        local_render._renderer = None

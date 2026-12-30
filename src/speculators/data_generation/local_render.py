@@ -9,9 +9,7 @@ chat templates expect (tool_calls ``arguments`` parsed from their JSON
 string to a dict, empty ``tool_calls`` dropped, typed text-part content
 joined with ``"\\n"`` for every role, and ``developer`` turns converted to
 ``system`` when the template lacks developer support). This module applies the
-same normalization (:func:`_normalize_messages`) before rendering. Token
-parity with the served endpoint is verified for text conversations against
-vLLM 0.30.
+same normalization (:func:`_normalize_messages`) before rendering. For string-format templates, typed text-part content is joined before rendering; for templates that iterate over `message.content` (OpenAI content format), text-part lists are preserved as dicts.
 
 Pass ``--render-endpoint local`` to ``prepare-data`` to use this instead of a
 running vLLM server. Multimodal conversations still require a server: the
@@ -20,6 +18,7 @@ in-process path has no multimodal processor.
 
 import json
 import os
+from functools import lru_cache
 from typing import Literal
 
 from transformers import AutoTokenizer
@@ -190,6 +189,36 @@ def _consolidate_system_messages(messages: list[dict]) -> list[dict]:
     return [{"role": "system", "content": "\n\n".join(system_contents)}, *non_system]
 
 
+@lru_cache(maxsize=8)
+def _template_uses_openai_content_format(chat_template: str | None) -> bool:
+    """Return True when the template iterates over message content parts.
+
+    Mirrors vLLM's content-format detection: templates with a
+    ``for ... in message.content`` loop expect OpenAI-style content part
+    dicts (``openai`` format). Templates without such a loop use the
+    ``string`` format, where text parts are joined before rendering.
+    """
+    if not chat_template:
+        return False
+    try:
+        from jinja2 import Environment, nodes
+    except Exception:
+        return False
+    try:
+        ast = Environment().parse(chat_template)
+    except Exception:
+        return False
+    for node in ast.find_all(nodes.For):
+        iter_node = node.iter
+        if isinstance(iter_node, nodes.Getattr) and iter_node.attr == "content":
+            return True
+        if isinstance(iter_node, nodes.Getitem):
+            key = iter_node.arg
+            if isinstance(key, nodes.Const) and key.value == "content":
+                return True
+    return False
+
+
 def _normalize_messages(
     messages: list[dict], chat_template: str | None = None
 ) -> list[dict]:
@@ -205,24 +234,27 @@ def _normalize_messages(
     fail locally but render fine through the server, which parses them to a
     dict first.
 
-    Under vLLM's default string content format, text-part content is joined
-    with ``"\\n"`` for every role; structured parts are left for the template.
-    When a ``developer`` turn is present and the chat template does not
-    mention ``developer``, vLLM converts it to ``system`` and consolidates
-    system messages.
+    For string-format templates, text-part content is joined with ``"\\n"``
+    for every role (matching vLLM's default string content format). For
+    templates that iterate over ``message.content`` (OpenAI content format),
+    text-part lists are preserved as dicts. Structured (multimodal) parts are
+    left for the template in either case. When a ``developer`` turn is present
+    and the chat template does not mention ``developer``, vLLM converts it to
+    ``system`` and consolidates system messages.
 
     Returns a shallow copy of every message so the caller's data (reused
     across the per-turn renders) is never mutated.
     """
+    openai_content_format = _template_uses_openai_content_format(chat_template)
     normalized = []
     for message in messages:
         msg = dict(message)
         role = msg.get("role")
 
-        # Typed text parts become a plain string for every role; structured
-        # (multimodal) parts are kept as a list for the template.
+        # Typed text parts become a plain string for string-format templates;
+        # OpenAI content-format templates iterate over the part dicts.
         content = msg.get("content")
-        if isinstance(content, list):
+        if isinstance(content, list) and not openai_content_format:
             has_non_text = any(
                 not (
                     (isinstance(item, dict) and item.get("type") == "text")
