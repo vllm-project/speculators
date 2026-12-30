@@ -94,7 +94,7 @@ class DraftArgs(_Group):
     num_layers: int | None = Field(
         default=None,
         description="Number of draft decoder layers to synthesize. "
-        "(default: 5 for dflash/dflash2/dspark/dspine, 1 otherwise).",
+        "(default: 5 for dflash/dflash2/dspark/dspine/xpress/lilicorr, 1 otherwise).",
     )
     draft_arch: Literal["llama", "qwen3", "dense_mla"] | None = Field(
         default=None,
@@ -337,8 +337,8 @@ class LossArgs(_Group):
         default=None,
         description="Loss function specification. A name (kl_div, rkl, jsd, ce, tv, "
         'nla, lk_hybrid) or a JSON dict for a weighted combination, e.g. \'{"ce": 0.1, '
-        '"tv": 0.9}\'. (default: "ce" for dflash, \'{"ce": 0.1, "tv": 0.9}\' for '
-        'xpress, "kl_div" otherwise).',
+        '"tv": 0.9}\'. (default: "ce" for dflash and lilicorr, \'{"ce": 0.1, '
+        '"tv": 0.9}\' for xpress, "kl_div" otherwise).',
     )
     ttt_steps: int = Field(
         default=3,
@@ -441,7 +441,8 @@ class TrainerArgs(_Group):
     checkpoint_freq: float = Field(
         default=1.0,
         description="Save a checkpoint every N epochs. Values < 1 enable sub-epoch "
-        "checkpointing (e.g. 0.5 = every half epoch).",
+        "checkpointing (e.g. 0.5 = every half epoch). Must be > 0; values > 1 must "
+        "be whole numbers.",
     )
     save_best: bool = Field(
         default=False,
@@ -535,7 +536,7 @@ class DFlashArgs(_Group):
     sample_from_anchor: bool | None = Field(
         default=None,
         description="Sample from the anchor position (all positions predict). "
-        "Default: False for dflash/dflash2/dspine, True for dspark.",
+        "Default: False for dflash/dflash2/dspine/xpress/lilicorr, True for dspark.",
     )
     dflash_decay_gamma: float = Field(
         default=4.0, description="Decay gamma for DFlash-family loss weighting."
@@ -850,10 +851,11 @@ class TrainConfig(BaseSettings):
         """Fill defaults that derive from other fields, mirroring the tail of the
         pre-refactor ``parse_args``: unset ``draft_arch`` -> ``llama`` for eagle3 else
         ``qwen3``; unset ``norm_before_fc`` / ``norm_output`` -> ``True`` for eagle3
+        else ``False``; unset ``sliding_window_non_causal`` -> ``True`` for dflash2
         else ``False``; unset ``muon_lr`` -> ``lr``; unset ``num_layers`` -> ``5``
-        for dflash/dspark/dflash2/dspine/xpress else ``1``; unset
+        for dflash/dflash2/dspark/dspine/xpress/lilicorr else ``1``; unset
         ``per_position_loss_weight`` -> ``dpace`` for dflash else
-        ``fixed-exp-decay``; unset ``loss_fn`` -> ``ce`` for dflash,
+        ``fixed-exp-decay``; unset ``loss_fn`` -> ``ce`` for dflash and lilicorr,
         ``{"ce": 0.1, "tv": 0.9}`` for xpress, else ``kl_div``; unset
         ``block_size`` -> ``8`` for every algorithm.
 
