@@ -748,26 +748,32 @@ class Trainer:
             except Exception:  # noqa: BLE001 - best-effort heap walk
                 continue
         total = sum(nb for nb, _ in storages.values())
-        print(
-            f"[LEAK_DEBUG {tag} rank={self.rank}] big_cpu_storages="
-            f"{len(storages)} total={total / 2**30:.2f}G",
-            flush=True,
+        root_logger.info(
+            "[LEAK_DEBUG %s rank=%s] big_cpu_storages=%d total=%.2fG",
+            tag,
+            self.rank,
+            len(storages),
+            total / 2**30,
         )
         for nbytes, tensor in sorted(storages.values(), key=lambda v: -v[0])[:5]:
-            print(
-                f"[LEAK_DEBUG {tag} rank={self.rank}] live tensor "
-                f"shape={tuple(tensor.shape)} dtype={tensor.dtype} "
-                f"{nbytes / 2**30:.2f}G",
-                flush=True,
+            root_logger.info(
+                "[LEAK_DEBUG %s rank=%s] live tensor shape=%s dtype=%s %.2fG",
+                tag,
+                self.rank,
+                tuple(tensor.shape),
+                tensor.dtype,
+                nbytes / 2**30,
             )
             for ref in gc.get_referrers(tensor)[:8]:
                 try:
                     desc = repr(ref)[:200]
                 except Exception:  # noqa: BLE001 - repr may be exotic
                     desc = f"<{type(ref).__name__}>"
-                print(
-                    f"[LEAK_DEBUG {tag} rank={self.rank}]   <- {desc}",
-                    flush=True,
+                root_logger.info(
+                    "[LEAK_DEBUG %s rank=%s]   <- %s",
+                    tag,
+                    self.rank,
+                    desc,
                 )
 
     def train_epoch(

@@ -5,7 +5,6 @@ import logging
 import sys
 import types
 
-import pytest
 import torch
 
 import speculators.train.trainer as trainer_module
