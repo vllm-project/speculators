@@ -233,6 +233,20 @@ def test_eager_implementation_supports_differentiable_targets():
         assert targets.grad is not None, name
 
 
+def test_grad_tile_configs_use_smaller_npu_tile(monkeypatch):
+    """The backward kernel uses a quarter-size tile on Ascend NPU."""
+    fused_losses = pytest.importorskip("speculators.losses.fused")
+
+    configs = fused_losses._grad_tile_configs()
+    assert configs
+
+    monkeypatch.setattr(fused_losses, "is_npu_available", lambda: True)
+    npu_configs = fused_losses._grad_tile_configs()
+    assert len(npu_configs) == 1
+    assert npu_configs[0].kwargs["BLOCK_SIZE"] == fused_losses.MAX_FUSED_SIZE_NPU // 4
+    assert npu_configs[0].num_warps == 4
+
+
 def test_tile_configs_stay_register_resident():
     """Every autotune candidate sits in the measured non-spilling region.
 

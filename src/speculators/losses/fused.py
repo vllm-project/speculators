@@ -132,6 +132,19 @@ def _tile_configs():
     ]
 
 
+def _grad_tile_configs():
+    """Tile candidates for the heavier ``loss_grad_kernel``.
+
+    This kernel keeps the draft and target rows plus every per-lane softmax
+    temporary live at once, so on Ascend NPU it overflows the ~192 KB Unified
+    Buffer at the 4096 element tile the lighter kernels can use. A quarter-size
+    tile fits.
+    """
+    if is_npu_available():
+        return [triton.Config({"BLOCK_SIZE": MAX_FUSED_SIZE_NPU // 4}, num_warps=4)]
+    return _tile_configs()
+
+
 def _prune_oversized_tiles(configs, nargs, **_):
     """Drop tiles wider than the vocabulary; those only add masked-off lanes.
 
@@ -420,7 +433,7 @@ def loss_backward_kernel(  # noqa: C901 -- constexpr TERMS branches
 def _autotune_grad_tile(kernel):
     """``_autotune_tile`` for ``loss_grad_kernel``, also keyed on GRAD_TERMS."""
     return triton.autotune(
-        configs=_tile_configs(),
+        configs=_grad_tile_configs(),
         key=["n_cols", "TERMS", "GRAD_TERMS", "DELTA"],
         prune_configs_by={"early_config_prune": _prune_oversized_tiles},
     )(kernel)
