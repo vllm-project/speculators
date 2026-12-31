@@ -9,6 +9,7 @@ from speculators.losses import eager
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.core import DSparkDraftModel
 from speculators.models.eagle3.core import Eagle3DraftModel
+from speculators.train.cli import build_trainer_config
 from speculators.train.config import TrainConfig
 from speculators.train.config.schema import FLEX_ATTENTION_BLOCK_SIZE
 
@@ -376,3 +377,32 @@ def test_max_grad_norm_inf_disables(monkeypatch):
 def test_max_grad_norm_rejects_non_positive(monkeypatch, value):
     with pytest.raises(SystemExit):
         _parse(monkeypatch, ["--max-grad-norm", value])
+
+
+# ---------------------------------------------------------------------------
+# Best-checkpoint metric
+# ---------------------------------------------------------------------------
+
+
+def test_best_metric_default_is_loss(monkeypatch):
+    args = _parse(monkeypatch, [])
+    assert args.best_metric == "loss"
+
+
+@pytest.mark.parametrize("metric", ["eal", "accept_len"])
+def test_best_metric_explicit(monkeypatch, metric):
+    args = _parse(monkeypatch, ["--best-metric", metric])
+    assert args.best_metric == metric
+
+
+@pytest.mark.parametrize("metric", ["loss", "eal", "accept_len"])
+def test_best_metric_reaches_trainer_config(metric):
+    cfg = TrainConfig.resolve(
+        ["--verifier-name-or-path", "dummy", "--best-metric", metric]
+    )
+    assert build_trainer_config(cfg, {}, {}).best_metric == metric
+
+
+def test_best_metric_rejects_unknown(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(monkeypatch, ["--best-metric", "full_acc"])

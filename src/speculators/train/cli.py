@@ -702,6 +702,7 @@ def build_trainer_config(
         scheduler_num_cosine_cycles=scheduler.scheduler_num_cosine_cycles,
         checkpoint_freq=trainer.checkpoint_freq,
         save_best=trainer.save_best,
+        best_metric=trainer.best_metric,
         hidden_states_dtype=getattr(torch, cfg.data.hidden_states_dtype),
         log_freq=trainer.log_freq,
         fsdp_shard=trainer.fsdp_shard,

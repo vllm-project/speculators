@@ -196,6 +196,13 @@ _VAL_SYNC_INTERVAL = 50
 # precasting a frozen head could silently make the whole load bf16.
 _CHECKPOINT_FLOAT_DTYPE = torch.float32
 
+# --best-metric -> (validation metric key, whether higher is better).
+_BEST_METRICS: dict[str, tuple[str, bool]] = {
+    "loss": ("loss_epoch", False),
+    "eal": ("eal_epoch", True),
+    "accept_len": ("accept_len_epoch", True),
+}
+
 
 def _should_sync_recovery(
     step: int,
@@ -234,6 +241,7 @@ class TrainerConfig(NamedTuple):
     scheduler_num_cosine_cycles: float = 0.5
     checkpoint_freq: float = 1
     save_best: bool = False
+    best_metric: Literal["loss", "eal", "accept_len"] = "loss"
     hidden_states_dtype: torch.dtype = torch.bfloat16
     log_freq: int = 1
     fsdp_shard: bool = False
@@ -439,14 +447,29 @@ class Trainer:
             self._resume_local_step = 0
             self._resume_global_step = 0
         self.global_step = self._resume_global_step
-        self.best_val_loss = float("inf")
+        # Best value of --best-metric so far (validation loss by default).
+        key, higher_is_better = _BEST_METRICS[self.config.best_metric]
+        self.best_val_loss = float("-inf") if higher_is_better else float("inf")
 
         if self.resume_from_checkpoint and self.checkpointer.previous_epoch != -1:
-            saved = self.checkpointer.load_best_val_loss()
+            stored = self.checkpointer.load_best_metric_name()
+            if stored is not None and stored != self.config.best_metric:
+                # The old best epoch was chosen by another metric, so its value
+                # is not the best of the new one; --save-best could then delete
+                # a better earlier checkpoint.
+                raise ValueError(
+                    f"checkpoint_best in {self.checkpointer.path} was selected by "
+                    f"--best-metric {stored}, but this run uses --best-metric "
+                    f"{self.config.best_metric}. Resume with --best-metric {stored}, "
+                    "or use a new --save-path to select by "
+                    f"{self.config.best_metric}."
+                )
+            saved = self.checkpointer.load_best_val_loss(key)
             if saved is not None:
                 self.best_val_loss = saved
+                name = "best_val_loss" if key == "loss_epoch" else f"best {key}"
                 root_logger.info(
-                    f"Restored best_val_loss={self.best_val_loss:.6f} from checkpoint"
+                    f"Restored {name}={self.best_val_loss:.6f} from checkpoint"
                 )
 
     def _precast_frozen_linear_weights(self):
@@ -978,9 +1001,23 @@ class Trainer:
         root_logger.info(f"Checkpoint saved to {self.checkpointer.path / str(epoch)}")
 
     def maybe_update_best(self, epoch: int, val_metrics: dict | None):
-        if val_metrics is None or "loss_epoch" not in val_metrics:
+        if not val_metrics:
             return
-        if val_metrics["loss_epoch"] >= self.best_val_loss:
+        key, higher_is_better = _BEST_METRICS[self.config.best_metric]
+        if key not in val_metrics:
+            if self.config.best_metric == "loss":
+                return
+            # Fail instead of skipping: with --save-best no checkpoint would be kept.
+            raise ValueError(
+                f"--best-metric {self.config.best_metric} needs '{key}', which this "
+                f"model does not report. Validation metrics: {sorted(val_metrics)}"
+            )
+        value = val_metrics[key]
+        if (
+            value <= self.best_val_loss
+            if higher_is_better
+            else value >= self.best_val_loss
+        ):
             return
 
         if self.config.save_best:
@@ -995,12 +1032,10 @@ class Trainer:
         ):
             return
 
-        self.best_val_loss = val_metrics["loss_epoch"]
-        self.checkpointer.save_val_metrics(epoch, val_metrics)
+        self.best_val_loss = value
+        self.checkpointer.save_val_metrics(epoch, val_metrics, self.config.best_metric)
         self.checkpointer.update_best_symlink(epoch)
-        root_logger.info(
-            f"Updated checkpoint_best -> {epoch} (loss_epoch={self.best_val_loss:.6f})"
-        )
+        root_logger.info(f"Updated checkpoint_best -> {epoch} ({key}={value:.6f})")
         if self.config.save_best:
             self.checkpointer.cleanup_keep_only_best(best_epoch=epoch)
 
