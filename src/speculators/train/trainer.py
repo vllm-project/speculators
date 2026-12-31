@@ -1,6 +1,7 @@
 import contextlib
 import json
 import logging
+import os
 import time
 import warnings
 from collections.abc import Callable
@@ -43,6 +44,80 @@ from speculators.train.utils import normalize_counted_metrics
 
 root_logger = logging.getLogger("speculators")
 metric_logger = logging.getLogger("speculators.metrics")
+
+
+def apply_selective_checkpointing(
+    model, env_value: str | None = None
+) -> tuple[int, int]:
+    """Run selected gradient-checkpointed modules without checkpointing.
+
+    ``TRAIN_UNCHECKPOINTED_LAYERS="1,2"`` selects module indices in
+    ``model.named_modules()`` order among modules that have
+    ``gradient_checkpointing=True``. Unchecking k of n layers saves ~k/n of the
+    recompute overhead at the cost of keeping full-length activations for those
+    layers resident. Returns ``(num_disabled, num_checkpointed)``.
+    """
+    raw = (
+        os.environ.get("TRAIN_UNCHECKPOINTED_LAYERS", "")
+        if env_value is None
+        else env_value
+    )
+    if not raw.strip():
+        return 0, 0
+    try:
+        indices = {int(part.strip()) for part in raw.split(",") if part.strip()}
+    except ValueError as e:
+        raise ValueError(
+            f"Invalid TRAIN_UNCHECKPOINTED_LAYERS={raw!r}: expected comma-separated "
+            "non-negative integers"
+        ) from e
+    if any(i < 0 for i in indices):
+        raise ValueError(
+            f"Invalid TRAIN_UNCHECKPOINTED_LAYERS={raw!r}: indices must be non-negative"
+        )
+    disabled = 0
+    total = 0
+    for _name, mod in model.named_modules():
+        if getattr(mod, "gradient_checkpointing", False):
+            if total in indices:
+                mod.gradient_checkpointing = False
+                disabled += 1
+            total += 1
+    root_logger.info(
+        "Selective checkpointing: %d/%d checkpointed modules run unchecked "
+        "(indices %s)",
+        disabled,
+        total,
+        sorted(indices),
+    )
+    return disabled, total
+
+
+def ddp_kwargs_from_env(env: dict | None = None) -> dict:
+    """Build optional ``DistributedDataParallel`` kwargs from tuning env vars.
+
+    - ``DDP_BUCKET_CAP_MB``: bucket cap in MiB (positive integer).
+    - ``DDP_GRADIENT_AS_BUCKET_VIEW=1``: write grads into bucket views.
+    - ``DDP_STATIC_GRAPH=1``: enable static graph reuse for fixed shapes.
+    """
+    source = os.environ if env is None else env
+    kwargs: dict = {}
+    cap = source.get("DDP_BUCKET_CAP_MB")
+    if cap:
+        try:
+            cap_mb = int(cap)
+        except ValueError as e:
+            raise ValueError(
+                f"Invalid DDP_BUCKET_CAP_MB={cap!r}: expected an integer"
+            ) from e
+        if cap_mb <= 0:
+            raise ValueError(f"Invalid DDP_BUCKET_CAP_MB={cap!r}: must be positive")
+        kwargs["bucket_cap_mb"] = cap_mb
+    if source.get("DDP_GRADIENT_AS_BUCKET_VIEW", "0") == "1":
+        kwargs["gradient_as_bucket_view"] = True
+    if source.get("DDP_STATIC_GRAPH", "0") == "1":
+        kwargs["static_graph"] = True
+    return kwargs
 
 
 def _all_reduce_metrics(metrics: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -365,7 +440,10 @@ class Trainer:
                 "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
             }
             p = self._training_state_path(epoch)
-            p.parent.mkdir(parents=True, exist_ok=True)
+            # CephFS metadata hang guard: mkdir() on an existing directory can
+            # hang in D state; is_dir() uses stat() and stays responsive.
+            if not p.parent.is_dir():
+                p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(state))
 
     def _load_training_state(self) -> dict:
@@ -499,6 +577,7 @@ class Trainer:
                 )
             self.model.gradient_checkpointing_enable()
             root_logger.info("Gradient checkpointing enabled")
+            apply_selective_checkpointing(self.model)
 
         load_checkpoint = (
             self.resume_from_checkpoint and self.checkpointer.previous_epoch != -1
@@ -550,6 +629,12 @@ class Trainer:
 
     def _setup_model_ddp(self, load_checkpoint: bool):
         self.model.to(self.local_rank)  # type: ignore[arg-type]
+        # TRAIN_BF16_MASTERS=1: cast params to bf16 like the FSDP path does
+        # (param_dtype=hidden_states_dtype). DDP otherwise keeps fp32 master
+        # weights (~2x fixed HBM for params/grads/optimizer states). Compute is
+        # already bf16 via autocast, so only optimizer precision changes.
+        if os.environ.get("TRAIN_BF16_MASTERS", "0") == "1":
+            self.model.to(torch.bfloat16)
 
         if load_checkpoint:
             if dist.get_rank() == 0:
@@ -576,7 +661,9 @@ class Trainer:
 
         # DDP constructor broadcasts rank 0's params to all ranks.
         self.model = DistributedDataParallel(  # type: ignore[assignment]
-            self.model, broadcast_buffers=broadcast_buffers
+            self.model,
+            broadcast_buffers=broadcast_buffers,
+            **ddp_kwargs_from_env(),
         )
 
     def setup_optimizer(self):
@@ -865,6 +952,10 @@ class Trainer:
                     extra={"step": self.global_step},
                 )
             self.global_step += 1
+            # Track the last completed step position so an interrupt-time
+            # checkpoint (see maybe_save_checkpoint) carries a resume state.
+            self._current_epoch = epoch
+            self._current_local_step = local_step
             if step_callback is not None:
                 step_callback()
 
@@ -975,6 +1066,23 @@ class Trainer:
                     if old.is_symlink():
                         old.unlink()
                 link_name.symlink_to(target)
+        elif (
+            epoch == "interrupted"
+            and getattr(self, "_current_epoch", None) is not None
+        ):
+            # Mid-epoch interrupt: persist the resume position alongside the
+            # weights so the interrupted dir can be renamed to an epoch number
+            # (e.g. `mv interrupted 0`) and resumed exactly where it stopped.
+            state = {
+                "epoch": self._current_epoch,
+                "local_step": self._current_local_step,
+                "global_step": self.global_step,
+                "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
+            }
+            p = self.checkpointer.path / "interrupted" / "training_state.json"
+            if not p.parent.is_dir():  # CephFS mkdir hang guard
+                p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(state))
         root_logger.info(f"Checkpoint saved to {self.checkpointer.path / str(epoch)}")
 
     def maybe_update_best(self, epoch: int, val_metrics: dict | None):

@@ -30,7 +30,8 @@ from typing import Any
 logger = logging.getLogger("speculators")
 
 # Default timeout for coordinated shutdown save (seconds)
-DEFAULT_SHUTDOWN_TIMEOUT = 120
+# 120s was too tight for rank-0 save + barrier on large CephFS checkpoints.
+DEFAULT_SHUTDOWN_TIMEOUT = 600
 
 
 class TrainingInterruptedError(Exception):
