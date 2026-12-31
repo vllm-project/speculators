@@ -103,6 +103,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         )
         self.verifier_norm.requires_grad_(False)
         self.block_size = config.block_size
+        self._chunked_dropout_warned = False
 
         # Warn if using DFlash with sample_from_anchor=True (may not be supported)
         if type(self).__name__ == "DFlashDraftModel" and config.sample_from_anchor:
@@ -385,12 +386,26 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         )
 
     @torch.compiler.disable
-    def _build_attention_mask(self, loss_mask, max_anchors, document_ids, device):
+    def _build_attention_mask(
+        self,
+        loss_mask,
+        max_anchors,
+        document_ids,
+        device,
+        *,
+        anchor_positions: torch.Tensor | None = None,
+        anchor_valid: torch.Tensor | None = None,
+    ):
         total_seq_len = loss_mask.shape[1]
 
-        anchor_positions, anchor_valid = select_anchors(
-            loss_mask, max_anchors, self.block_size
-        )
+        if (anchor_positions is None) != (anchor_valid is None):
+            raise ValueError(
+                "anchor_positions and anchor_valid must be provided together."
+            )
+        if anchor_positions is None:
+            anchor_positions, anchor_valid = select_anchors(
+                loss_mask, max_anchors, self.block_size
+            )
 
         full_attn_mask = None
         if self.uses_full_attn:
@@ -459,6 +474,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         document_ids: torch.Tensor,  # [1, total_seq_len]
         position_ids: torch.Tensor | None = None,  # [1, total_seq_len]
         max_anchors: int = 512,
+        *,
+        anchor_positions: torch.Tensor | None = None,
+        anchor_valid: torch.Tensor | None = None,
     ) -> tuple[BackboneInputs, BlockLayout]:
         """Prepare embeddings, positions, and masks for the backbone."""
         device = hidden_states.device
@@ -470,7 +488,14 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             ).unsqueeze(0)
 
         full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid = (
-            self._build_attention_mask(loss_mask, max_anchors, document_ids, device)
+            self._build_attention_mask(
+                loss_mask,
+                max_anchors,
+                document_ids,
+                device,
+                anchor_positions=anchor_positions,
+                anchor_valid=anchor_valid,
+            )
         )
 
         mask_tokens_size = max_anchors * self.block_size
@@ -525,32 +550,54 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         )
         return inputs, layout
 
-    @conditional_torch_compile
-    def forward(
+    @staticmethod
+    def _merge_chunk_metrics(
+        chunk_metrics: list[dict[str, torch.Tensor]],
+    ) -> dict[str, torch.Tensor]:
+        """Sum raw metric counters across anchor chunks."""
+        merged: dict[str, torch.Tensor] = {}
+        expected_keys: set[str] | None = None
+        for metrics in chunk_metrics:
+            keys = set(metrics)
+            if expected_keys is None:
+                expected_keys = keys
+            elif keys != expected_keys:
+                raise RuntimeError("Anchor chunks produced different metric keys.")
+            for name, value in metrics.items():
+                if not name.endswith(("_sum", "_total")):
+                    raise ValueError(
+                        f"Cannot merge non-additive metric {name!r} across chunks."
+                    )
+                merged[name] = merged[name] + value if name in merged else value
+        return merged
+
+    def _forward_backbone_and_loss(
         self,
-        # [1, total_seq_len, num_target_layers * hidden_size]
-        hidden_states: torch.Tensor,
-        input_ids: torch.Tensor,  # [1, total_seq_len]
-        loss_mask: torch.Tensor,  # [1, total_seq_len]
-        verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
-        document_ids: torch.Tensor,  # [1, total_seq_len]
-        position_ids: torch.Tensor | None = None,  # [1, total_seq_len]
-        loss_config: LossConfig | None = None,
-        gamma: float = 4.0,
-        max_anchors: int = 512,
-        per_position_loss_weight: str = "fixed-exp-decay",
-        dpace_alpha: float = 0.5,
-        materialize_logits: bool = True,
+        inputs: BackboneInputs,
+        layout: BlockLayout,
         *,
-        fused_linear: bool = False,
-        fused_linear_grad_mode: str = "auto",
-        correction_kwargs=None,
-        loss_kwargs=None,
-        **backbone_kwargs,
+        input_ids: torch.Tensor,
+        document_ids: torch.Tensor,
+        verifier_last_hidden_states: torch.Tensor,
+        materialize_logits: bool,
+        fused_linear: bool,
+        fused_linear_grad_mode: str,
+        loss_config: LossConfig | None,
+        gamma: float,
+        per_position_loss_weight: str,
+        dpace_alpha: float,
+        correction_kwargs,
+        loss_kwargs,
+        backbone_kwargs: dict,
+        projected_context: torch.Tensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
-        inputs, layout = self.prepare_backbone_inputs(
-            hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
-        )
+        if projected_context is not None:
+            backbone_kwargs = {
+                **backbone_kwargs,
+                "projected_context": projected_context,
+                "position_embeddings": position_embeddings,
+            }
         output = self.backbone(
             *inputs,
             aux_outputs=self.aux_outputs,
@@ -576,7 +623,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             document_ids,
             **(correction_kwargs or {}),
         )
-        loss, metrics = self.compute_loss_and_metrics(
+        return self.compute_loss_and_metrics(
             logits,
             targets,
             layout,
@@ -589,7 +636,127 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             dpace_alpha=dpace_alpha,
             **(loss_kwargs or {}),
         )
-        return None, loss, metrics
+
+    @conditional_torch_compile
+    def forward(
+        self,
+        # [1, total_seq_len, num_target_layers * hidden_size]
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,  # [1, total_seq_len]
+        loss_mask: torch.Tensor,  # [1, total_seq_len]
+        verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
+        document_ids: torch.Tensor,  # [1, total_seq_len]
+        position_ids: torch.Tensor | None = None,  # [1, total_seq_len]
+        loss_config: LossConfig | None = None,
+        gamma: float = 4.0,
+        max_anchors: int = 512,
+        per_position_loss_weight: str = "fixed-exp-decay",
+        dpace_alpha: float = 0.5,
+        materialize_logits: bool = True,
+        *,
+        anchors_per_chunk: int = 0,
+        fused_linear: bool = False,
+        fused_linear_grad_mode: str = "auto",
+        correction_kwargs=None,
+        loss_kwargs=None,
+        **backbone_kwargs,
+    ):
+        if anchors_per_chunk < 0:
+            raise ValueError(
+                f"anchors_per_chunk must be non-negative, got {anchors_per_chunk}."
+            )
+        common = {
+            "input_ids": input_ids,
+            "document_ids": document_ids,
+            "verifier_last_hidden_states": verifier_last_hidden_states,
+            "materialize_logits": materialize_logits,
+            "fused_linear": fused_linear,
+            "fused_linear_grad_mode": fused_linear_grad_mode,
+            "loss_config": loss_config,
+            "gamma": gamma,
+            "per_position_loss_weight": per_position_loss_weight,
+            "dpace_alpha": dpace_alpha,
+            "correction_kwargs": correction_kwargs,
+            "loss_kwargs": loss_kwargs,
+            "backbone_kwargs": backbone_kwargs,
+        }
+        if anchors_per_chunk == 0 or anchors_per_chunk >= max_anchors:
+            inputs, layout = self.prepare_backbone_inputs(
+                hidden_states,
+                input_ids,
+                loss_mask,
+                document_ids,
+                position_ids,
+                max_anchors,
+            )
+            loss, metrics = self._forward_backbone_and_loss(inputs, layout, **common)
+            return None, loss, metrics
+
+        self._warn_chunked_dropout()
+        anchor_positions, anchor_valid = select_anchors(
+            loss_mask, max_anchors, self.block_size
+        )
+        total_seq_len = hidden_states.shape[1]
+        if position_ids is None:
+            position_ids = torch.arange(
+                total_seq_len, dtype=torch.long, device=hidden_states.device
+            ).unsqueeze(0)
+        projected_context = self.backbone.project_context(hidden_states)
+        base_position_embeddings = self.backbone.compute_position_embeddings(
+            hidden_states, position_ids
+        )
+
+        chunk_losses = []
+        chunk_metrics = []
+        for start in range(0, max_anchors, anchors_per_chunk):
+            end = min(start + anchors_per_chunk, max_anchors)
+            inputs, layout = self.prepare_backbone_inputs(
+                hidden_states,
+                input_ids,
+                loss_mask,
+                document_ids,
+                position_ids,
+                end - start,
+                anchor_positions=anchor_positions[start:end],
+                anchor_valid=anchor_valid[start:end],
+            )
+            mask_cos, mask_sin = self.backbone.compute_position_embeddings(
+                hidden_states, inputs.position_ids[:, total_seq_len:]
+            )
+            position_embeddings = (
+                torch.cat((base_position_embeddings[0], mask_cos), dim=1),
+                torch.cat((base_position_embeddings[1], mask_sin), dim=1),
+            )
+            loss, metrics = self._forward_backbone_and_loss(
+                inputs,
+                layout,
+                **common,
+                projected_context=projected_context,
+                position_embeddings=position_embeddings,
+            )
+            chunk_losses.append(loss)
+            chunk_metrics.append(metrics)
+
+        total_loss = torch.stack(chunk_losses).sum()
+        return None, total_loss, self._merge_chunk_metrics(chunk_metrics)
+
+    def _warn_chunked_dropout(self) -> None:
+        """Warn once that chunked training does not preserve dropout RNG order."""
+        if self._chunked_dropout_warned or not self.training:
+            return
+        dropout = getattr(
+            self.config.transformer_layer_config, "attention_dropout", 0.0
+        )
+        if dropout <= 0:
+            return
+        self._chunked_dropout_warned = True
+        logger.warning(
+            "anchors_per_chunk > 0 with attention_dropout=%s: each chunk draws "
+            "its dropout mask at chunk width, so training losses and gradients "
+            "differ from the single-pass path. Exact equivalence holds only in "
+            "eval mode or with attention_dropout=0.",
+            dropout,
+        )
 
     def _backbone_kwargs(
         self, _layout: BlockLayout, _input_ids: torch.Tensor, /

@@ -747,6 +747,23 @@ def test_trainer_kwargs_include_selector_miss_policy():
     assert val_kwargs["selector_miss_policy"] == "replace"
 
 
+def test_trainer_kwargs_include_anchors_per_chunk():
+    default_train, default_val = DFlash2DraftModel.get_trainer_kwargs(
+        loss_fn="ce",
+        loss_implementation="eager",
+    )
+    assert default_train["anchors_per_chunk"] == 0
+    assert default_val["anchors_per_chunk"] == 0
+
+    train_kwargs, val_kwargs = DFlash2DraftModel.get_trainer_kwargs(
+        loss_fn="ce",
+        loss_implementation="eager",
+        anchors_per_chunk=8,
+    )
+    assert train_kwargs["anchors_per_chunk"] == 8
+    assert val_kwargs["anchors_per_chunk"] == 8
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_tiny_gpu_forward_backward_reaches_all_new_parameters():
     """A real training step must update every convolution and selector tensor."""

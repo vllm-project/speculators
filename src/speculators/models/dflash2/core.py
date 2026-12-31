@@ -101,6 +101,7 @@ class DFlash2DraftModel(DFlashDraftModel):
                 "per_position_loss_weight", "fixed-exp-decay"
             ),
             "dpace_alpha": kwargs.get("dpace_alpha", 0.5),
+            "anchors_per_chunk": kwargs.get("anchors_per_chunk", 0),
             "selector_loss_alpha": kwargs.get("selector_loss_alpha", 1.0),
             "selector_miss_policy": kwargs.get("selector_miss_policy", "strict"),
         }
@@ -122,6 +123,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
         selector_miss_policy: str = "strict",
+        anchors_per_chunk: int = 0,
         **kwargs,
     ):
         return super().forward(
@@ -136,6 +138,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             max_anchors=max_anchors,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
+            anchors_per_chunk=anchors_per_chunk,
             correction_kwargs={"selector_miss_policy": selector_miss_policy},
             loss_kwargs={
                 "selector_loss_alpha": selector_loss_alpha,
