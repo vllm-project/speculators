@@ -46,7 +46,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--trust-remote-code`** (flag) Allow executing code from HF Hub when loading the verifier's tokenizer.
 
-- **`--speculator-type`** (str, default: `"eagle3"`) Type of speculator model to train. Options: `eagle3`, `dflash`, `dflash2`, `dspark`, `dspine`, `xpress`, `lilicorr`, `peagle`, `mtp`. `peagle` is deprecated and scheduled for removal in Speculators 0.11.
+- **`--speculator-type`** (str, default: `"eagle3"`) Type of speculator model to train. Options: `eagle3`, `eagle4`, `dflash`, `dflash2`, `dspark`, `dspine`, `xpress`, `lilicorr`, `peagle`, `mtp`. `peagle` is deprecated and scheduled for removal in Speculators 0.11.
 
 - **`--from-pretrained`** (str, default: `""`) Path or HF id of an existing draft checkpoint to load weights from and train — either a previously trained draft or the initialized-but-untrained checkpoint produced by `--dry-run`. May also point to a local directory containing only a `config.json`, in which case a fresh draft is initialized from that full speculator config. Takes precedence over all other model-definition options: it is mutually exclusive with `--draft-config` and the decoder-shaping flags (`--num-layers`, `--draft-arch`, `--draft-hidden-act`, `--sliding-window`, `--full-attention-indices`).
 
@@ -161,15 +161,15 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 ### Eagle3-Specific Arguments
 
-- **`--norm-before-residual` / `--no-norm-before-residual`** (flag, default: `True`) Toggle normalization before residual connections.
+- **`--norm-before-residual` / `--no-norm-before-residual`** (flag, default: `False` for `eagle4`, `True` otherwise) Toggle normalization before residual connections.
 
 - **`--embed-requires-grad` / `--no-embed-requires-grad`** (flag, default: `False`) Whether to train embedding layer weights.
 
 - **`--norm-before-fc` / `--no-norm-before-fc`** (flag, default: `True` for eagle3, `False` otherwise) Apply a single RMSNorm to the concatenated auxiliary hidden states before the FC projection (gpt-oss style). See `--fc-norm` for the per-layer alternative from the Eagle 3.1 paper.
 
-- **`--fc-norm`** (flag, default: `False`) Apply per-layer RMSNorm to each auxiliary hidden state before concatenation and FC projection (Eagle 3.1 paper approach).
+- **`--fc-norm`** (flag, default: `True` for `eagle4`, `False` otherwise) Apply per-layer RMSNorm to each auxiliary hidden state before concatenation and FC projection (Eagle 3.1 paper approach).
 
-- **`--norm-output` / `--no-norm-output`** (flag, default: `True` for eagle3, `False` otherwise) Feed post-norm hidden states back across TTT steps to stabilize magnitude drift across speculation depths.
+- **`--norm-output` / `--no-norm-output`** (flag, default: `True` for `eagle3` and `eagle4`, `False` otherwise) Feed post-norm hidden states back across TTT steps to stabilize magnitude drift across speculation depths.
 
 - **`--ttt-steps`** (int, default: `3`) Number of test-time training steps
 
@@ -262,7 +262,7 @@ DSpine builds on DFlash and requires the full verifier vocabulary. It defaults t
 
 All speculator types (except `mtp`) use sliding window attention on all draft layers by default.
 
-- **`--sliding-window`** (int, default: `2048`) Sliding window size for sliding window attention layers.
+- **`--sliding-window`** (int, default: `4096` for `eagle4`, `2048` otherwise) Sliding window size for sliding window attention layers.
 
 - **`--full-attention-indices`** (int list, default: none) Space-separated draft layer indices that should use full attention instead of sliding window. Example: `--full-attention-indices 0 2` makes layers 0 and 2 use full attention; the rest use sliding window.
 

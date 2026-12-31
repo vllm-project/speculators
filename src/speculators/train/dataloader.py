@@ -16,6 +16,7 @@ from hs_connectors import FileTransfer, HiddenStatesTransfer
 from speculators.data_generation.vllm_client import validate_vllm_model
 from speculators.train.data import (
     ArrowDataset,
+    CaptureLayout,
     SpeculatorsDataset,
 )
 from speculators.train.distributed import get_dp_rank, get_dp_size
@@ -119,6 +120,7 @@ def create_train_val_loaders(
     max_consecutive_generation_failures: int,
     hidden_size: int,
     num_target_layers: int,
+    capture_layout: CaptureLayout | None = None,
     num_workers: int,
     prefetch_factor: int,
     preprocess: Callable[[BatchType], BatchType] | None,
@@ -183,6 +185,7 @@ def create_train_val_loaders(
         hidden_size=hidden_size,
         hidden_states_dtype=hidden_states_dtype,
         num_target_layers=num_target_layers,
+        capture_layout=capture_layout,
         preprocess=preprocess,
     )
     val_dataset = SpeculatorsDataset(
@@ -192,6 +195,7 @@ def create_train_val_loaders(
         hidden_size=hidden_size,
         hidden_states_dtype=hidden_states_dtype,
         num_target_layers=num_target_layers,
+        capture_layout=capture_layout,
         preprocess=preprocess,
     )
 
