@@ -8,12 +8,17 @@ Tests cover:
 - Validation of the conversion process
 """
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
+from loguru import logger
+from safetensors.torch import load_file
+from torch import nn
 
 from speculators.convert.eagle.eagle3_converter import Eagle3Converter
+from speculators.convert.eagle.eagle3_legacy_model import Eagle3Speculator
 from speculators.convert.utils import load_checkpoint_config
 
 
@@ -292,3 +297,321 @@ class TestEagle3ConverterFixes:
 
         # Verify that num_hidden_layers is correctly set to 2
         assert config["transformer_layer_config"]["num_hidden_layers"] == 2
+
+
+class TestEagle3ConverterWeightValidation:
+    """Test missing and colliding weight key detection during Eagle3 saving."""
+
+    @staticmethod
+    def _build_tiny_config_and_weights(
+        *,
+        reduce_vocab_size: bool = True,
+        has_drafter_embedding: bool = True,
+        norm_before_residual: bool = False,
+        use_midlayer_prefix: bool = True,
+        num_hidden_layers: int = 1,
+    ):
+        hidden_size = 32
+        vocab_size = 64
+        draft_vocab_size = 32
+        verifier_cfg = {
+            "architectures": ["LlamaForCausalLM"],
+            "max_position_embeddings": 128,
+            "rope_theta": 500000.0,
+            "vocab_size": vocab_size,
+        }
+        eagle_cfg = {
+            "target_vocab_size": vocab_size,
+            "hidden_size": hidden_size,
+            "intermediate_size": 64,
+            "num_hidden_layers": num_hidden_layers,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "hidden_act": "silu",
+            "max_position_embeddings": 64,
+            "initializer_range": 0.02,
+            "rms_norm_eps": 1e-6,
+            "attention_bias": False,
+            "rope_theta": 10000.0,
+            "mlp_bias": False,
+            "draft_vocab_size": draft_vocab_size,
+        }
+        converter = Eagle3Converter()
+        with patch(
+            "speculators.convert.eagle.eagle3_converter.PretrainedConfig.get_config_dict",
+            return_value=(verifier_cfg, {}),
+        ):
+            config = converter._build_eagle3_speculator_config(
+                eagle_cfg,
+                "meta-llama/Llama-3.1-8B-Instruct",
+                norm_before_residual=norm_before_residual,
+            )
+
+        ref = Eagle3Speculator(  # type: ignore[abstract]
+            config=config,
+            verifier=None,
+            verifier_attachment_mode="detached",
+            reduce_vocab_size=reduce_vocab_size,
+            has_drafter_embedding=has_drafter_embedding,
+        )
+        source_weights: dict[str, torch.Tensor] = {}
+        for key, value in ref.state_dict().items():
+            if use_midlayer_prefix and key.startswith("layers.0."):
+                mapped_key = f"midlayer.{key.removeprefix('layers.0.')}"
+            else:
+                mapped_key = key
+            source_weights[mapped_key] = value.clone()
+        return converter, config, source_weights
+
+    @pytest.mark.sanity
+    def test_save_raises_on_renamed_weight_key_and_writes_no_files(
+        self, tmp_path: Path
+    ):
+        converter, config, weights = self._build_tiny_config_and_weights()
+        weights["midlayer.mlp.up_projection.weight"] = weights.pop(
+            "midlayer.mlp.up_proj.weight"
+        )
+        out_dir = tmp_path / "converted"
+
+        with pytest.raises(ValueError, match="Missing required keys") as exc_info:
+            converter._save_converted_checkpoint(
+                config,
+                weights,
+                out_dir,
+                reduce_vocab_size=True,
+                has_drafter_embedding=True,
+            )
+
+        message = str(exc_info.value)
+        assert "layers.0.mlp.up_proj.weight" in message
+        assert "layers.0.mlp.up_projection.weight" in message
+        assert not out_dir.exists()
+
+    @pytest.mark.sanity
+    @pytest.mark.parametrize("missing_key", ["fc.weight", "d2t"])
+    def test_save_raises_on_missing_required_key(
+        self, tmp_path: Path, missing_key: str
+    ):
+        converter, config, weights = self._build_tiny_config_and_weights(
+            reduce_vocab_size=True,
+            has_drafter_embedding=True,
+        )
+        del weights[missing_key]
+        out_dir = tmp_path / "converted"
+
+        with pytest.raises(ValueError, match="Missing required keys") as exc_info:
+            converter._save_converted_checkpoint(
+                config,
+                weights,
+                out_dir,
+                reduce_vocab_size=True,
+                has_drafter_embedding=True,
+            )
+
+        assert missing_key in str(exc_info.value)
+        assert not out_dir.exists()
+
+    @pytest.mark.sanity
+    @pytest.mark.parametrize("midlayer_first", [True, False])
+    def test_save_raises_on_midlayer_remapping_collision(
+        self, tmp_path: Path, midlayer_first: bool
+    ):
+        converter, config, base_weights = self._build_tiny_config_and_weights()
+        up_proj = base_weights["midlayer.mlp.up_proj.weight"]
+        weights: dict[str, torch.Tensor] = {}
+        for key, value in base_weights.items():
+            if key == "midlayer.mlp.up_proj.weight":
+                if midlayer_first:
+                    weights["midlayer.mlp.up_proj.weight"] = up_proj
+                    weights["layers.0.mlp.up_proj.weight"] = up_proj.clone()
+                else:
+                    weights["layers.0.mlp.up_proj.weight"] = up_proj.clone()
+                    weights["midlayer.mlp.up_proj.weight"] = up_proj
+            else:
+                weights[key] = value
+        out_dir = tmp_path / "converted"
+
+        with pytest.raises(ValueError, match="collision") as exc_info:
+            converter._save_converted_checkpoint(
+                config,
+                weights,
+                out_dir,
+                reduce_vocab_size=True,
+                has_drafter_embedding=True,
+            )
+
+        assert "layers.0.mlp.up_proj.weight" in str(exc_info.value)
+        assert not out_dir.exists()
+
+    @pytest.mark.sanity
+    @pytest.mark.parametrize(
+        "attach_to_layer",
+        [False, True],
+        ids=["top_level_rotary_emb", "layer0_self_attn_rotary_emb"],
+    )
+    def test_save_excludes_optional_rotary_buffer_from_missing_keys(
+        self, tmp_path: Path, attach_to_layer: bool
+    ):
+        class _Eagle3WithOptionalRotaryBuffer(Eagle3Speculator):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                rotary_emb = nn.Module()
+                rotary_emb.register_buffer("inv_freq", torch.ones(4), persistent=True)
+                if attach_to_layer:
+                    self.layers[0].self_attn.rotary_emb = rotary_emb  # type: ignore[union-attr]
+                else:
+                    self.rotary_emb = rotary_emb
+
+        converter, config, weights = self._build_tiny_config_and_weights()
+        expected_up_proj = weights["midlayer.mlp.up_proj.weight"].clone()
+        out_dir = tmp_path / "converted"
+
+        with patch(
+            "speculators.convert.eagle.eagle3_converter.Eagle3Speculator",
+            _Eagle3WithOptionalRotaryBuffer,
+        ):
+            saved_dir = converter._save_converted_checkpoint(
+                config,
+                weights,
+                out_dir,
+                reduce_vocab_size=True,
+                has_drafter_embedding=True,
+            )
+
+        saved_weights = load_file(str(saved_dir / "model.safetensors"))
+        assert torch.equal(
+            saved_weights["layers.0.mlp.up_proj.weight"].float(),
+            expected_up_proj.float(),
+        )
+
+        # A real missing required parameter still fails even when an optional
+        # rotary buffer is also missing.
+        del weights["fc.weight"]
+        fail_dir = tmp_path / "converted_missing_fc"
+        with (
+            patch(
+                "speculators.convert.eagle.eagle3_converter.Eagle3Speculator",
+                _Eagle3WithOptionalRotaryBuffer,
+            ),
+            pytest.raises(ValueError, match="Missing required keys") as exc_info,
+        ):
+            converter._save_converted_checkpoint(
+                config,
+                weights,
+                fail_dir,
+                reduce_vocab_size=True,
+                has_drafter_embedding=True,
+            )
+
+        message = str(exc_info.value)
+        assert "fc.weight" in message
+        assert "inv_freq" not in message
+        assert not fail_dir.exists()
+
+    @pytest.mark.sanity
+    def test_save_allows_multi_layer_and_optional_rotary_unexpected_keys(
+        self, tmp_path: Path
+    ):
+        converter, config, weights = self._build_tiny_config_and_weights(
+            num_hidden_layers=2
+        )
+        expected_up_proj = weights["midlayer.mlp.up_proj.weight"].clone()
+        weights["layers.1.mlp.up_proj.weight"] = torch.randn_like(expected_up_proj)
+        weights["layers.1.self_attn.q_proj.weight"] = torch.randn_like(
+            weights["midlayer.self_attn.q_proj.weight"]
+        )
+        weights["rotary_emb.inv_freq"] = torch.ones(4)
+        weights["midlayer.self_attn.rotary_emb.inv_freq"] = torch.ones(4)
+        out_dir = tmp_path / "converted"
+
+        warnings: list[str] = []
+        sink_id = logger.add(warnings.append, level="WARNING", format="{message}")
+        try:
+            saved_dir = converter._save_converted_checkpoint(
+                config,
+                weights,
+                out_dir,
+                reduce_vocab_size=True,
+                has_drafter_embedding=True,
+            )
+        finally:
+            logger.remove(sink_id)
+
+        saved_weights = load_file(str(saved_dir / "model.safetensors"))
+        assert torch.equal(
+            saved_weights["layers.0.mlp.up_proj.weight"].float(),
+            expected_up_proj.float(),
+        )
+        joined_warnings = "\n".join(warnings)
+        for allowed_key in (
+            "layers.0.self_attn.rotary_emb.inv_freq",
+            "layers.1.mlp.up_proj.weight",
+            "layers.1.self_attn.q_proj.weight",
+            "rotary_emb.inv_freq",
+        ):
+            assert allowed_key in joined_warnings
+
+    @pytest.mark.sanity
+    @pytest.mark.parametrize(
+        ("num_hidden_layers", "extra_key"),
+        [
+            (1, "extra.unused.weight"),
+            (1, "layers.1.mlp.up_proj.weight"),
+            (2, "layers.1.mlp.up_projection.weight"),
+            (2, "layers.2.mlp.up_proj.weight"),
+            (1, "bogus.rotary_emb.inv_freq"),
+        ],
+    )
+    def test_save_raises_on_unallowed_unexpected_key(
+        self, tmp_path: Path, num_hidden_layers: int, extra_key: str
+    ):
+        converter, config, weights = self._build_tiny_config_and_weights(
+            num_hidden_layers=num_hidden_layers
+        )
+        weights[extra_key] = torch.randn(4, 4)
+        out_dir = tmp_path / "converted"
+
+        with pytest.raises(ValueError, match="Unexpected keys") as exc_info:
+            converter._save_converted_checkpoint(
+                config,
+                weights,
+                out_dir,
+                reduce_vocab_size=True,
+                has_drafter_embedding=True,
+            )
+
+        assert extra_key in str(exc_info.value)
+        assert not out_dir.exists()
+
+    @pytest.mark.sanity
+    @pytest.mark.parametrize("reduce_vocab_size", [False, True])
+    @pytest.mark.parametrize("has_drafter_embedding", [False, True])
+    @pytest.mark.parametrize("norm_before_residual", [False, True])
+    def test_save_succeeds_across_optional_flag_combinations(
+        self,
+        tmp_path: Path,
+        reduce_vocab_size: bool,
+        has_drafter_embedding: bool,
+        norm_before_residual: bool,
+    ):
+        converter, config, weights = self._build_tiny_config_and_weights(
+            reduce_vocab_size=reduce_vocab_size,
+            has_drafter_embedding=has_drafter_embedding,
+            norm_before_residual=norm_before_residual,
+        )
+        expected_up_proj = weights["midlayer.mlp.up_proj.weight"].clone()
+        out_dir = tmp_path / "converted"
+
+        saved_dir = converter._save_converted_checkpoint(
+            config,
+            weights,
+            out_dir,
+            reduce_vocab_size=reduce_vocab_size,
+            has_drafter_embedding=has_drafter_embedding,
+        )
+
+        saved_weights = load_file(str(saved_dir / "model.safetensors"))
+        assert torch.equal(
+            saved_weights["layers.0.mlp.up_proj.weight"].float(),
+            expected_up_proj.float(),
+        )
