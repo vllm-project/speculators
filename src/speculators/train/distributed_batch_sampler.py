@@ -255,3 +255,57 @@ class MultipackDistributedBatchSamplerV2(Sampler):
         # Cache result
         self._cached_generated_batches = (epoch, batches)
         return batches
+
+
+class NoPackDistributedBatchSampler(Sampler):
+    """Deterministically shard single-sample batches across DP ranks.
+
+    Enabled by ``SPECULATORS_MTP_NO_PACK=1``. Each batch contains exactly one
+    sample. All ranks build the same per-epoch permutation and then take a
+    strided shard, so every rank emits the same number of batches for DDP
+    collectives. Samples are not filtered or truncated here; the collate path
+    handles the token budget.
+    """
+
+    def __init__(
+        self,
+        lengths: ArrayLike,
+        num_replicas: int,
+        rank: int,
+        seed: int = 0,
+        max_batches: int | None = None,
+    ):
+        self.num_replicas = num_replicas
+        self.rank = rank
+        self.seed = seed
+        self.epoch = 0
+        self.max_batches = max_batches
+        self.num_samples = len(lengths)
+        self._cached_generated_batches: tuple[int, list[NDArray]] = (-1, [])
+
+    def __iter__(self):
+        return iter(self._generate_batches(self.epoch))
+
+    def __len__(self):
+        return len(self._generate_batches(self.epoch))
+
+    def set_epoch(self, epoch: int):
+        self.epoch = epoch
+
+    def _generate_batches(self, epoch: int) -> list[NDArray]:
+        if self._cached_generated_batches[0] == epoch:
+            return self._cached_generated_batches[1]
+
+        rng = np.random.default_rng(seed=self.seed + epoch)
+        indices = rng.permutation(self.num_samples)
+
+        n_common = (self.num_samples // self.num_replicas) * self.num_replicas
+        batches = [
+            np.array([index])
+            for index in indices[:n_common][self.rank :: self.num_replicas]
+        ]
+        if self.max_batches is not None:
+            batches = batches[: self.max_batches]
+
+        self._cached_generated_batches = (epoch, batches)
+        return batches
