@@ -374,13 +374,17 @@ def test_preprocess_aborts_when_render_route_disappears(monkeypatch, status):
     assert len(requests) == 3  # two valid renders, then one permanent route failure
 
 
-@pytest.mark.parametrize("failure", ["connection", 429, 500])
+@pytest.mark.parametrize("failure", ["connection", "decoding", "bad_json", 429, 500])
 def test_preprocess_aborts_on_systemic_render_failure(monkeypatch, failure):
     def handle(request):
         body = json.loads(request.content)
         if body["messages"][0]["content"] == "bad":
             if failure == "connection":
                 raise httpx.ConnectError("connection refused", request=request)
+            if failure == "decoding":
+                raise httpx.DecodingError("bad content encoding", request=request)
+            if failure == "bad_json":
+                return httpx.Response(200, text="not json")
             return httpx.Response(failure, text="render unavailable")
         ids = [1, 2] if body["add_generation_prompt"] else [1, 2, 3]
         return httpx.Response(200, json={"token_ids": ids})
@@ -389,9 +393,13 @@ def test_preprocess_aborts_on_systemic_render_failure(monkeypatch, failure):
         [{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}]
         for text in ["good", "bad"]
     ]
-    expected = (
-        httpx.ConnectError if failure == "connection" else render_client.RenderError
-    )
+    expected = {
+        "connection": httpx.ConnectError,
+        "decoding": httpx.DecodingError,
+        "bad_json": render_client.RenderError,
+        429: render_client.RenderError,
+        500: render_client.RenderError,
+    }[failure]
     monkeypatch.setattr(time, "sleep", lambda _: None)
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(render_client, "_client", client)

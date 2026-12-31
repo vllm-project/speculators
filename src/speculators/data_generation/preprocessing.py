@@ -375,7 +375,7 @@ def _render_conversation_rows(
             max_length,
             tools=parsed_tools,
         )
-    except (RenderRouteError, RenderError, httpx.TransportError):
+    except (RenderRouteError, RenderError, httpx.RequestError):
         raise
     # One row the render endpoint or boundary derivation can't handle must
     # not kill the run. The failure modes can't be enumerated -- templates

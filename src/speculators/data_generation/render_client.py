@@ -122,7 +122,12 @@ def render_conversation(
     if resp.status_code != HTTPStatus.OK:
         raise RenderError(f"Render endpoint returned {resp.status_code}: {resp.text}")
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise RenderError(
+            f"Render endpoint returned {resp.status_code} with an unparseable body: {e}"
+        ) from e
     if "token_ids" not in data:
         raise RenderError(f"Render endpoint response missing 'token_ids': {data}")
     return data["token_ids"]
