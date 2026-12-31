@@ -10,6 +10,7 @@ response so the two sides can run on different nodes.
 from __future__ import annotations
 
 import json
+import os
 import logging
 import threading
 import time
@@ -151,6 +152,17 @@ class MooncakeHiddenStatesStore:
         self._store = None
         self._staging: dict[tuple[int, str], torch.Tensor] = {}
 
+    def __getstate__(self):
+        # Store and staging buffers are process-local; DataLoader workers
+        # recreate them via lazy setup().
+        state = self.__dict__.copy()
+        state["_store"] = None
+        state["_staging"] = {}
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
     @property
     def is_setup(self):
         return self._store is not None
@@ -170,20 +182,45 @@ class MooncakeHiddenStatesStore:
                 "`pip install 'mooncake-transfer-engine-npu>=0.3.12'` for Ascend."
             ) from e
 
-        store = MooncakeDistributedStore()
-        ensure_accelerator_context()
-        result = store.setup(
-            self.config.local_hostname,
-            self.config.metadata_server,
-            self.config.global_segment_size,
-            self.config.local_buffer_size,
-            self.config.protocol,
-            self.config.device_name,
-            self.config.master_server_address,
+        last_result: Any = None
+        max_attempts = int(os.environ.get("MOONCAKE_SETUP_RETRIES", "8"))
+        for attempt in range(1, max_attempts + 1):
+            store = MooncakeDistributedStore()
+            ensure_accelerator_context()
+            try:
+                result = store.setup(
+                    self.config.local_hostname,
+                    self.config.metadata_server,
+                    self.config.global_segment_size,
+                    self.config.local_buffer_size,
+                    self.config.protocol,
+                    self.config.device_name,
+                    self.config.master_server_address,
+                )
+            except MemoryError as exc:
+                result = repr(exc)
+            if isinstance(result, int) and result == 0:
+                self._store = store
+                return self
+            last_result = result
+            logger.warning(
+                "Mooncake setup attempt %d/%d failed with status=%s",
+                attempt,
+                max_attempts,
+                result,
+            )
+            # No backoff after the final attempt: there is no setup call left
+            # to retry, so sleeping here only delays the error report.
+            if attempt < max_attempts:
+                time.sleep(min(5.0 * attempt, 30.0))
+        # Negative statuses are reported by _check_store_result. The explicit
+        # error below covers positive non-zero codes, which _check_store_result
+        # accepts but cannot represent a successful store setup.
+        _check_store_result("setup", self.config.local_hostname, last_result)
+        raise RuntimeError(
+            f"Mooncake setup failed for {self.config.local_hostname} "
+            f"with status={last_result}"
         )
-        _check_store_result("setup", self.config.local_hostname, result)
-        self._store = store
-        return self
 
     def _require_store(self) -> Any:
         if self._store is None:
