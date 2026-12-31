@@ -254,10 +254,7 @@ class MTPConverter:
                 GreedyTokenProposalConfig(speculative_tokens=num_speculative_steps)
             ],
             default_proposal_method="greedy",
-            verifier=VerifierConfig(
-                name_or_path=base_model,
-                architectures=verifier_config_dict.get("architectures", []),
-            ),
+            verifier=VerifierConfig.from_config_dict(base_model, verifier_config_dict),
         )
         return MTPSpeculatorConfig(
             transformer_layer_config=source_config,  # type: ignore[arg-type]

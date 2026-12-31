@@ -169,3 +169,30 @@ class TestBuildConfig:
         assert config.speculators_config.algorithm == "mtp"
         assert config.speculators_config.verifier.name_or_path == "Qwen/Qwen3.5-0.8B"
         assert config.speculators_config.default_proposal_method == "greedy"
+
+    @patch("speculators.convert.mtp.converter.PretrainedConfig.get_config_dict")
+    def test_qwen4_verifier_sets_aux_hidden_state(self, mock_get_config):
+        mock_get_config.return_value = (
+            {
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "model_type": "qwen4_exp",
+                "text_config": {"model_type": "qwen4_exp_text"},
+            },
+            None,
+        )
+        source_config = {
+            "hidden_size": 64,
+            "model_type": "qwen3",
+            "vocab_size": 128,
+            "intermediate_size": 128,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "num_hidden_layers": 2,
+        }
+        config = MTPConverter()._build_config(
+            source_config, "Qwen/Qwen4-35B-A3B", num_speculative_steps=3
+        )
+        assert config.speculators_config.verifier.aux_hidden_state == "hc_mix"
+        assert config.to_dict()["transformer_layer_config"]["aux_hidden_state"] == (
+            "hc_mix"
+        )

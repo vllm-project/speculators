@@ -102,10 +102,9 @@ class Eagle3Converter:
 
     def _create_verifier_config(self, base_model: str) -> VerifierConfig:
         config_dict, _ = PretrainedConfig.get_config_dict(base_model)
-        return VerifierConfig(
-            name_or_path=base_model,
-            architectures=config_dict.get("architectures", ["LlamaForCausalLM"]),
-        )
+        if "architectures" not in config_dict:
+            config_dict = {**config_dict, "architectures": ["LlamaForCausalLM"]}
+        return VerifierConfig.from_config_dict(base_model, config_dict)
 
     def _build_eagle3_speculator_config(
         self,

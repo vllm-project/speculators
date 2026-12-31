@@ -270,6 +270,26 @@ class TestEagle3ConverterFixes:
             config_dict = config.to_dict()
             assert "eagle_aux_hidden_state_layer_ids" in config_dict
             assert config_dict["eagle_aux_hidden_state_layer_ids"] == layer_ids
+            assert config.speculators_config.verifier.architectures == [
+                "LlamaForCausalLM"
+            ]
+
+    @patch(
+        "speculators.convert.eagle.eagle3_converter.PretrainedConfig.get_config_dict"
+    )
+    def test_qwen4_verifier_sets_aux_hidden_state(self, mock_get_config):
+        mock_get_config.return_value = (
+            {
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "text_config": {"model_type": "qwen4_exp_text"},
+            },
+            None,
+        )
+        verifier_config = Eagle3Converter()._create_verifier_config(
+            "Qwen/Qwen4-35B-A3B"
+        )
+        assert verifier_config.aux_hidden_state == "hc_mix"
+        assert verifier_config.architectures == ["Qwen4ExpForConditionalGeneration"]
 
     @pytest.mark.sanity
     def test_nm_testing_2layer_eagle3_model_config(self, tmp_path):

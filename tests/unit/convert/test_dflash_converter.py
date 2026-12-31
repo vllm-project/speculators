@@ -330,3 +330,25 @@ class TestMultimodalVerifier:
         )
         with pytest.raises(ValueError, match="Architecture mismatch"):
             DFlashConverter()._build_config(_source_config(), "some/model", None)
+
+    @patch("speculators.convert.dflash.converter.PretrainedConfig.get_config_dict")
+    def test_qwen4_verifier_sets_aux_hidden_state(self, mock_get_config):
+        mock_get_config.return_value = (
+            {
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "model_type": "qwen4_exp",
+                "text_config": {
+                    "model_type": "qwen4_exp_text",
+                    "hidden_size": 4096,
+                    "num_hidden_layers": 36,
+                },
+            },
+            None,
+        )
+        config = DFlashConverter()._build_config(
+            _source_config(), "Qwen/Qwen4-35B-A3B", None
+        )
+        assert config.speculators_config.verifier.aux_hidden_state == "hc_mix"
+        assert config.to_dict()["transformer_layer_config"]["aux_hidden_state"] == (
+            "hc_mix"
+        )
