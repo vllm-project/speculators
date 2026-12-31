@@ -770,6 +770,9 @@ class Trainer:
                 self._optimizers_zero_grad()
             timer.mark("fetch_start")
             batch = next(batches)
+            from speculators.train.data import batch_from_ipc
+
+            batch = batch_from_ipc(batch)
             will_stop = (
                 is_boundary
                 and self.config.max_steps is not None
@@ -907,6 +910,9 @@ class Trainer:
         recovery = BatchRecoveryCoordinator("validation")
         for i, batch in enumerate(val_loader):
             self._maybe_val_sync(i)
+            from speculators.train.data import batch_from_ipc
+
+            batch = batch_from_ipc(batch)
             recovery.consume(
                 batch,
                 synchronize=_should_sync_recovery(i, num_batches - 1),

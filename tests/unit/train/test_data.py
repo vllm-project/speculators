@@ -16,7 +16,11 @@ from speculators.train.data import (
     ArrowDataset,
     SpeculatorsDataset,
     _add_document_ids,
+    _ipc_to_tensor,
     _pad_samples,
+    _tensor_to_ipc,
+    batch_from_ipc,
+    batch_to_ipc,
 )
 from speculators.train.data_types import DatasetRecord
 from speculators.train.recovery import (
@@ -662,3 +666,42 @@ def test_getitems_keeps_valid_samples_when_one_generation_fails(tmp_path):
     client = source.client
     assert isinstance(client, _QueuedAsyncOpenAI)
     assert client.requests == [[1, 2, 3], [1, 2, 3]]
+
+
+def test_tensor_ipc_round_trip():
+    for dtype in (torch.float32, torch.int64, torch.bfloat16):
+        original = torch.arange(8).to(dtype=dtype)
+        payload = _tensor_to_ipc(original)
+        restored = _ipc_to_tensor(payload)
+        assert restored.dtype == dtype
+        assert torch.equal(restored, original)
+
+
+def test_batch_ipc_conversion_is_noop_outside_worker(monkeypatch):
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: None)
+    batch = {"input_ids": torch.arange(3)}
+    assert batch_to_ipc(batch) is batch
+
+
+def test_batch_ipc_converts_tensor_values_in_worker(monkeypatch):
+    monkeypatch.setattr(
+        torch.utils.data, "get_worker_info", lambda: object()
+    )
+    batch = {
+        "input_ids": torch.arange(3),
+        "loss_mask": torch.tensor([True, False, True]),
+        "metadata": "keep-me",
+    }
+    converted = batch_to_ipc(batch)
+
+    assert converted is not batch
+    assert converted["metadata"] == "keep-me"
+    assert torch.equal(_ipc_to_tensor(converted["input_ids"]), batch["input_ids"])
+    assert torch.equal(_ipc_to_tensor(converted["loss_mask"]), batch["loss_mask"])
+
+    restored = batch_from_ipc(converted)
+    assert restored["metadata"] == "keep-me"
+    assert torch.equal(restored["input_ids"], batch["input_ids"])
+    assert torch.equal(restored["loss_mask"], batch["loss_mask"])
+    assert batch_from_ipc({"plain": 1}) == {"plain": 1}
+
