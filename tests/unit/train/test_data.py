@@ -313,6 +313,7 @@ def _make_generation_dataset(
         hidden_states=source,
         hidden_size=4,
         num_target_layers=kwargs.pop("num_target_layers", 1),
+        kv_cache_shape=kwargs.pop("kv_cache_shape", None),
     )
     source.client = _QueuedAsyncOpenAI(handles)  # type: ignore[assignment]
     return dataset
@@ -400,6 +401,35 @@ def test_speculators_dataset_getitems_builds_collated_batch(tmp_path):
     assert batch["hidden_states"].shape == (1, 8, 4)
     assert batch["document_ids"].shape == (1, 8)
     assert batch["error_records"] == 0
+
+
+def test_dataset_packs_kv_cache_in_token_order(tmp_path):
+    kv = torch.arange(24).reshape(6, 1, 2, 2).float()
+    samples = [{**_valid_generated_sample(), "kv_cache": part} for part in kv.chunk(2)]
+    dataset = _make_generation_dataset(
+        tmp_path,
+        _SequenceTransfer(samples),
+        num_records=2,
+        handles=["a", "b"],
+        kv_cache_shape=(1, 2, 2),
+    )
+
+    batch = dataset.__getitems__([0, 1])
+
+    expected = torch.zeros(1, 8, 1, 2, 2, dtype=torch.bfloat16)
+    expected[0, :6] = kv
+    torch.testing.assert_close(batch["kv_cache"], expected)
+
+
+def test_dataset_rejects_hidden_states_without_required_kv(tmp_path):
+    dataset = _make_generation_dataset(
+        tmp_path,
+        _SequenceTransfer([_valid_generated_sample()]),
+        handles=["a"],
+        kv_cache_shape=(1, 2, 2),
+    )
+    with pytest.raises(ValueError, match="file_kv"):
+        dataset.__getitems__([0])
 
 
 def test_offline_hidden_states_source_loads_cached_sample():
@@ -588,10 +618,15 @@ def test_exhausted_generation_produces_locally_empty_zero_loss_batch(tmp_path, c
         generation_validation_retries=1,
         max_consecutive_generation_failures=10,
         handles=["bad-1", "bad-2"],
+        kv_cache_shape=(1, 2, 2),
     )
 
     with caplog.at_level(logging.WARNING, logger="speculators"):
         collated = arrow_ds.__getitems__([0])
+
+    torch.testing.assert_close(
+        collated["kv_cache"], torch.zeros(1, 8, 1, 2, 2, dtype=torch.bfloat16)
+    )
 
     assert "checksum mismatch" in caplog.text
     assert collated["error_records"] == 1

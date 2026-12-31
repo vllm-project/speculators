@@ -46,6 +46,30 @@ def test_dflash_causality_flag_round_trips(flag, expected):
     )
 
 
+def test_hspec_uses_one_kv_layer_per_attention_block():
+    config = TrainConfig.resolve(
+        [
+            "--verifier-name-or-path",
+            "target",
+            "--speculator-type",
+            "mamba_attn_hybrid",
+            "--block-pattern",
+            "mamba",
+            "attention",
+            "mlp",
+            "attention",
+            "--attn-kv-layer-ids",
+            "7",
+            "12",
+        ]
+    )
+    assert config.draft.num_layers == 2
+    assert config.flatten()["attn_kv_layer_ids"] == [7, 12]
+
+    with pytest.raises(ValidationError, match="one --attn-kv-layer-ids"):
+        TrainConfig.from_flat({**config.flatten(), "attn_kv_layer_ids": [7]})
+
+
 def test_flatten_covers_exactly_the_schema_fields():
     # flatten() emits every schema dest and nothing else; consumers bind the flat
     # dict by name (**kwargs / args.<field>), so the key set is the contract.

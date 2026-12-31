@@ -108,10 +108,12 @@ class SpeculatorsDataset(Dataset):
         hidden_states_dtype=torch.bfloat16,
         num_target_layers: int = 3,
         preprocess: Callable[[BatchType], BatchType] | None = None,
+        kv_cache_shape: tuple[int, ...] | None = None,
     ):
         self.max_len = max_len
         self.hidden_size = hidden_size
         self.num_target_layers = num_target_layers
+        self.kv_cache_shape = kv_cache_shape
         self.preprocess = preprocess
         self.hidden_states_dtype = hidden_states_dtype
         self.records = records
@@ -185,6 +187,19 @@ class SpeculatorsDataset(Dataset):
             "position_ids": torch.arange(seq_len, dtype=torch.long),
         }
 
+        if self.kv_cache_shape is not None:
+            kv_cache = loaded_hs.get("kv_cache")
+            if kv_cache is None:
+                raise ValueError(
+                    "Missing KV cache. Use --hidden-states-backend file_kv."
+                )
+            expected = (seq_len, *self.kv_cache_shape)
+            if kv_cache.shape != expected:
+                raise ValueError(
+                    f"Expected KV cache shape {expected}, got {kv_cache.shape}"
+                )
+            sample["kv_cache"] = kv_cache
+
         return self.preprocess(sample) if self.preprocess else sample
 
     def __getitems__(self, indices: list[int]) -> BatchType:
@@ -220,6 +235,13 @@ class SpeculatorsDataset(Dataset):
                 self.num_target_layers,
                 dtype=self.hidden_states_dtype,
             )
+            if self.kv_cache_shape is not None:
+                batch["kv_cache"] = torch.zeros(
+                    1,
+                    self.max_len,
+                    *self.kv_cache_shape,
+                    dtype=self.hidden_states_dtype,
+                )
             locally_empty = True
 
         batch["error_records"] = len(unavailable)
@@ -247,7 +269,9 @@ def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> Ba
 
         # One copy per sample: preallocated buffer, hidden states cast during write.
         first = batch[0][key]
-        buffer_dtype = dtype if "hidden_states" in key else first.dtype
+        buffer_dtype = (
+            dtype if "hidden_states" in key or key == "kv_cache" else first.dtype
+        )
         out = torch.zeros(
             (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
         )
