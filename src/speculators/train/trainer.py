@@ -1,6 +1,8 @@
 import contextlib
+import gc
 import json
 import logging
+import os
 import time
 import warnings
 from collections.abc import Callable
@@ -75,6 +77,45 @@ def _accumulate_metrics(
         accumulated[key] = detached if previous is None else previous + detached
 
 
+def _log_phase_rss(name: str) -> None:
+    """Opt-in host-RSS / anonymous-mapped probe for host-memory leak bisection.
+
+    Reads /proc on Linux; silently skipped elsewhere. Called only when
+    ``TRAIN_PHASE_RSS_LOG=1``.
+    """
+    import threading as _th  # noqa: PLC0415
+
+    try:
+        with open(f"/proc/{os.getpid()}/status") as _f:
+            _rss = next(
+                int(_l.split()[1]) for _l in _f if _l.startswith("VmRSS")
+            ) / 1048576
+        _anon_nopath_kb = 0
+        _track = False
+        with open(f"/proc/{os.getpid()}/smaps") as _f:
+            for _l in _f:
+                _h = _l.split()
+                if _h and "-" in _h[0]:
+                    _pathname = _h[5] if len(_h) > 5 else ""
+                    # Coarse diagnostic: anonymous maps with no pathname
+                    # (excludes [heap]/[stack]/[vdso]/file mappings).
+                    _track = _pathname == ""
+                elif _track and _l.startswith("Size:"):
+                    _anon_nopath_kb += int(_h[1])
+                    _track = False
+        root_logger.info(
+            "[PHASE] %s pid=%d tid=%d rss=%.2fG anon_nopath=%.2fG",
+            name,
+            os.getpid(),
+            _th.get_ident(),
+            _rss,
+            _anon_nopath_kb / 1048576,
+            extra={"override_rank0_filter": True},
+        )
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
+
+
 class _StepTimer:
     # Profile a complete optimizer update, including every accumulation microbatch.
     # Synchronization makes phase timings explicit but adds profiling overhead.
@@ -96,6 +137,8 @@ class _StepTimer:
         if self.enabled:
             torch.accelerator.synchronize()
             self._marks[name] = time.perf_counter()
+            if os.environ.get("TRAIN_PHASE_RSS_LOG") == "1":
+                _log_phase_rss(name)
             if torch.accelerator.is_available():
                 acc = torch.accelerator.current_accelerator()
                 # torch.accelerator.memory_allocated() may raise on backends
@@ -716,6 +759,51 @@ class Trainer:
             )
         return skip_steps, batches_to_discard
 
+    def _log_live_big_tensors(self, tag: str) -> None:
+        """TRAIN_LEAK_DEBUG=1: report live >512MB CPU tensors and referrers.
+
+        Best-effort diagnostic for host-RAM leaks: prints one line per large
+        storage plus the reprs of up to eight referrers. Rank 0 only.
+        """
+        storages: dict[int, tuple[int, torch.Tensor]] = {}
+        for obj in gc.get_objects():
+            try:
+                if isinstance(obj, torch.Tensor):
+                    st = obj.untyped_storage()
+                    nbytes = st.nbytes()
+                    if nbytes > 512 * 1024 * 1024 and st.device.type == "cpu":
+                        storages.setdefault(id(st), (nbytes, obj))
+            except Exception:  # noqa: BLE001 - best-effort heap walk
+                continue
+        total = sum(nb for nb, _ in storages.values())
+        root_logger.info(
+            "[LEAK_DEBUG %s rank=%s] big_cpu_storages=%d total=%.2fG",
+            tag,
+            self.rank,
+            len(storages),
+            total / 2**30,
+        )
+        for nbytes, tensor in sorted(storages.values(), key=lambda v: -v[0])[:5]:
+            root_logger.info(
+                "[LEAK_DEBUG %s rank=%s] live tensor shape=%s dtype=%s %.2fG",
+                tag,
+                self.rank,
+                tuple(tensor.shape),
+                tensor.dtype,
+                nbytes / 2**30,
+            )
+            for ref in gc.get_referrers(tensor)[:8]:
+                try:
+                    desc = repr(ref)[:200]
+                except Exception:  # noqa: BLE001 - repr may be exotic
+                    desc = f"<{type(ref).__name__}>"
+                root_logger.info(
+                    "[LEAK_DEBUG %s rank=%s]   <- %s",
+                    tag,
+                    self.rank,
+                    desc,
+                )
+
     def train_epoch(
         self,
         epoch: int,
@@ -865,6 +953,8 @@ class Trainer:
                     extra={"step": self.global_step},
                 )
             self.global_step += 1
+            if self.rank == 0 and os.environ.get("TRAIN_LEAK_DEBUG") == "1":
+                self._log_live_big_tensors(f"step{self.global_step}")
             if step_callback is not None:
                 step_callback()
 
