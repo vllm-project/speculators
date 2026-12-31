@@ -258,6 +258,37 @@
         }
       }
     },
+    "dflash-renyi_half-dpal": {
+      "loss": 0.3252029571017662,
+      "metrics": {
+        "eal_sum": 6.0,
+        "eal_total": 6.0,
+        "full_acc_sum": 7.0,
+        "full_acc_total": 37.0,
+        "loss_sum": 12.032512664794922,
+        "loss_total": 37.0,
+        "position_1_acc_sum": 0.0,
+        "position_1_acc_total": 4.0,
+        "position_2_acc_sum": 0.0,
+        "position_2_acc_total": 6.0,
+        "position_3_acc_sum": 2.0,
+        "position_3_acc_total": 5.0,
+        "position_4_acc_sum": 1.0,
+        "position_4_acc_total": 6.0,
+        "position_5_acc_sum": 2.0,
+        "position_5_acc_total": 6.0,
+        "position_6_acc_sum": 1.0,
+        "position_6_acc_total": 6.0,
+        "position_7_acc_sum": 1.0,
+        "position_7_acc_total": 4.0
+      },
+      "grads": {
+        "hidden": {
+          "norm": 0.057559951484271975,
+          "probe": -0.00971685449784242
+        }
+      }
+    },
     "dflash-rkl": {
       "loss": 0.590204119682312,
       "metrics": {

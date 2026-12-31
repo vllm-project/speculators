@@ -65,6 +65,7 @@ CASES: dict[str, HeadConfig] = {
     "dflash-kl_tv": _case("dflash", '{"kl_div": 0.5, "tv": 0.5}'),
     "dflash-ce-dpace": _case("dflash", "ce", "dpace"),
     "dflash-kl_tv-dpace": _case("dflash", '{"kl_div": 0.5, "tv": 0.5}', "dpace"),
+    "dflash-renyi_half-dpal": _case("dflash", "renyi_half", "dpal"),
     "dspark-kl_div": _case("dspark", "kl_div"),
     "dspark-ce_tv": _case("dspark", '{"ce": 0.1, "tv": 0.9}'),
     "dspark-ce-dpace": _case("dspark", "ce", "dpace"),
@@ -175,7 +176,7 @@ def test_num_rows_rounds_down_to_whole_blocks():
 
 
 @pytest.mark.parametrize("model", ["dflash", "dspark"])
-@pytest.mark.parametrize("weighting", ["fixed-exp-decay", "dpace"])
+@pytest.mark.parametrize("weighting", ["fixed-exp-decay", "dpace", "dpal"])
 def test_eager_loss_head_runs_on_cpu(model, weighting):
     cfg = _cfg(model=model, weighting=weighting)
     inputs = make_inputs(cfg, "cpu")
@@ -276,8 +277,9 @@ def test_fused_fp32_matches_eager_reference(name, implementation):
 # Today's bf16 path vs the fp32 reference on the same bf16-rounded inputs, so
 # only the path's own arithmetic (bf16 logits, bf16 grad_in) is measured.
 # Error = max |g - g_ref| / max |g_ref| over every input gradient. Bounds are
-# 2x the value measured on ROCm (MI350P, gfx950, torch 2.13.0+rocm10.0); other
-# GPUs or CUDA builds may need them widened. TV-based terms are the least
+# 2x the value measured on ROCm (MI350P, gfx950, torch 2.13.0+rocm10.0), or on
+# CUDA (A100 and L40S, torch 2.15.0+cu132) for the D-PAL case; other GPUs or
+# builds may need them widened. TV-based terms are the least
 # accurate: their gradient switches on dp <= tp, which bf16 logits flip near
 # ties, so the 0.1-0.4 bounds there only catch gross breakage, not precision.
 BF16_LOSS_RTOL = 2e-3
@@ -292,6 +294,7 @@ BF16_GRAD_L2_ERR_BOUND = {
     "dflash-kl_tv-dpace": 5.3e-2,
     "dflash-lk_hybrid": 6.4e-2,
     "dflash-nla": 0.17,
+    "dflash-renyi_half-dpal": 2.5e-2,
     "dflash-rkl": 3e-2,
     "dflash-tv": 0.15,
     "dspark-ce-dpace": 1.1e-2,
@@ -308,6 +311,7 @@ BF16_GRAD_ERR_BOUND = {
     "dflash-kl_tv-dpace": 0.1,
     "dflash-lk_hybrid": 0.12,
     "dflash-nla": 0.36,
+    "dflash-renyi_half-dpal": 3.5e-2,
     "dflash-rkl": 6e-2,
     "dflash-tv": 0.28,
     "dspark-ce-dpace": 1.7e-2,

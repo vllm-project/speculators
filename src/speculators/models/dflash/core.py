@@ -337,6 +337,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "max_anchors": max_anchors,
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
+            "dpal_alpha": kwargs.get("dpal_alpha", 0.3),
             "fused_linear": fused_linear,
             "fused_linear_grad_mode": kwargs.get("fused_linear_grad_mode", "auto"),
         }
@@ -542,6 +543,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         dpace_alpha: float = 0.5,
         materialize_logits: bool = True,
         *,
+        dpal_alpha: float = 0.3,
         fused_linear: bool = False,
         fused_linear_grad_mode: str = "auto",
         correction_kwargs=None,
@@ -587,6 +589,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             gamma=gamma,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
+            dpal_alpha=dpal_alpha,
             **(loss_kwargs or {}),
         )
         return None, loss, metrics
@@ -614,13 +617,21 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         gamma: float,
         per_position_loss_weight: str,
         dpace_alpha: float,
+        dpal_alpha: float,
         **_kwargs,
     ):
+        if per_position_loss_weight == "dpal" and self.use_draft_vocab:
+            # Targets renormalized over a reduced vocabulary overstate the overlap.
+            raise ValueError(
+                "--per-position-loss-weight=dpal requires the full verifier "
+                "vocabulary; omit --draft-vocab-size."
+            )
         metric_kwargs = {
             "gamma": gamma,
             "loss_config": loss_config,
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
+            "dpal_alpha": dpal_alpha,
             "sample_from_anchor": self.config.sample_from_anchor,
         }
         if fused_linear:

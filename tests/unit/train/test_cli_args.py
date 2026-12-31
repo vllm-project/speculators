@@ -256,6 +256,29 @@ def test_dflash_explicit_flags_override_new_defaults(monkeypatch):
     assert args.block_size == 8
 
 
+def test_dpal_reaches_the_dflash_trainer_kwargs(monkeypatch):
+    flags = ["--per-position-loss-weight", "dpal", "--loss-fn", "renyi_half"]
+    args = _parse(monkeypatch, ["--speculator-type", "dflash", *flags])
+    for call_kwargs in DFlashDraftModel.get_trainer_kwargs(**vars(args)):
+        assert call_kwargs["per_position_loss_weight"] == "dpal"
+        assert call_kwargs["dpal_alpha"] == 0.3
+        assert list(call_kwargs["loss_config"]) == ["renyi_half"]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--speculator-type", "dspark"],
+        ["--speculator-type", "dflash", "--dpal-alpha", "0"],
+        ["--speculator-type", "dflash", "--dpal-alpha", "1.5"],
+    ],
+    ids=["not-dflash", "alpha-zero", "alpha-above-one"],
+)
+def test_dpal_rejects_unsupported_configs(monkeypatch, flags):
+    with pytest.raises(SystemExit):
+        _parse(monkeypatch, ["--per-position-loss-weight", "dpal", *flags])
+
+
 def test_eagle3_num_layers_and_loss_defaults_unchanged(monkeypatch):
     args = _parse(monkeypatch, [])
     assert args.num_layers == 1

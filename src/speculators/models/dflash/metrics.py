@@ -29,6 +29,7 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = False,
+    dpal_alpha: float = 0.3,
 ) -> tuple[torch.Tensor, dict]:
     """Compute loss and accuracy metrics for draft model predictions.
 
@@ -41,6 +42,7 @@ def compute_metrics(
         loss_config: Mapping of ``{name: (loss_fn, weight)}``
         per_position_loss_weight: Weighting option for per-position block-drafting loss
         dpace_alpha: Smoothing constant for D-Pace loss weighting
+        dpal_alpha: Smoothing constant for D-PAL loss weighting
 
     Returns:
         Tuple of (loss, metrics_dict) where metrics_dict contains:
@@ -59,6 +61,7 @@ def compute_metrics(
         per_position_loss_weight=per_position_loss_weight,
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
+        dpal_alpha=dpal_alpha,
     )
 
 
@@ -109,9 +112,11 @@ def _compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = False,
+    dpal_alpha: float = 0.3,
 ) -> tuple[torch.Tensor, dict]:
-    """Shared body: ``loss_fn(loss_mask, pos_idx, loss_config=..., decay_fn=...)``
-    returns the loss and both argmaxes; the rest is per-position accuracy."""
+    """Shared body: ``loss_fn(loss_mask, pos_idx, loss_config=..., decay_fn=...,
+    metric_terms=...)`` returns the loss and both argmaxes; the rest is
+    per-position accuracy."""
     if loss_config is None:
         loss_config = _DEFAULT_LOSS_CONFIG
     pos_idx, decay_fn = block_positions_and_loss_decay(
@@ -121,10 +126,18 @@ def _compute_metrics(
         per_position_loss_weight=per_position_loss_weight,
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
+        dpal_alpha=dpal_alpha,
     )
 
     # The argmaxes come from the fused loss pass when the config is all fused.
-    out = loss_fn(loss_mask, pos_idx, loss_config=loss_config, decay_fn=decay_fn)
+    out = loss_fn(
+        loss_mask,
+        pos_idx,
+        loss_config=loss_config,
+        decay_fn=decay_fn,
+        # D-PAL weights come from the overlap 1 - TV, whatever the loss.
+        metric_terms=("tv",) if per_position_loss_weight == "dpal" else (),
+    )
     metrics = compute_base_metrics(
         out.loss.detach(),
         out.term_loss_sums,

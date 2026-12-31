@@ -50,6 +50,8 @@ CASES = [
     ("tv", eager.tv_loss, "fused_tv_loss"),
     ("nla", eager.neg_log_acceptance_loss, "fused_nla_loss"),
     ("lk_hybrid", eager.lk_hybrid_loss, "fused_lk_hybrid_loss"),
+    ("renyi_half", eager.renyi_half_loss, "fused_renyi_half_loss"),
+    ("dpal_nla", eager.dpal_nla_loss, "fused_dpal_nla_loss"),
 ]
 
 # Loss values are fp32 on both paths; gradients allow bf16 1-ulp rounding
@@ -134,8 +136,9 @@ def test_fused_matches_eager(name, eager_fn, fused_name):
     [
         ("kl_div", eager.kl_div_loss, "fused_kl_div_loss"),
         ("rkl", eager.reverse_kl_div_loss, "fused_reverse_kl_div_loss"),
+        ("renyi_half", eager.renyi_half_loss, "fused_renyi_half_loss"),
     ],
-    ids=["kl_div", "rkl"],
+    ids=["kl_div", "rkl", "renyi_half"],
 )
 def test_single_pass_rescales_a_late_max(name, eager_fn, fused_name, max_block):
     """The single pass must rescale its numerator when the running max grows.
@@ -145,7 +148,8 @@ def test_single_pass_rescales_a_late_max(name, eager_fn, fused_name, max_block):
     final one. A row whose largest logit sits in the last block forces every
     earlier partial sum to be rescaled; dropping that rescale (or applying it
     to the sum-exp only) leaves the early-max row correct and this one wrong
-    by the ratio of the two maxima.
+    by the ratio of the two maxima. renyi_half keeps a running max of
+    its own in the second pass.
     """
     fused_losses = pytest.importorskip("speculators.losses.fused")
 
@@ -191,6 +195,9 @@ def test_compiles_fullgraph(name, eager_fn, fused_name):
     logits = torch.randn(1, 8, 512, device=DEVICE, requires_grad=True)
     targets = torch.randn(1, 8, 512, device=DEVICE)
 
+    # Every case compiles the same lambda; drop the others' cache entries, which
+    # count towards Dynamo's recompile limit.
+    torch.compiler.reset()
     compiled = torch.compile(lambda a, b: fused_fn(a, b).sum(), fullgraph=True)
     compiled(logits, targets).backward()
     assert logits.grad is not None
@@ -219,6 +226,18 @@ def test_ce_releases_targets_before_backward():
     assert held < nbytes // 2
     held, nbytes = held_vs_target_bytes(fused_losses.fused_kl_div_loss)
     assert held >= nbytes
+
+
+@requires_accelerator
+def test_dpal_nla_has_a_gradient_from_a_cold_start():
+    """Uniform draft, peaked target: alpha is 1 / vocab, which the floor must pass."""
+    fused_losses = pytest.importorskip("speculators.losses.fused")
+    targets = torch.zeros(1, 1, 151936, device=DEVICE)
+    targets[..., 7] = 40.0
+    for loss_fn in (eager.dpal_nla_loss, fused_losses.fused_dpal_nla_loss):
+        logits = torch.zeros_like(targets, requires_grad=True)
+        (grad,) = torch.autograd.grad(loss_fn(logits, targets).sum(), logits)
+        assert grad[0, 0, 7] < -0.9
 
 
 def test_eager_implementation_supports_differentiable_targets():

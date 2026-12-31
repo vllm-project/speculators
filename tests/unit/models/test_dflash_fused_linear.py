@@ -165,6 +165,7 @@ def _compare(
         ('{"kl_div": 0.5, "tv": 0.5}', "dpace", True),
         ("ce", "dpace", False),
         ("ce", "fixed-exp-decay", True),
+        ("renyi_half", "dpal", False),
     ],
 )
 def test_training_step_matches_fused_eager(
