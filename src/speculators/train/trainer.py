@@ -958,9 +958,9 @@ class Trainer:
             return
 
         root_logger.info(f"Saving checkpoint to {self.checkpointer.path / str(epoch)}")
-        self.checkpointer.save_checkpoint(self.model, self.optimizers, epoch)
-        if self.schedulers:
-            self.checkpointer.save_scheduler_state_dict(self.schedulers, epoch)
+        self.checkpointer.save_checkpoint(
+            self.model, self.optimizers, epoch, scheduler=self.schedulers or None
+        )
         if isinstance(epoch, int):
             self._save_training_state(epoch, local_step)
             # Create a human-readable symlink for checkpoint readability.
@@ -984,9 +984,9 @@ class Trainer:
             return
 
         if self.config.save_best:
-            self.checkpointer.save_checkpoint(self.model, self.optimizers, epoch)
-            if self.schedulers:
-                self.checkpointer.save_scheduler_state_dict(self.schedulers, epoch)
+            self.checkpointer.save_checkpoint(
+                self.model, self.optimizers, epoch, scheduler=self.schedulers or None
+            )
             # maybe_save_checkpoint returns early when save_best is set, so the
             # end-of-epoch cursor has to be written here or resume restarts at 0.
             self._save_training_state(epoch, local_step=0)
