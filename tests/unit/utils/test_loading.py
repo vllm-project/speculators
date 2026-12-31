@@ -138,7 +138,7 @@ def test_resolve_key_prefers_shortest_suffix():
     for the alias path).
     """
     wm = {
-        "model.audio.final_norm.weight": "shard-a.safetensors",
+        "model.audio.encoder.norm.weight": "shard-a.safetensors",
         "model.text.norm.weight": "shard-b.safetensors",
     }
     # Both keys end in "norm.weight" (reached via the model.norm.weight ->
@@ -223,6 +223,22 @@ def test_resolve_key_llm_aliases():
     assert _resolve_key("embed_tokens.weight", wm) == "model.llm.embed.weight"
     assert _resolve_key("lm_head.weight", wm) == "model.llm.unembed.weight"
     assert _resolve_key("model.norm.weight", wm) == "model.llm.norm.weight"
+
+
+@pytest.mark.smoke
+def test_resolve_key_suffix_requires_dot_boundary():
+    """Suffix matching must require a path-component (``.``) boundary so
+    per-layer ``*layernorm.weight`` or unrelated ``*_embed.weight`` / ``*_head.weight``
+    keys do not match ``norm.weight``, ``embed.weight``, or ``head.weight``."""
+    wm = {
+        "model.layers.0.input_layernorm.weight": "shard-0.safetensors",
+        "model.layers.0.post_attention_layernorm.weight": "shard-0.safetensors",
+        "vision.patch_embed.weight": "shard-0.safetensors",
+        "model.layers.0.attn_head.weight": "shard-0.safetensors",
+    }
+    assert _resolve_key("model.norm.weight", wm) is None
+    assert _resolve_key("embed_tokens.weight", wm) is None
+    assert _resolve_key("lm_head.weight", wm) is None
 
 
 # _resolve_file Tests

@@ -28,14 +28,15 @@ _WEIGHT_ALIASES: dict[str, list[str]] = {
 
 
 def _resolve_key(name: str, weight_map: dict[str, str]) -> str | None:
-    """Try exact match, then suffix match, then known aliases.
+    """Try exact match, then dot-bounded suffix match, then known aliases.
 
     When multiple keys share a suffix, the shortest key wins (most specific).
     """
     for candidate in [name, *_WEIGHT_ALIASES.get(name, [])]:
         if candidate in weight_map:
             return candidate
-        matches = [k for k in weight_map if k.endswith(candidate)]
+        dot_suffix = f".{candidate}"
+        matches = [k for k in weight_map if k.endswith(dot_suffix)]
         if matches:
             return min(matches, key=len)
     return None
