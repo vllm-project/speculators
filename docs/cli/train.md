@@ -64,6 +64,8 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--kv-lora-rank`** (int, optional) Rank of the KV-LoRA latent for the `dense_mla` draft attention (must be `>= 1`). Only valid with `--draft-arch dense_mla` (or a dense `deepseek_v3` `--draft-config`); requires `--speculator-type dflash` or `dspark`. Defaults to the verifier's `kv_lora_rank`; together with `qk_rope_head_dim` it defines the compressed KV page size the draft shares with the verifier.
 
+- **`--draft-num-key-value-heads`** (int, default: verifier's `num_key_value_heads`) Number of key/value heads for the synthesized draft decoder (grouped-query attention). Must divide the draft `num_attention_heads`; `head_dim` and `num_attention_heads` are unchanged. For verifiers that use Multi-head Latent Attention (MLA, e.g. DeepSeek-V3, GLM-5), the verifier's `num_key_value_heads` is a nominal value equal to `num_attention_heads`, so the default draft uses full multi-head attention and a warning is emitted. The draft's KV cache per token scales linearly with this value, e.g. `--draft-num-key-value-heads 8` on a 64-head draft reduces it by 8x. When the flag is omitted on an MLA verifier, the emitted warning recommends a concrete value (a divisor of `num_attention_heads` giving roughly an 8x smaller KV cache) in addition to reporting the nominal geometry. The flag is ignored when `--draft-arch dense_mla` (the draft uses the verifier's MLA layout). Alternatively, pass an explicit decoder config with `--draft-config`.
+
 ### Data Arguments
 
 - **`--data-path`** (str, default: `"./data"`) Path to the processed training data directory.
