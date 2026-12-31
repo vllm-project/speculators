@@ -1,6 +1,7 @@
 import contextlib
 import json
 import logging
+import os
 import time
 import warnings
 from collections.abc import Callable
@@ -353,10 +354,15 @@ class Trainer:
         self.setup_model()
         self.setup_optimizer()
 
-    def _training_state_path(self, epoch: int) -> Path:
-        return self.checkpointer.path / str(epoch) / "training_state.json"
+    def _training_state_path(self, epoch: int, root: Path | None = None) -> Path:
+        directory = (
+            Path(root) if root is not None else self.checkpointer.path / str(epoch)
+        )
+        return directory / "training_state.json"
 
-    def _save_training_state(self, epoch: int, local_step: int) -> None:
+    def _save_training_state(
+        self, epoch: int, local_step: int, root: Path | None = None
+    ) -> None:
         if not self.is_distributed or dist.get_rank() == 0:
             state = {
                 "epoch": epoch,
@@ -364,9 +370,12 @@ class Trainer:
                 "global_step": self.global_step,
                 "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
             }
-            p = self._training_state_path(epoch)
+            p = self._training_state_path(epoch, root=root)
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(state))
+            with p.open("w") as handle:
+                handle.write(json.dumps(state))
+                handle.flush()
+                os.fsync(handle.fileno())
 
     def _load_training_state(self) -> dict:
         epoch = self.checkpointer.previous_epoch
@@ -945,6 +954,35 @@ class Trainer:
 
         return val_metrics
 
+    def _write_checkpoint(
+        self,
+        epoch: int | str,
+        local_step: int,
+        val_metrics: dict[str, float] | None = None,
+    ) -> None:
+        """Write every checkpoint file into staging, then promote atomically.
+
+        An interrupt anywhere before the promote leaves the live epoch
+        directory untouched, so resume still finds the previous checkpoint.
+        """
+        staging = self.checkpointer.begin_checkpoint(epoch)
+        try:
+            self.checkpointer.save_checkpoint(
+                self.model, self.optimizers, epoch, dest=staging
+            )
+            if self.schedulers:
+                self.checkpointer.save_scheduler_state_dict(
+                    self.schedulers, epoch, dest=staging
+                )
+            if isinstance(epoch, int):
+                self._save_training_state(epoch, local_step, root=staging)
+            if val_metrics is not None:
+                self.checkpointer.save_val_metrics(epoch, val_metrics, dest=staging)
+            self.checkpointer.promote_checkpoint(epoch, staging)
+        except BaseException:
+            self.checkpointer.discard_checkpoint(staging)
+            raise
+
     def maybe_save_checkpoint(self, epoch: int | str, local_step: int = 0):
         if epoch != "interrupted" and (
             self.config.save_best
@@ -958,23 +996,19 @@ class Trainer:
             return
 
         root_logger.info(f"Saving checkpoint to {self.checkpointer.path / str(epoch)}")
-        self.checkpointer.save_checkpoint(self.model, self.optimizers, epoch)
-        if self.schedulers:
-            self.checkpointer.save_scheduler_state_dict(self.schedulers, epoch)
-        if isinstance(epoch, int):
-            self._save_training_state(epoch, local_step)
+        self._write_checkpoint(epoch, local_step)
+        if isinstance(epoch, int) and (not self.is_distributed or dist.get_rank() == 0):
             # Create a human-readable symlink for checkpoint readability.
             # e.g. epoch0_step16626 -> 0/ (mid) or epoch0_end -> 0/ (end)
-            if not self.is_distributed or dist.get_rank() == 0:
-                ckpt_dir = self.checkpointer.path
-                suffix = f"step{local_step}" if local_step > 0 else "end"
-                link_name = ckpt_dir / f"epoch{epoch}_{suffix}"
-                target = Path(str(epoch))  # relative symlink
-                # Remove any previous link for this epoch
-                for old in ckpt_dir.glob(f"epoch{epoch}_*"):
-                    if old.is_symlink():
-                        old.unlink()
-                link_name.symlink_to(target)
+            ckpt_dir = self.checkpointer.path
+            suffix = f"step{local_step}" if local_step > 0 else "end"
+            link_name = ckpt_dir / f"epoch{epoch}_{suffix}"
+            target = Path(str(epoch))  # relative symlink
+            # Remove any previous link for this epoch
+            for old in ckpt_dir.glob(f"epoch{epoch}_*"):
+                if old.is_symlink():
+                    old.unlink()
+            link_name.symlink_to(target)
         root_logger.info(f"Checkpoint saved to {self.checkpointer.path / str(epoch)}")
 
     def maybe_update_best(self, epoch: int, val_metrics: dict | None):
@@ -984,19 +1018,18 @@ class Trainer:
             return
 
         if self.config.save_best:
-            self.checkpointer.save_checkpoint(self.model, self.optimizers, epoch)
-            if self.schedulers:
-                self.checkpointer.save_scheduler_state_dict(self.schedulers, epoch)
             # maybe_save_checkpoint returns early when save_best is set, so the
-            # end-of-epoch cursor has to be written here or resume restarts at 0.
-            self._save_training_state(epoch, local_step=0)
+            # end-of-epoch cursor is written here. val_metrics joins the same
+            # atomic promote instead of landing in the live epoch directory.
+            self._write_checkpoint(epoch, local_step=0, val_metrics=val_metrics)
         elif self.config.checkpoint_freq >= 1 and not (
             epoch == 0 or (epoch + 1) % int(self.config.checkpoint_freq) == 0
         ):
             return
+        else:
+            self.checkpointer.save_val_metrics(epoch, val_metrics)
 
         self.best_val_loss = val_metrics["loss_epoch"]
-        self.checkpointer.save_val_metrics(epoch, val_metrics)
         self.checkpointer.update_best_symlink(epoch)
         root_logger.info(
             f"Updated checkpoint_best -> {epoch} (loss_epoch={self.best_val_loss:.6f})"
