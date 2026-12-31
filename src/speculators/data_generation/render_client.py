@@ -128,6 +128,18 @@ def render_conversation(
         raise RenderError(
             f"Render endpoint returned {resp.status_code} with an unparseable body: {e}"
         ) from e
-    if "token_ids" not in data:
-        raise RenderError(f"Render endpoint response missing 'token_ids': {data}")
-    return data["token_ids"]
+    if not isinstance(data, dict) or "token_ids" not in data:
+        raise RenderError(
+            f"Render endpoint returned {resp.status_code} with an unexpected body: "
+            f"{data!r}"
+        )
+    token_ids = data["token_ids"]
+    if not isinstance(token_ids, list) or not all(
+        isinstance(token_id, int) and not isinstance(token_id, bool)
+        for token_id in token_ids
+    ):
+        raise RenderError(
+            f"Render endpoint returned {resp.status_code} with invalid 'token_ids': "
+            f"{token_ids!r}"
+        )
+    return token_ids

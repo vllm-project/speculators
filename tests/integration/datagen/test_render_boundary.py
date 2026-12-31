@@ -232,6 +232,26 @@ def test_render_conversation_missing_token_ids_raises(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        123,
+        True,
+        None,
+        3.5,
+        {"token_ids": "1,2,3"},
+        {"token_ids": [1, "2"]},
+        {"token_ids": [True]},
+    ],
+)
+def test_render_conversation_invalid_success_body_raises(monkeypatch, payload):
+    monkeypatch.setattr(render_client, "_post", lambda *a, **k: _Resp(200, payload))
+    with pytest.raises(render_client.RenderError):
+        render_client.render_conversation(
+            "http://x", [], add_generation_prompt=False, max_retries=0
+        )
+
+
 def test_render_conversation_client_error_not_retried(monkeypatch):
     calls = []
 
@@ -374,7 +394,18 @@ def test_preprocess_aborts_when_render_route_disappears(monkeypatch, status):
     assert len(requests) == 3  # two valid renders, then one permanent route failure
 
 
-@pytest.mark.parametrize("failure", ["connection", "decoding", "bad_json", 429, 500])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "connection",
+        "decoding",
+        "bad_json",
+        "scalar_json",
+        "bad_token_ids",
+        429,
+        500,
+    ],
+)
 def test_preprocess_aborts_on_systemic_render_failure(monkeypatch, failure):
     def handle(request):
         body = json.loads(request.content)
@@ -385,6 +416,10 @@ def test_preprocess_aborts_on_systemic_render_failure(monkeypatch, failure):
                 raise httpx.DecodingError("bad content encoding", request=request)
             if failure == "bad_json":
                 return httpx.Response(200, text="not json")
+            if failure == "scalar_json":
+                return httpx.Response(200, json=123)
+            if failure == "bad_token_ids":
+                return httpx.Response(200, json={"token_ids": "1,2,3"})
             return httpx.Response(failure, text="render unavailable")
         ids = [1, 2] if body["add_generation_prompt"] else [1, 2, 3]
         return httpx.Response(200, json={"token_ids": ids})
@@ -397,6 +432,8 @@ def test_preprocess_aborts_on_systemic_render_failure(monkeypatch, failure):
         "connection": httpx.ConnectError,
         "decoding": httpx.DecodingError,
         "bad_json": render_client.RenderError,
+        "scalar_json": render_client.RenderError,
+        "bad_token_ids": render_client.RenderError,
         429: render_client.RenderError,
         500: render_client.RenderError,
     }[failure]
