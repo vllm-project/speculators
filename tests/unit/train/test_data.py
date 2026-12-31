@@ -662,3 +662,26 @@ def test_getitems_keeps_valid_samples_when_one_generation_fails(tmp_path):
     client = source.client
     assert isinstance(client, _QueuedAsyncOpenAI)
     assert client.requests == [[1, 2, 3], [1, 2, 3]]
+
+
+def test_arrow_dataset_group_indices_and_subset_preserve_storage_indices(tmp_path):
+    ds = Dataset.from_dict(
+        {
+            "input_ids": [[1, 2], [3, 4], [5, 6]],
+            "loss_mask": [[1, 1], [1, 0], [0, 1]],
+            "seq_len": [2, 2, 2],
+            "language": ["ja", "ko", "ja"],
+        }
+    )
+    ds.save_to_disk(str(tmp_path / "data"))
+    records = ArrowDataset(datapath=str(tmp_path / "data"), group_column="language")
+    records.data.set_format(type="torch")
+
+    groups = records.group_indices("language")
+    assert groups == {"ja": [0, 2], "ko": [1]}
+
+    ja = records.subset(groups["ja"])
+    assert ja.approx_lengths == [2, 2]
+    loaded = ja.__getitems__([0, 1])
+    assert [record.storage_index for record in loaded] == [0, 2]
+    assert [record.input_ids.tolist() for record in loaded] == [[1, 2], [5, 6]]

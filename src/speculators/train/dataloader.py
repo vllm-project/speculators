@@ -126,7 +126,8 @@ def create_train_val_loaders(
     max_train_batches: int | None = None,
     seed: int = 0,
     max_transfer_workers: int = 1,
-) -> tuple[DataLoader, DataLoader]:
+    val_group_column: str | None = None,
+) -> tuple[DataLoader, DataLoader | dict[str, DataLoader]]:
     """Create training and validation DataLoaders.
 
     Non-data SP ranks get lightweight loaders with no workers (they receive
@@ -135,7 +136,9 @@ def create_train_val_loaders(
 
     ``seed`` sets the training packing order and must be the same on every
     rank. Validation keeps a fixed order, so runs with different seeds are
-    validated on the same packed batches.
+    validated on the same packed batches. When ``val_group_column`` is set,
+    validation rows are partitioned by that column and one loader is returned
+    per group.
     """
     _limit_worker_threads()
 
@@ -151,6 +154,7 @@ def create_train_val_loaders(
         datapath=data_path,
         train_ratio=train_data_ratio,
         split="val",
+        group_column=val_group_column,
     )
 
     # ``on_missing=generate`` is retained as the backwards-compatible switch
@@ -185,15 +189,24 @@ def create_train_val_loaders(
         num_target_layers=num_target_layers,
         preprocess=preprocess,
     )
-    val_dataset = SpeculatorsDataset(
-        records=val_records,
-        max_len=total_seq_len,
-        hidden_states=hidden_states_source,
-        hidden_size=hidden_size,
-        hidden_states_dtype=hidden_states_dtype,
-        num_target_layers=num_target_layers,
-        preprocess=preprocess,
-    )
+
+    def make_val_loader(records: ArrowDataset) -> DataLoader:
+        dataset = SpeculatorsDataset(
+            records=records,
+            max_len=total_seq_len,
+            hidden_states=hidden_states_source,
+            hidden_size=hidden_size,
+            hidden_states_dtype=hidden_states_dtype,
+            num_target_layers=num_target_layers,
+            preprocess=preprocess,
+        )
+        return _setup_dataloader(
+            dataset,
+            total_seq_len,
+            num_workers=num_workers,
+            prefetch_factor=prefetch_factor,
+            pin_device=pin_device,
+        )
 
     # FileTransfer workers load hidden states to CPU only.
     pin_device = not isinstance(source_transfer, FileTransfer)
@@ -206,12 +219,14 @@ def create_train_val_loaders(
         seed=seed,
         pin_device=pin_device,
     )
-    val_loader = _setup_dataloader(
-        val_dataset,
-        total_seq_len,
-        num_workers=num_workers,
-        prefetch_factor=prefetch_factor,
-        pin_device=pin_device,
-    )
+    if val_group_column is None:
+        val_loader: DataLoader | dict[str, DataLoader] = make_val_loader(val_records)
+    else:
+        val_loader = {
+            group: make_val_loader(val_records.subset(indices))
+            for group, indices in sorted(
+                val_records.group_indices(val_group_column).items()
+            )
+        }
 
     return train_loader, val_loader

@@ -126,3 +126,47 @@ def test_val_epoch_empty_loader_returns_empty_metrics():
     trainer = _make_val_trainer(0, is_distributed=False)
     result = trainer.val_epoch(0)
     assert result == {}
+
+
+def _make_loader(batches):
+    loader = MagicMock()
+    loader.__iter__ = MagicMock(return_value=iter(batches))
+    loader.__len__ = MagicMock(return_value=len(batches))
+    loader.batch_sampler = MagicMock(spec=[])
+    return loader
+
+
+def test_val_epoch_reports_metrics_per_group_and_overall():
+    trainer = _make_val_trainer(0, is_distributed=False)
+
+    def fake_model(input_ids, **_kwargs):
+        group_value = int(input_ids[0, 0].item())
+        if group_value == 1:
+            metrics = {
+                "loss_sum": torch.tensor(2.0),
+                "loss_total": torch.tensor(1),
+            }
+        else:
+            metrics = {
+                "loss_sum": torch.tensor(6.0),
+                "loss_total": torch.tensor(2),
+            }
+        return None, torch.tensor(0.0), metrics
+
+    trainer.model = MagicMock(side_effect=fake_model)
+    ja_batch = {**_fake_batch(), "input_ids": torch.ones(1, 4, dtype=torch.long)}
+    ko_batch = {
+        **_fake_batch(),
+        "input_ids": torch.full((1, 4), 2, dtype=torch.long),
+    }
+    trainer.val_loader = {
+        "ja": _make_loader([ja_batch]),
+        "ko": _make_loader([ko_batch]),
+    }
+
+    result = trainer.val_epoch(0)
+
+    assert result is not None
+    assert result["ja/loss_epoch"] == pytest.approx(2.0)
+    assert result["ko/loss_epoch"] == pytest.approx(3.0)
+    assert result["loss_epoch"] == pytest.approx(8.0 / 3.0)

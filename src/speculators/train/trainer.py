@@ -3,7 +3,7 @@ import json
 import logging
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from itertools import islice
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -312,7 +312,7 @@ class Trainer:
         model: SpeculatorModel,
         config: TrainerConfig,
         train_loader: DataLoader,
-        val_loader: DataLoader | None = None,
+        val_loader: DataLoader | Mapping[str, DataLoader] | None = None,
     ):
         self.model = model
         self.config = config
@@ -889,23 +889,21 @@ class Trainer:
         if batch_index > 0 and batch_index % _VAL_SYNC_INTERVAL == 0:
             dist.barrier()
 
-    @torch.no_grad()
-    def val_epoch(self, epoch: int) -> dict[str, float] | None:
-        if self.val_loader is None:
-            return None
-        self.model.eval()
+    def _run_val_loader(
+        self, loader: DataLoader, epoch: int, group: str | None = None
+    ) -> tuple[dict[str, torch.Tensor], int]:
         # Leave the validation sampler on its initial epoch. Re-packing the val
         # split every epoch changes the per-batch averaging, so loss_epoch would
         # move for an unchanged model and checkpoint_best would compare epochs on
         # different batches.
-        val_loader = self.val_loader
+        desc = f"Epoch {epoch}" if group is None else f"Epoch {epoch} [{group}]"
         if self.rank == 0:
-            val_loader = tqdm(val_loader, desc=f"Epoch {epoch}")  # type: ignore[assignment]
+            loader = tqdm(loader, desc=desc)  # type: ignore[assignment]
 
         accumulated: dict[str, torch.Tensor] = {}
-        num_batches = len(val_loader)
+        num_batches = len(loader)
         recovery = BatchRecoveryCoordinator("validation")
-        for i, batch in enumerate(val_loader):
+        for i, batch in enumerate(loader):
             self._maybe_val_sync(i)
             recovery.consume(
                 batch,
@@ -926,18 +924,56 @@ class Trainer:
                 )
 
             _accumulate_metrics(accumulated, metrics)
+        return accumulated, num_batches
 
-        val_metrics: dict[str, float] = {}
-        if accumulated:
-            if self.is_distributed:
-                accumulated = _all_reduce_metrics(accumulated)
-            val_metrics = {k: v.item() for k, v in accumulated.items()}
+    def _normalize_val_metrics(
+        self,
+        accumulated: dict[str, torch.Tensor],
+        num_batches: int,
+        world_size: int,
+    ) -> dict[str, float]:
+        if not accumulated:
+            return {}
+        if self.is_distributed:
+            accumulated = _all_reduce_metrics(accumulated)
+        metrics = {k: v.item() for k, v in accumulated.items()}
+        return normalize_counted_metrics(metrics, world_size, num_batches=num_batches)
 
+    @torch.no_grad()
+    def val_epoch(self, epoch: int) -> dict[str, float] | None:
+        if self.val_loader is None:
+            return None
+        self.model.eval()
         world_size = dist.get_world_size() if self.is_distributed else 1
-        val_metrics = normalize_counted_metrics(
-            val_metrics, world_size, num_batches=num_batches
-        )
-        val_metrics = {f"{k}_epoch": v for k, v in val_metrics.items()}
+
+        if isinstance(self.val_loader, Mapping):
+            val_metrics: dict[str, float] = {}
+            total_accumulated: dict[str, torch.Tensor] = {}
+            total_batches = 0
+            for group, loader in self.val_loader.items():
+                accumulated, num_batches = self._run_val_loader(
+                    loader, epoch, group=group
+                )
+                if num_batches == 0:
+                    continue
+                group_metrics = self._normalize_val_metrics(
+                    accumulated, num_batches, world_size
+                )
+                val_metrics.update(
+                    {f"{group}/{k}_epoch": v for k, v in group_metrics.items()}
+                )
+                _accumulate_metrics(total_accumulated, accumulated)
+                total_batches += num_batches
+            overall = self._normalize_val_metrics(
+                total_accumulated, total_batches, world_size
+            )
+            val_metrics.update({f"{k}_epoch": v for k, v in overall.items()})
+        else:
+            accumulated, num_batches = self._run_val_loader(self.val_loader, epoch)
+            normalized = self._normalize_val_metrics(
+                accumulated, num_batches, world_size
+            )
+            val_metrics = {f"{k}_epoch": v for k, v in normalized.items()}
 
         metric_logger.info(
             {"val": val_metrics, "epoch": epoch}, extra={"step": self.global_step}

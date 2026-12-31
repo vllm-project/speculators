@@ -852,6 +852,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         preprocess=preprocess,
         train_data_ratio=args.train_data_ratio,
         seed=args.seed,
+        val_group_column=args.val_group_column,
     )
 
     # Get trainer kwargs from model class

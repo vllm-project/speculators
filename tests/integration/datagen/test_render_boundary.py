@@ -539,3 +539,38 @@ def test_mixed_text_and_multimodal_sources_build_client_items(monkeypatch):
     text_item, mm_item = (build_client_item(record) for record in records)
     assert "messages" not in text_item
     assert mm_item["messages"] == records[1].messages
+
+
+def test_group_column_survives_conversation_fanout(monkeypatch):
+    conversations = [
+        [{"role": "user", "content": "ja"}, {"role": "assistant", "content": "a"}],
+        [{"role": "user", "content": "ko"}, {"role": "assistant", "content": "b"}],
+    ]
+    monkeypatch.setattr(
+        preprocessing,
+        "_render_conversation_rows",
+        lambda conv, *a, **k: [
+            {"input_ids": [1, 2, 3], "loss_mask": [0, 0, 1], "conv": conv},
+            {"input_ids": [1, 2, 3, 4], "loss_mask": [0, 0, 0, 1], "conv": conv},
+        ],
+    )
+    dataset = build_speculator_training_dataset(
+        HFDataset.from_dict({"conversations": conversations, "language": ["ja", "ko"]}),
+        processor=cast("PreTrainedTokenizerBase", object()),
+        num_proc=1,
+        render_endpoint="http://render.test",
+        group_column="language",
+    )
+    assert list(dataset["language"]) == ["ja", "ja", "ko", "ko"]
+    assert len(dataset) == 4
+
+
+def test_group_column_missing_raises():
+    data = {"input_ids": [[1, 2]], "loss_mask": [[0, 1]]}
+    with pytest.raises(ValueError, match="group_column"):
+        build_speculator_training_dataset(
+            HFDataset.from_dict(data),
+            NO_PROCESSOR,
+            num_proc=1,
+            group_column="language",
+        )

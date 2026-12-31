@@ -177,6 +177,16 @@ def prepare_data(
             ),
         ),
     ] = True,
+    group_column: Annotated[
+        str | None,
+        typer.Option(
+            "--group-column",
+            help=(
+                "Preserve this input column on every preprocessed row so "
+                "validation metrics can be grouped by it (e.g. language)."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Preprocess a dataset for speculator training.
 
@@ -236,6 +246,7 @@ def prepare_data(
         allow_empty_output=allow_empty_output,
         trust_remote_code=trust_remote_code,
         skip_token_freq=skip_token_freq,
+        group_column=group_column,
     )
 
     log.info("Done preparing data")
