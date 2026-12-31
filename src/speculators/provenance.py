@@ -88,7 +88,7 @@ def git_sha(repo_root: Path | None) -> str:
 
 
 def git_diff(repo_root: Path | None, *, timeout: int = 30) -> str | None:
-    """Return ``git diff HEAD`` for *repo_root*.
+    """Return ``git diff HEAD`` for *repo_root* with trailing whitespace intact.
 
     ``""`` is a clean tree, or no repo when *repo_root* is ``None``.
     ``None`` means git failed; callers must not treat that as clean.
@@ -106,7 +106,7 @@ def git_diff(repo_root: Path | None, *, timeout: int = 30) -> str | None:
         )
         if result.returncode != 0:
             return None
-        return result.stdout.strip()
+        return result.stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
 
