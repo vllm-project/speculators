@@ -7,6 +7,7 @@ from torch.nn.attention.flex_attention import create_block_mask, create_mask
 from transformers import PretrainedConfig
 
 from speculators.losses import LossConfig, resolve_loss_config
+from speculators.losses.real import RealLossFn, align_block_targets_for_real
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
 from speculators.models.components import BackboneInputs, BackboneOutput, BlockLayout
@@ -323,7 +324,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         # config is resolved as "fused" and forward takes the hidden-state path.
         fused_linear = implementation == "fused_linear"
         loss_config = resolve_loss_config(
-            kwargs["loss_fn"], "fused" if fused_linear else implementation
+            kwargs["loss_fn"],
+            "fused" if fused_linear else implementation,
+            real_rb=kwargs.get("real_rb", True),
         )
         gamma = kwargs.get("dflash_decay_gamma", 4.0)
         max_anchors = kwargs.get("max_anchors", 512)
@@ -548,6 +551,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         loss_kwargs=None,
         **backbone_kwargs,
     ):
+        has_real = loss_config is not None and "real" in loss_config
+        if has_real and self.use_draft_vocab:
+            raise ValueError(
+                "Loss 'real' requires the full verifier vocabulary; reduced draft "
+                "vocabularies are not supported."
+            )
         inputs, layout = self.prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
         )
@@ -576,6 +585,11 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             document_ids,
             **(correction_kwargs or {}),
         )
+        real_metrics: dict[str, torch.Tensor] | None = None
+        if has_real and loss_config is not None:
+            layout, loss_config, real_metrics = self._bind_real_loss(
+                layout, loss_config, input_ids, loss_mask, document_ids
+            )
         loss, metrics = self.compute_loss_and_metrics(
             logits,
             targets,
@@ -589,6 +603,8 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             dpace_alpha=dpace_alpha,
             **(loss_kwargs or {}),
         )
+        if real_metrics:
+            metrics.update(real_metrics)
         return None, loss, metrics
 
     def _backbone_kwargs(
@@ -596,6 +612,52 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     ) -> dict:
         """Supply any extra backbone inputs that depend on the sampled blocks."""
         return {}
+
+    def _bind_real_loss(
+        self,
+        layout: BlockLayout,
+        loss_config: LossConfig,
+        input_ids: torch.Tensor,
+        loss_mask: torch.Tensor,
+        document_ids: torch.Tensor,
+    ) -> tuple[BlockLayout, LossConfig, dict[str, torch.Tensor]]:
+        """Align target tokens/masks for REAL and bind them onto ``loss_config``."""
+        real_fn, real_weight = loss_config["real"]
+        if not isinstance(real_fn, RealLossFn):
+            raise TypeError("Expected 'real' loss entry from resolve_loss_config.")
+        truncated_mask, real_token_ids = align_block_targets_for_real(
+            layout.anchor_positions,
+            layout.block_positions,
+            layout.loss_mask,
+            input_ids,
+            loss_mask,
+            document_ids,
+            block_size=self.block_size,
+            sample_from_anchor=self.config.sample_from_anchor,
+        )
+        # Construct directly rather than via NamedTuple._replace, which can
+        # produce a malformed tuple across a TorchDynamo resume boundary.
+        layout = BlockLayout(
+            layout.anchor_positions,
+            layout.block_positions,
+            truncated_mask,
+            layout.block_size,
+            layout.sample_from_anchor,
+        )
+        real_metrics: dict[str, torch.Tensor] = {}
+        bound_config: LossConfig = {
+            **loss_config,
+            "real": (
+                real_fn.bind(
+                    real_token_ids,
+                    block_size=self.block_size,
+                    sample_from_anchor=self.config.sample_from_anchor,
+                    metrics_out=real_metrics,
+                ),
+                real_weight,
+            ),
+        }
+        return layout, bound_config, real_metrics
 
     def apply_training_correction(self, _output: BackboneOutput, /, *_args, **_kwargs):
         """Prepare algorithm-specific outputs for the training loss."""

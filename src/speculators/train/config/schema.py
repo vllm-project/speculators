@@ -336,9 +336,17 @@ class LossArgs(_Group):
     loss_fn: str | None = Field(
         default=None,
         description="Loss function specification. A name (kl_div, rkl, jsd, ce, tv, "
-        'nla, lk_hybrid) or a JSON dict for a weighted combination, e.g. \'{"ce": 0.1, '
-        '"tv": 0.9}\'. (default: "ce" for dflash, \'{"ce": 0.1, "tv": 0.9}\' for '
+        "nla, lk_hybrid, real) or a JSON dict for a weighted combination, e.g. "
+        '\'{"ce": 0.1, "tv": 0.9}\' or \'{"ce": 0.1, "real": 0.9}\'. '
+        '(default: "ce" for dflash/lilicorr, \'{"ce": 0.1, "tv": 0.9}\' for '
         'xpress, "kl_div" otherwise).',
+    )
+    real_rb: bool = Field(
+        default=True,
+        description="Enable Rao-Blackwellization in the REAL loss (default: True). "
+        "Pass --no-real-rb to use the sampled-path estimator without "
+        "Rao-Blackwellization; with the fused kernel, this releases target "
+        "logits after forward to save memory at higher gradient variance.",
     )
     ttt_steps: int = Field(
         default=3,
@@ -729,6 +737,23 @@ _DEFAULT_LOSS_FN: dict[str, str] = {
     "xpress": '{"ce": 0.1, "tv": 0.9}',
 }
 
+_REAL_SUPPORTED_TYPES: frozenset[str] = frozenset(
+    {"dflash", "dspark", "dflash2", "xpress", "lilicorr"}
+)
+
+
+def _has_real_loss(loss_fn: str | None) -> bool:
+    return loss_fn is not None and "real" in resolve_loss_config(loss_fn)
+
+
+def _supports_dpace(loss_fn: str | None) -> bool:
+    """D-PACE weights per-token CE loss (``ce`` alone or ``ce`` + ``real``)."""
+    if loss_fn is None:
+        return False
+    terms = set(resolve_loss_config(loss_fn))
+    return "ce" in terms and terms <= {"ce", "real"}
+
+
 # Default block size of torch flex attention block masks. Kept here rather than
 # imported, so this module does not import torch.
 FLEX_ATTENTION_BLOCK_SIZE = 128
@@ -897,12 +922,18 @@ class TrainConfig(BaseSettings):
             self.optimizer.muon_lr = self.optimizer.lr
         if self.draft.num_layers is None:
             self.draft.num_layers = 5 if is_dflash_family else 1
-        if self.dflash.per_position_loss_weight is None:
-            self.dflash.per_position_loss_weight = (
-                "dpace" if is_dflash else "fixed-exp-decay"
-            )
         if self.loss.loss_fn is None:
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
+        if self.dflash.per_position_loss_weight is None:
+            self.dflash.per_position_loss_weight = (
+                "dpace"
+                if is_dflash
+                and (
+                    not _has_real_loss(self.loss.loss_fn)
+                    or _supports_dpace(self.loss.loss_fn)
+                )
+                else "fixed-exp-decay"
+            )
         if self.dflash.block_size is None:
             self.dflash.block_size = 8
         return self
@@ -934,21 +965,42 @@ class TrainConfig(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_dpace(self) -> "TrainConfig":
-        """Validate D-PACE support, CE loss, and the smoothing constant."""
+        """Validate D-PACE support, CE loss (alone or paired with REAL), and the
+        smoothing constant."""
         if self.dflash.per_position_loss_weight == "dpace":
             if self.speculator_type == "dspine":
                 raise ValueError(
                     "DSpine does not support --per-position-loss-weight=dpace; "
                     "use fixed-exp-decay."
                 )
-            if self.loss.loss_fn != "ce":
+            if not _supports_dpace(self.loss.loss_fn):
                 raise ValueError(
-                    "--per-position-loss-weight=dpace requires --loss-fn=ce"
+                    "--per-position-loss-weight=dpace requires --loss-fn=ce "
+                    "(or a ce + real combination)"
                 )
             if not 0.0 < self.dflash.dpace_alpha <= 1.0:
                 raise ValueError(
                     f"--dpace-alpha must be in (0, 1], got {self.dflash.dpace_alpha}"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_real_loss(self) -> "TrainConfig":
+        """REAL is block-structured and only supported by DFlash-family models on
+        the ``fused`` or ``eager`` loss implementations."""
+        if not _has_real_loss(self.loss.loss_fn):
+            return self
+        if self.speculator_type not in _REAL_SUPPORTED_TYPES:
+            raise ValueError(
+                "--loss-fn 'real' is only supported for DFlash-family models "
+                f"({', '.join(sorted(_REAL_SUPPORTED_TYPES))}); "
+                f"got --speculator-type={self.speculator_type}."
+            )
+        if self.loss.loss_implementation == "fused_linear":
+            raise ValueError(
+                "--loss-fn 'real' does not support "
+                "--loss-implementation=fused_linear; use 'fused' or 'eager'."
+            )
         return self
 
     @model_validator(mode="after")

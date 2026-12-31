@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from speculators.losses import eager
+from speculators.losses.real import RealLossFn, real_loss
 
 _LOSS_REDUCTION_EPS = 1e-5
 
@@ -165,12 +166,15 @@ _FUSED_LOSS_FN_MAP: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tenso
     "tv": tv_loss,
     "nla": neg_log_acceptance_loss,
     "lk_hybrid": lk_hybrid_loss,
+    "real": real_loss,
 }
 
 
 def _fused_name(fn: Callable) -> str | None:
-    """Name of ``fn`` if it is a registered fused loss (by identity: custom
-    losses may be unhashable callables)."""
+    """Name of ``fn`` if it is a registered elementwise fused loss (by identity:
+    custom losses may be unhashable callables)."""
+    if isinstance(fn, RealLossFn):
+        return None
     return next((n for n, f in _FUSED_LOSS_FN_MAP.items() if f is fn), None)
 
 
@@ -182,13 +186,25 @@ _EAGER_LOSS_FN_MAP: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tenso
     "tv": eager.tv_loss,
     "nla": eager.neg_log_acceptance_loss,
     "lk_hybrid": eager.lk_hybrid_loss,
+    "real": RealLossFn(use_rb=True, implementation="eager"),
 }
 
 
 _LOSS_FN_MAPS = {"fused": _FUSED_LOSS_FN_MAP, "eager": _EAGER_LOSS_FN_MAP}
 
 
-def resolve_loss_config(spec: str, implementation: str = "fused") -> LossConfig:
+def _loss_fn_for_name(
+    name: str, implementation: str, real_rb: bool
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    fn = _LOSS_FN_MAPS[implementation][name]
+    if isinstance(fn, RealLossFn) and not real_rb:
+        return RealLossFn(use_rb=False, implementation=implementation)
+    return fn
+
+
+def resolve_loss_config(
+    spec: str, implementation: str = "fused", *, real_rb: bool = True
+) -> LossConfig:
     """Parse a loss spec into ``{name: (loss_fn, weight)}``.
 
     Accepts either a plain loss name (``"kl_div"``) or a JSON dict mapping
@@ -210,7 +226,7 @@ def resolve_loss_config(spec: str, implementation: str = "fused") -> LossConfig:
         ) from None
 
     if spec in loss_fn_map:
-        return {spec: (loss_fn_map[spec], 1.0)}
+        return {spec: (_loss_fn_for_name(spec, implementation, real_rb), 1.0)}
 
     try:
         parsed = json.loads(spec)
@@ -239,7 +255,7 @@ def resolve_loss_config(spec: str, implementation: str = "fused") -> LossConfig:
                 f"Loss weight for '{name}' must be a number, "
                 f"got {type(weight).__name__}"
             )
-        config[name] = (loss_fn_map[name], float(weight))
+        config[name] = (_loss_fn_for_name(name, implementation, real_rb), float(weight))
 
     return config
 
@@ -302,6 +318,28 @@ def _eager_metrics(
     return metrics, pred_ids, target_ids
 
 
+def _extract_real(
+    loss_config: LossConfig,
+) -> tuple[LossConfig, RealLossFn | None, float]:
+    """Separate and validate an optional ``"real"`` entry from ``loss_config``.
+
+    REAL is block-structured and weights slots by prefix survival probabilities
+    rather than ``decay_fn`` (e.g. D-PACE or fixed exponential decay), so it is
+    reduced outside ``_weighted_sum`` while sharing the fused primitive pass.
+    """
+    entry = loss_config.get("real")
+    if entry is None:
+        return loss_config, None, 0.0
+    real_fn, real_weight = entry
+    if not isinstance(real_fn, RealLossFn) or real_fn.token_ids is None:
+        raise ValueError(
+            "Loss 'real' is block-structured and only supported by DFlash-family "
+            "models (dflash, dspark, dflash2, xpress, lilicorr)."
+        )
+    std_config = {k: v for k, v in loss_config.items() if k != "real"}
+    return std_config, real_fn, real_weight
+
+
 def compound_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
@@ -335,23 +373,70 @@ def compound_loss(
     """
     if chunk_rows < 1:
         raise ValueError(f"chunk_rows must be positive, got {chunk_rows}")
-    fused_names = [_fused_name(fn) for fn, _ in loss_config.values()]
-    if fused_names and all(name is not None for name in fused_names):
+    std_config, real_fn, real_weight = _extract_real(loss_config)
+    fused_names = [
+        name for fn, _ in std_config.values() if (name := _fused_name(fn)) is not None
+    ]
+    all_std_fused = len(fused_names) == len(std_config)
+    use_fused = (
+        all_std_fused and real_fn.implementation == "fused"
+        if real_fn is not None
+        else bool(fused_names) and all_std_fused
+    )
+
+    tv_for_real: torch.Tensor | None = None
+    log_ratio_for_real: torch.Tensor | None = None
+    if use_fused:
+        real_terms = (
+            [
+                *(("tv",) if real_fn.use_rb else ()),
+                *(("log_ratio",) if real_fn.needs_log_ratio else ()),
+            ]
+            if real_fn is not None
+            else []
+        )
+        compound_names = list(dict.fromkeys([*fused_names, *real_terms]))
+        token_ids = (
+            real_fn.token_ids
+            if real_fn is not None and real_fn.needs_log_ratio
+            else None
+        )
         fused = _fused_kernel("fused_compound")(
-            logits, targets, fused_names, metric_terms
+            logits, targets, compound_names, metric_terms, token_ids=token_ids
         )
         elementwise = [fused.losses[name] for name in fused_names]
-        pred_ids, target_ids = fused.pred_ids, fused.target_ids
-        metrics = fused.metrics
+        pred_ids, target_ids, metrics = fused.pred_ids, fused.target_ids, fused.metrics
+        tv_for_real = fused.losses["tv"] if "tv" in real_terms else None
+        log_ratio_for_real = (
+            fused.losses["log_ratio"] if "log_ratio" in real_terms else None
+        )
     else:
-        elementwise = [fn(logits, targets) for fn, _ in loss_config.values()]
+        elementwise = [fn(logits, targets) for fn, _ in std_config.values()]
+        if real_fn is not None and real_fn.use_rb and "tv" in std_config:
+            tv_for_real = elementwise[list(std_config).index("tv")]
         metrics, pred_ids, target_ids = _eager_metrics(
             logits, targets, metric_terms, with_ids, chunk_rows
         )
-    token_count = loss_mask.count_nonzero()
-    loss_sum, term_loss_sums = _weighted_sum(
-        loss_config, elementwise, loss_mask, pos_idx, decay_fn
+
+    real_out = (
+        real_fn.compute(
+            logits, targets, loss_mask, tv=tv_for_real, log_ratio=log_ratio_for_real
+        )
+        if real_fn is not None
+        else None
     )
+    effective_mask = (
+        real_out.valid_mask.to(loss_mask.dtype) if real_out is not None else loss_mask
+    )
+    token_count = effective_mask.count_nonzero()
+    multi = len(loss_config) > 1
+    loss_sum, term_loss_sums = _weighted_sum(
+        std_config, elementwise, effective_mask, pos_idx, decay_fn, multi=multi
+    )
+    if real_out is not None:
+        if multi:
+            term_loss_sums["real_loss"] = real_out.loss.detach()
+        loss_sum = loss_sum + real_weight * real_out.loss
     return CompoundLossOutput(
         loss_sum,
         pred_ids,
@@ -384,6 +469,11 @@ def compound_loss_from_hidden(
     post-norm verifier hidden states and the target logits are recomputed
     per chunk too. ``grad_mode`` is passed to ``fused_linear_compound``.
     """
+    if "real" in loss_config:
+        raise ValueError(
+            "Loss 'real' does not support loss_implementation='fused_linear'; "
+            "use 'fused' or 'eager'."
+        )
     names: list[str] = []
     for fn, _ in loss_config.values():
         name = _fused_name(fn)
@@ -422,16 +512,18 @@ def compound_loss_from_hidden(
     )
 
 
-def _weighted_sum(loss_config, elementwise, loss_mask, pos_idx, decay_fn):
+def _weighted_sum(
+    loss_config, elementwise, loss_mask, pos_idx, decay_fn, *, multi: bool | None = None
+):
     """Combine weighted term sums."""
     loss_sum = torch.zeros((), device=loss_mask.device, dtype=torch.float32)
     term_loss_sums: dict[str, torch.Tensor] = {}
-    multi = len(loss_config) > 1
+    record_terms = len(loss_config) > 1 if multi is None else multi
     for (name, (_, weight)), term_elementwise in zip(
         loss_config.items(), elementwise, strict=True
     ):
         term_sum = _sum_elementwise_loss(term_elementwise, loss_mask, pos_idx, decay_fn)
-        if multi:
+        if record_terms:
             term_loss_sums[f"{name}_loss"] = term_sum.detach()
         loss_sum = loss_sum + weight * term_sum
     return loss_sum, term_loss_sums
