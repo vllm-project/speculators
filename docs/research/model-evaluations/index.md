@@ -16,6 +16,7 @@ If the conclusion is about the **evaluation** — whether a benchmark is worth u
 
 ## What we have learned
 
+- [Qwen3-8B with a fixed BF16 DFlash drafter](Qwen/Qwen3-8B/dflash-quantized-verifiers-why1te.md) — Across 12 matched GovReport settings with greedy decoding on an RTX 5090, FP8 changed draft acceptance by less than one percentage point in either direction relative to BF16, while NVFP4 reduced it by 0.24–1.57 points. Both quantized verifiers delivered higher DFlash throughput than BF16, but the speedup over each verifier’s own autoregressive baseline was smaller in 23 of 24 comparisons. For single requests with 6K or 8K inputs, enabling DFlash reduced NVFP4 throughput by 3.5%–18.1%.
 - [Mistral-Large-4-1T-A52B-NVFP4 with its bundled DSpark drafter](Mistral/Mistral-Large-4-1T-A52B-NVFP4/dspark-mistral-large-4-nvfp4-acceptance-meganeflynn.md) — at depth 3 on 4 × B300, acceptance length ran 2.62–3.29 across nine benchmark subsets at temperature 1.0 / top-p 0.95, best on math_reasoning and worst on qa. Greedy decoding, measured on two subsets, came out about 0.17 higher. Throughput was 1.9–2.4× target-only across 1–32 streams. The drafter's trained depth is exactly 3 — requesting 8 speculative tokens stops the server starting.
 
 ## Page layout
