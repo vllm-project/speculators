@@ -33,8 +33,11 @@ logger = logging.getLogger(__name__)
 __all__ = ["MTPDraftModel", "compute_step_weights"]
 
 _QWEN3_5_MODEL_TYPES = {"qwen3_5_text", "qwen3_5_moe_text"}
-_QWEN3_5_MROPE_POSITION_ID_RANK = 3
-_QWEN3_5_MROPE_SECTIONS = 3
+_QWEN4_MODEL_TYPES = {"qwen4_moe_text"}
+_MROPE_MODEL_TYPES = _QWEN3_5_MODEL_TYPES | _QWEN4_MODEL_TYPES
+_MROPE_POSITION_ID_RANK = 3
+_MROPE_SECTIONS = 3
+_DEFAULT_QSA_INDEXER_LOSS_COEF = 1.0
 
 
 # Supervised positions per LM-head + CE chunk (bounds the fp32 logits buffer to
@@ -92,32 +95,32 @@ def _prepare_mtp_position_ids(
     """Prepare mask/layer and rotary position IDs for an MTP step.
 
     Released transformers versions expand Qwen3.5's 2-D position IDs inside
-    the rotary embedding. Newer versions expect the caller to provide the
-    three MRoPE sections explicitly. Keep the 2-D text positions for mask
-    construction and the decoder layer, while providing the 3-D form to the
-    rotary embedding when needed.
+    the rotary embedding. Newer versions (and Qwen4) expect the caller to
+    provide the three MRoPE sections explicitly. Keep the 2-D text positions
+    for mask construction and the decoder layer, while providing the 3-D form
+    to the rotary embedding when needed.
 
     Returns:
         A pair of ``(text_position_ids, rotary_position_ids)``.
     """
-    if position_ids.ndim == _QWEN3_5_MROPE_POSITION_ID_RANK:
-        if model_type not in _QWEN3_5_MODEL_TYPES:
+    if position_ids.ndim == _MROPE_POSITION_ID_RANK:
+        if model_type not in _MROPE_MODEL_TYPES:
             raise ValueError(
-                "3-D position_ids are only supported for Qwen3.5 MTP models; "
+                "3-D position_ids are only supported for Qwen3.5/Qwen4 MTP models; "
                 f"got model type {model_type!r}."
             )
-        if position_ids.shape[0] != _QWEN3_5_MROPE_SECTIONS:
+        if position_ids.shape[0] != _MROPE_SECTIONS:
             raise ValueError(
-                "Qwen3.5 MTP position_ids must have shape [3, batch, seq_len]; "
-                f"got {tuple(position_ids.shape)}."
+                "Qwen3.5/Qwen4 MTP position_ids must have shape "
+                f"[3, batch, seq_len]; got {tuple(position_ids.shape)}."
             )
         rotary_position_ids = position_ids[:, :, :valid_len]
         return rotary_position_ids[0], rotary_position_ids
 
     step_position_ids = position_ids[:, :valid_len]
-    if model_type in _QWEN3_5_MODEL_TYPES:
+    if model_type in _MROPE_MODEL_TYPES:
         rotary_position_ids = step_position_ids.unsqueeze(0).expand(
-            _QWEN3_5_MROPE_SECTIONS, -1, -1
+            _MROPE_SECTIONS, -1, -1
         )
     else:
         rotary_position_ids = step_position_ids
@@ -175,13 +178,22 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
     d2t: torch.Tensor | None
 
     def __init__(self, config: MTPSpeculatorConfig) -> None:
+        tc = config.transformer_layer_config
+        self._multi_stream = tc.model_type in _QWEN4_MODEL_TYPES
         # Same attention backends as Eagle3: flex by default, sdpa / eager (dense
-        # masks) for hardware without flex attention.
-        if config.transformer_layer_config._attn_implementation is None:  # noqa: SLF001
-            config.transformer_layer_config._attn_implementation = (  # noqa: SLF001
-                "simple_flex_attention"
-            )
-        self._attn_impl = config.transformer_layer_config._attn_implementation  # noqa: SLF001
+        # masks) for hardware without flex attention. Qwen4 QSA uses sparse masks
+        # built from top-k selections, which require sdpa or eager.
+        if self._multi_stream:
+            if tc._attn_implementation in (None, "simple_flex_attention"):  # noqa: SLF001
+                if tc._attn_implementation == "simple_flex_attention":  # noqa: SLF001
+                    logger.info(
+                        "Qwen4 MTP QSA does not support simple_flex_attention; "
+                        "using 'sdpa' instead."
+                    )
+                tc._attn_implementation = "sdpa"  # noqa: SLF001
+        elif tc._attn_implementation is None:  # noqa: SLF001
+            tc._attn_implementation = "simple_flex_attention"  # noqa: SLF001
+        self._attn_impl = tc._attn_implementation  # noqa: SLF001
         self._create_mask_fn = (
             create_block_mask
             if self._attn_impl == "simple_flex_attention"
@@ -196,7 +208,6 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
                 "Vocab reduction is not supported for MTP speculators"
             )
 
-        tc = config.transformer_layer_config
         self._model_definitions = mtp_model_classes[resolve_model_type(tc.model_type)]
         self.mtp_layers = nn.ModuleList(
             [self._model_definitions.first_layer_class(tc, layer_idx=0)]
@@ -206,9 +217,14 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         )
         # vLLM feeds the MTP head the verifier's output hidden states (after its
         # final norm); training data holds the pre-norm last-layer hidden states.
-        self.verifier_norm = resolve_verifier_norm_class(config)(
-            tc.hidden_size,
-            eps=tc.rms_norm_eps,  # type: ignore[arg-type]
+        # Qwen4 consumes pre-mixer multi-stream states directly without a final norm.
+        self.verifier_norm = (
+            nn.Identity()
+            if self._multi_stream
+            else resolve_verifier_norm_class(config)(
+                tc.hidden_size,
+                eps=tc.rms_norm_eps,  # type: ignore[arg-type]
+            )
         )
         self.verifier_norm.requires_grad_(False)
         # The layer only reads the prefix KV (see _TTTCache), so it may keep the
@@ -285,6 +301,165 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             return extend_mask_for_draft_tokens(mask)
         return extend_dense_mask_for_draft_tokens(mask, seq_len)
 
+    def _pad_for_flex(
+        self,
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        doc: torch.Tensor,
+        supervised: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        int,
+    ]:
+        """Pad to whole flex blocks; padded rows are document -1 (masked)."""
+        seq_len = input_ids.shape[1]
+        pad = (
+            -seq_len % _FLEX_BLOCK_SIZE
+            if self._attn_impl == "simple_flex_attention"
+            else 0
+        )
+        total_len = seq_len + pad
+        if pad:
+            input_ids = nn.functional.pad(input_ids, (0, pad))
+            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad))
+            position_ids = nn.functional.pad(position_ids, (0, pad))
+            doc = nn.functional.pad(doc, (0, pad), value=-1)
+            supervised = nn.functional.pad(supervised, (0, pad), value=False)
+        return input_ids, hidden_states, position_ids, doc, supervised, total_len
+
+    def _build_step_attention(
+        self,
+        doc: torch.Tensor,
+        total_len: int,
+        indexer_loss_coef: float | None,
+    ) -> tuple[float, torch.Tensor | None, Any]:
+        """Build per-forward attention state for QSA or dense/flex MTP."""
+        if self._multi_stream:
+            from speculators.models.mtp.qwen4 import (  # noqa: PLC0415
+                build_qsa_compression_mask,
+            )
+
+            eff_indexer_coef = (
+                _DEFAULT_QSA_INDEXER_LOSS_COEF
+                if indexer_loss_coef is None
+                else indexer_loss_coef
+            )
+            comp_mask = build_qsa_compression_mask(
+                doc, self.config.transformer_layer_config.indexer_compress_ratio
+            )
+            return eff_indexer_coef, comp_mask, None
+
+        attn_mask = self._create_mask_fn(
+            create_combined_mask_mod(doc, total_len),
+            B=None,
+            H=None,
+            Q_LEN=total_len,
+            KV_LEN=total_len,
+            device=doc.device,
+        )
+        return 0.0, None, attn_mask
+
+    def _run_step_layer(
+        self,
+        current_hidden: torch.Tensor,
+        token_embeds: torch.Tensor,
+        pos_embeds: Any,
+        text_pos: torch.Tensor,
+        step: int,
+        total_len: int,
+        doc: torch.Tensor,
+        comp_mask: torch.Tensor | None,
+        kv_k: list[torch.Tensor],
+        kv_v: list[torch.Tensor],
+        topk_indices: torch.Tensor | None,
+        attn_mask: Any,
+        eff_indexer_coef: float,
+        step_mask: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        list[torch.Tensor],
+        list[torch.Tensor],
+        torch.Tensor | None,
+        torch.Tensor | None,
+        Any,
+    ]:
+        """Run one MTP step and return updated hidden, KV, mask, and indexer loss."""
+        layer = self.mtp_layers[0]
+        if self._multi_stream:
+            is_first_step = topk_indices is None
+            (
+                mtp_output,
+                next_hidden,
+                new_k,
+                new_v,
+                new_topk_indices,
+                step_indexer_loss,
+            ) = layer(
+                current_hidden,
+                token_embeds,
+                pos_embeds,
+                doc=doc,
+                comp_mask=comp_mask,
+                prefix_k=tuple(kv_k),
+                prefix_v=tuple(kv_v),
+                prefix_topk_indices=topk_indices,
+                compute_indexer_loss=is_first_step and eff_indexer_coef > 0.0,
+                indexer_query_mask=step_mask,
+            )
+            next_topk = new_topk_indices if is_first_step else topk_indices
+            return (
+                mtp_output,
+                next_hidden,
+                [*kv_k, new_k],
+                [*kv_v, new_v],
+                next_topk,
+                step_indexer_loss if is_first_step else None,
+                attn_mask,
+            )
+
+        cache = _TTTCache(kv_k, kv_v)
+        mtp_output = layer(
+            hidden_states=current_hidden,
+            token_embeddings=token_embeds,
+            attention_mask=attn_mask,
+            position_ids=text_pos + step,
+            position_embeddings=pos_embeds,
+            past_key_values=cache,
+        )
+        return (
+            mtp_output,
+            mtp_output,
+            [*kv_k, cache.new_k],
+            [*kv_v, cache.new_v],
+            topk_indices,
+            None,
+            self._extend_attn_mask(attn_mask, total_len),
+        )
+
+    @staticmethod
+    def _fill_skipped_step_metrics(
+        metrics: dict[str, float | torch.Tensor],
+        effective_steps: int,
+        num_steps: int,
+        zero_loss: torch.Tensor,
+        device: torch.device,
+    ) -> None:
+        if effective_steps >= num_steps:
+            return
+        zero_count = torch.zeros((), device=device, dtype=torch.int64)
+        for step in range(effective_steps, num_steps):
+            metrics[f"loss_step_{step}"] = zero_loss
+            metrics[f"accept_pos_{step + 1}_sum"] = zero_count
+            metrics[f"accept_pos_{step + 1}_total"] = zero_count
+            metrics[f"step_{step + 1}_acc_sum"] = zero_count
+            metrics[f"step_{step + 1}_acc_total"] = zero_count
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -293,12 +468,14 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         loss_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         step_weights: list[float] | None = None,
+        indexer_loss_coef: float | None = None,
         **kwargs: Any,  # noqa: ARG002
     ) -> tuple:
         """Multi-step MTP training forward, matching vLLM's MTP proposer.
 
         - The head sees the verifier's output hidden states, i.e. after its final
-          norm (the training data holds the pre-norm last-layer states).
+          norm, except Qwen4, which consumes flattened pre-mixer streams directly
+          with native QSA sparse attention.
         - Draft step k at anchor t runs at position t + k and attends to the step-0
           KV (computed from verifier hidden states) at positions <= t in the same
           document, plus only anchor t's own KV from earlier draft steps -- the
@@ -310,13 +487,16 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         and the target is in the anchor's document.
 
         :param input_ids: Token IDs [1, seq_len], packed documents.
-        :param hidden_states: Verifier last-layer hidden states [1, seq_len, hidden].
+        :param hidden_states: Verifier last-layer hidden states [1, seq_len, hidden]
+            (or [1, seq_len, hc_count * hidden] for Qwen4 multi-stream).
         :param document_ids: Document index per position [1, seq_len], -1 for
             padding (as the training collate produces).
         :param loss_mask: Optional [1, seq_len]; 1 = supervise this target token.
-        :param position_ids: Optional [1, seq_len]; Qwen3.5 also accepts the
+        :param position_ids: Optional [1, seq_len]; Qwen3.5/Qwen4 also accept the
             MRoPE layout [3, 1, seq_len].
         :param step_weights: Per-step loss weights (None = uniform).
+        :param indexer_loss_coef: Optional KL distillation weight for Qwen4 QSA
+            indexer training (defaults to 1.0 for Qwen4, 0.0 otherwise).
         :return: ``(draft_tokens, loss, metrics)``. ``draft_tokens[k]`` holds the
             step-k greedy predictions at the supervised positions only.
         """
@@ -339,14 +519,9 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         loss_total = torch.zeros((), device=device, dtype=torch.int64)
         metrics: dict[str, float | torch.Tensor] = {}
         effective_steps = min(num_steps, max(0, seq_len - 2))
-        if effective_steps < num_steps:
-            zero_count = torch.zeros((), device=device, dtype=torch.int64)
-            for step in range(effective_steps, num_steps):
-                metrics[f"loss_step_{step}"] = total_loss.detach()
-                metrics[f"accept_pos_{step + 1}_sum"] = zero_count
-                metrics[f"accept_pos_{step + 1}_total"] = zero_count
-                metrics[f"step_{step + 1}_acc_sum"] = zero_count
-                metrics[f"step_{step + 1}_acc_total"] = zero_count
+        self._fill_skipped_step_metrics(
+            metrics, effective_steps, num_steps, total_loss.detach(), device
+        )
         if effective_steps == 0:
             metrics["loss_sum"] = total_loss.detach()
             metrics["loss_total"] = loss_total
@@ -358,57 +533,57 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             if loss_mask is None
             else loss_mask.reshape(-1).bool()
         )
-
-        # Pad to whole flex blocks; padded rows are document -1 (masked, unsupervised).
-        pad = (
-            -seq_len % _FLEX_BLOCK_SIZE
-            if self._attn_impl == "simple_flex_attention"
-            else 0
+        input_ids, hidden_states, position_ids, doc, supervised, total_len = (
+            self._pad_for_flex(input_ids, hidden_states, position_ids, doc, supervised)
         )
-        total_len = seq_len + pad
-        if pad:
-            input_ids = nn.functional.pad(input_ids, (0, pad))
-            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad))
-            position_ids = nn.functional.pad(position_ids, (0, pad))
-            doc = nn.functional.pad(doc, (0, pad), value=-1)
-            supervised = nn.functional.pad(supervised, (0, pad), value=False)
         text_pos, rotary_pos = _prepare_mtp_position_ids(
             position_ids, total_len, self.config.transformer_layer_config.model_type
         )
 
-        attn_mask = self._create_mask_fn(
-            create_combined_mask_mod(doc, total_len),
-            B=None,
-            H=None,
-            Q_LEN=total_len,
-            KV_LEN=total_len,
-            device=device,
-        )
-        layer = self.mtp_layers[0]
         kv_k: list[torch.Tensor] = []
         kv_v: list[torch.Tensor] = []
+        topk_indices: torch.Tensor | None = None
         anchors: torch.Tensor | None = None
         run_correct: torch.Tensor | None = None
         current_hidden = self.verifier_norm(hidden_states)
-        for step in range(effective_steps):
-            cache = _TTTCache(kv_k, kv_v)
-            mtp_output = layer(
-                hidden_states=current_hidden,
-                token_embeddings=self.embed_tokens(_shift_left(input_ids, step + 1, 0)),
-                attention_mask=attn_mask,
-                position_ids=text_pos + step,
-                position_embeddings=self.rotary_emb(current_hidden, rotary_pos + step),
-                past_key_values=cache,
-            )
-            kv_k = [*kv_k, cache.new_k]
-            kv_v = [*kv_v, cache.new_v]
+        eff_indexer_coef, comp_mask, attn_mask = self._build_step_attention(
+            doc, total_len, indexer_loss_coef
+        )
 
+        for step in range(effective_steps):
             step_targets = _shift_left(input_ids, step + 2, 0)[0]
             step_mask = (
                 _shift_left(supervised, step + 2, False)
                 & (_shift_left(doc, step + 2, -1) == doc)
                 & (doc != -1)
             )
+            token_embeds = self.embed_tokens(_shift_left(input_ids, step + 1, 0))
+            pos_embeds = self.rotary_emb(current_hidden, rotary_pos + step)
+            (
+                mtp_output,
+                current_hidden,
+                kv_k,
+                kv_v,
+                topk_indices,
+                step_indexer_loss,
+                attn_mask,
+            ) = self._run_step_layer(
+                current_hidden,
+                token_embeds,
+                pos_embeds,
+                text_pos,
+                step,
+                total_len,
+                doc,
+                comp_mask,
+                kv_k,
+                kv_v,
+                topk_indices,
+                attn_mask,
+                eff_indexer_coef,
+                step_mask,
+            )
+
             sel_targets = step_targets[step_mask]
             unreduced, sel_pred = self._head_ce_chunked(
                 mtp_output[0][step_mask], sel_targets
@@ -421,6 +596,11 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             total_loss = total_loss + step_sum
             loss_total += step_count
             metrics[f"loss_step_{step}"] = step_sum.detach() / step_count.clamp(min=1)
+            if step_indexer_loss is not None and eff_indexer_coef > 0.0:
+                total_loss = total_loss + eff_indexer_coef * step_indexer_loss
+                metrics[f"indexer_loss_step_{step}"] = (
+                    step_indexer_loss.detach() / step_count.clamp(min=1)
+                )
 
             with torch.no_grad():
                 correct = torch.zeros_like(step_mask)
@@ -435,9 +615,6 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
                 metrics[f"accept_pos_{step + 1}_total"] = anchors.sum()
                 metrics[f"step_{step + 1}_acc_sum"] = correct.sum()
                 metrics[f"step_{step + 1}_acc_total"] = step_count
-
-            current_hidden = mtp_output
-            attn_mask = self._extend_attn_mask(attn_mask, total_len)
 
         metrics["loss_sum"] = total_loss.detach()
         metrics["loss_total"] = loss_total
@@ -462,6 +639,10 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         verifier_config._attn_implementation = kwargs.get(  # noqa: SLF001
             "draft_attn_impl", "simple_flex_attention"
         )
+        verifier_cfg = VerifierConfig.from_pretrained(verifier_name_or_path)
+        if verifier_config.model_type in _QWEN4_MODEL_TYPES:
+            # Qwen4 MTP consumes pre-mixer multi-stream states, not hc_mix.
+            verifier_cfg.aux_hidden_state = None
         config = MTPSpeculatorConfig(
             transformer_layer_config=verifier_config,
             speculators_config=SpeculatorsConfig(
@@ -477,7 +658,7 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
                 # them off verifier_config, but that is the unwrapped text_config for
                 # composite verifiers (e.g. Qwen3.5-MoE), which carries no
                 # architectures -- leaving verifier.architectures empty.
-                verifier=VerifierConfig.from_pretrained(verifier_name_or_path),
+                verifier=verifier_cfg,
             ),
         )
 
