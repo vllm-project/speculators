@@ -18,6 +18,7 @@ from transformers import DeepseekV3Config, LlamaConfig, PretrainedConfig, Qwen3C
 from transformers.models.auto.configuration_auto import AutoConfig
 
 from hs_connectors import HiddenStatesBackend
+from speculators.convert.entrypoints import maybe_convert_external_checkpoint
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
@@ -600,12 +601,16 @@ def build_draft_model(
                 verifier_name_or_path=args.verifier_name_or_path,
                 draft_attn_impl=args.draft_attn_impl,
             )
+        checkpoint_path = maybe_convert_external_checkpoint(
+            args.from_pretrained,
+            verifier=args.verifier_name_or_path,
+        )
         # _attn_implementation is never serialized by HF configs, so re-apply
         # the CLI selection before construction -- mirroring from_training_args.
-        config = model_class.config_class.from_pretrained(args.from_pretrained)
+        config = model_class.config_class.from_pretrained(checkpoint_path)
         config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
         return model_class.from_pretrained(
-            args.from_pretrained,
+            checkpoint_path,
             config=config,
             t2d=t2d,
             d2t=d2t,
