@@ -22,6 +22,8 @@ from speculators.models.metrics import (
 )
 
 __all__ = [
+    "check_selector_miss_policy",
+    "combine_unary_and_selector",
     "compute_metrics",
     "compute_selector_loss",
     "selector_training_candidates",
@@ -156,14 +158,12 @@ def _compute_weighted_selector_loss(
     )
 
 
-def _compute_candidate_target_mass(
-    targets: torch.Tensor,
-    candidate_ids: torch.Tensor,
-    valid: torch.Tensor,
-    valid_total: torch.Tensor,
-    top_k: int,
-) -> dict[str, torch.Tensor]:
-    metrics: dict[str, torch.Tensor] = {}
+def _candidate_target_logits(
+    targets: torch.Tensor,  # [1, N, V]
+    candidate_ids: torch.Tensor,  # [1, N, top_k]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP32 target logits at ``candidate_ids`` and the full-vocab target
+    log-normalizer, the inputs of the candidate-mass metric."""
     # Process rows in chunks so logsumexp does not materialize a
     # full-vocab fp32 copy of the targets and its exp workspace.
     target_log_normalizer = torch.empty(
@@ -175,7 +175,17 @@ def _compute_candidate_target_mass(
             dim=-1,
             out=target_log_normalizer[:, start : start + 1024],
         )
-    candidate_target_logits = targets.gather(-1, candidate_ids).float()
+    return targets.gather(-1, candidate_ids).float(), target_log_normalizer
+
+
+def _compute_candidate_target_mass(
+    candidate_target_logits: torch.Tensor,  # [1, N, top_k] fp32
+    target_log_normalizer: torch.Tensor,  # [1, N] fp32
+    valid: torch.Tensor,
+    valid_total: torch.Tensor,
+    top_k: int,
+) -> dict[str, torch.Tensor]:
+    metrics: dict[str, torch.Tensor] = {}
     candidate_mass = torch.exp(
         torch.logsumexp(candidate_target_logits, dim=-1) - target_log_normalizer
     )
@@ -220,6 +230,14 @@ def _compute_top_k_oracle_accepted_length(
     return metrics
 
 
+def check_selector_miss_policy(selector_miss_policy: str) -> None:
+    if selector_miss_policy not in {"replace", "strict"}:
+        raise ValueError(
+            f"Unknown selector miss policy: {selector_miss_policy!r}; "
+            "expected 'replace' or 'strict'."
+        )
+
+
 def compute_metrics(
     unary_logits: torch.Tensor,  # [1, num_anchors*block_size, draft_vocab_size]
     targets: torch.Tensor,  # [1, num_anchors*block_size, draft_vocab_size]
@@ -237,11 +255,7 @@ def compute_metrics(
     selector_miss_policy: str = "strict",
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Combine the unary DFlash objective with the selector objective."""
-    if selector_miss_policy not in {"replace", "strict"}:
-        raise ValueError(
-            f"Unknown selector miss policy: {selector_miss_policy!r}; "
-            "expected 'replace' or 'strict'."
-        )
+    check_selector_miss_policy(selector_miss_policy)
 
     pos_idx, decay_fn = block_positions_and_loss_decay(
         loss_mask,
@@ -260,6 +274,43 @@ def compute_metrics(
         decay_fn=decay_fn,
         metric_terms=("tv",),
     )
+    with torch.no_grad():
+        candidate_target_logits, target_log_normalizer = _candidate_target_logits(
+            targets, correction.unary_candidate_ids
+        )
+    return combine_unary_and_selector(
+        unary,
+        correction,
+        candidate_target_logits,
+        target_log_normalizer,
+        loss_mask,
+        pos_idx,
+        decay_fn,
+        block_size,
+        top_k,
+        sample_from_anchor,
+        selector_loss_alpha=selector_loss_alpha,
+        selector_miss_policy=selector_miss_policy,
+    )
+
+
+def combine_unary_and_selector(
+    unary: CompoundLossOutput,  # with the "tv" metric term
+    correction: SelectorTrainingOutput,
+    candidate_target_logits: torch.Tensor,  # [1, N, top_k] fp32, no injection
+    target_log_normalizer: torch.Tensor,  # [1, N] fp32
+    loss_mask: torch.Tensor,  # [1, N]
+    pos_idx: torch.Tensor,
+    decay_fn: Callable[..., torch.Tensor],
+    block_size: int,
+    top_k: int,
+    sample_from_anchor: bool,
+    *,
+    selector_loss_alpha: float,
+    selector_miss_policy: str,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Selector loss and every metric, given the unary loss output; shared by
+    the materialized and the ``fused_linear`` paths."""
     unary_loss = unary.loss
     metrics, _, _ = compute_analytical_block_acceptance(
         1.0 - unary.metric_terms["tv"],
@@ -315,7 +366,11 @@ def compute_metrics(
         metrics[f"unary_candidate_recall_at_{top_k}_total"] = valid_total
         metrics.update(
             _compute_candidate_target_mass(
-                targets, correction.unary_candidate_ids, valid, valid_total, top_k
+                candidate_target_logits,
+                target_log_normalizer,
+                valid,
+                valid_total,
+                top_k,
             )
         )
         metrics["teacher_forced_selector_acc_sum"] = (valid & selector_correct).sum()

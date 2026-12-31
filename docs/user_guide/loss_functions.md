@@ -2,7 +2,7 @@
 
 The training loss controls what the draft model is optimized for. Select it with `--loss-fn` in [`speculators train`](../cli/train.md), which accepts either a single loss name or a JSON dict for a weighted combination. It applies to Eagle-3, P-EAGLE, DFlash, DFlash2, and DSpark. DSpine uses its paper-specific unary/refinement CE-L1 objective plus layer-wise cosine supervision, and MTP uses its own multi-step cross-entropy loss; both ignore this flag.
 
-The fused Triton implementation is the default. Use `--loss-implementation eager` for compatibility or numerical validation; eager losses may OOM with DFlash or DSpark. DFlash can also use `--loss-implementation fused_linear`, which never materializes the draft logits (see [Memory-Efficient DFlash Loss](#memory-efficient-dflash-loss)).
+The fused Triton implementation is the default. Use `--loss-implementation eager` for compatibility or numerical validation; eager losses may OOM with DFlash or DSpark. DFlash and DFlash2 can also use `--loss-implementation fused_linear`, which never materializes the draft logits (see [Memory-Efficient DFlash Loss](#memory-efficient-dflash-loss)).
 
 ```bash
 speculators train ... --loss-fn kl_div
@@ -44,7 +44,7 @@ speculators train ... --loss-fn '{"ce": 0.1, "tv": 0.9}'
 
 With the full vocabulary, DFlash's `lm_head` is the verifier head, so with a distribution loss (KL, TV, ...) the draft logits are formed as the target logits plus `(h - h_verifier) @ W^T`. Their rounding then scales with the draft-target difference instead of the logits: at V = 152k and acceptance 0.88-0.98, the KL / TV gradient error vs fp64 drops from 16-87% to 2-9%.
 
-Chunks are at most 2048 rows (the fastest size for both GEMMs on MI355X), smaller when their scratch would exceed `SPECULATORS_FUSED_LINEAR_BUDGET_MIB` (default 4096): the budget can only lower the chunk size. Only DFlash supports `fused_linear`; other models raise an error.
+Chunks are at most 2048 rows (the fastest size for both GEMMs on MI355X), smaller when their scratch would exceed `SPECULATORS_FUSED_LINEAR_BUDGET_MIB` (default 4096): the budget can only lower the chunk size. DFlash and DFlash2 support `fused_linear`; other models raise an error. DFlash2 also selects its candidates in row chunks: the draft top-k and the candidate-mass metric come from one pass over the draft and target logit chunks, and the selector reads the draft logits at its candidate ids straight from the `lm_head` rows.
 
 ## References
 
