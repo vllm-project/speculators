@@ -400,6 +400,27 @@ def test_load_raw_dataset_local_file(tmp_path):
 
 
 @pytest.mark.sanity
+def test_load_raw_dataset_pretokenized_file_pins_dtypes(tmp_path):
+    """Speculator JSONL keeps token ids at int32 and the loss mask at int64."""
+    data_file = tmp_path / "spec.jsonl"
+    _write_jsonl(
+        data_file,
+        [
+            {"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1], "text": "hi"},
+            {"input_ids": [4], "loss_mask": [1], "text": "there"},
+        ],
+    )
+
+    dataset, normalize_fn = load_raw_dataset(str(data_file))
+
+    assert normalize_fn is None
+    assert dataset.features["input_ids"].feature.dtype == "int32"
+    assert dataset.features["loss_mask"].feature.dtype == "int64"
+    assert dataset.features["text"].dtype == "string"
+    assert dataset[0]["input_ids"] == [1, 2, 3]
+
+
+@pytest.mark.sanity
 def test_load_raw_dataset_local_directory(tmp_path):
     """A directory of .json/.jsonl shards loads as one combined dataset."""
     _write_jsonl(tmp_path / "shard1.jsonl", [_conv_row("a"), _conv_row("b")])
