@@ -36,7 +36,7 @@ Adds gated adjacent causal injection at every DFlash backbone layer, a unified o
 
 ## [MTP](mtp.md)
 
-Finetunes the model's native multi-token prediction head on domain-specific data. Available for models with built-in MTP support (e.g. Qwen3-Next, Qwen3.5).
+Finetunes the model's native multi-token prediction head on domain-specific data. Available for models with built-in MTP support (e.g. Qwen3-Next, Qwen3.5, GLM-MoE-DSA).
 
 ## Choosing an Algorithm
 

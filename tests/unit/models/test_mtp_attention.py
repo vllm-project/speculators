@@ -5,11 +5,14 @@ document plus only its own anchor's KV from steps 1..k (vLLM's MTP proposer),
 with no attention across packed documents (#621), on every attention backend.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
 
 from speculators.models.mtp import MTPDraftModel
+from speculators.models.mtp.core import _resolve_mtp_attn_implementation
 
 BACKENDS = ["simple_flex_attention", "sdpa", "eager"]
 
@@ -46,6 +49,16 @@ def test_default_attn_impl_is_flex(mtp_model):
     """Same default as Eagle3; sdpa / eager stay available via --draft-attn-impl."""
     tlc = mtp_model.config.transformer_layer_config
     assert tlc._attn_implementation == "simple_flex_attention"
+
+
+def test_resolve_mtp_attn_implementation():
+    """GLM defaults to sdpa; other families keep flex; explicit choice wins."""
+    glm = SimpleNamespace(model_type="glm_moe_dsa", _attn_implementation=None)
+    assert _resolve_mtp_attn_implementation(glm) == "sdpa"
+    qwen = SimpleNamespace(model_type="qwen3_5_text", _attn_implementation=None)
+    assert _resolve_mtp_attn_implementation(qwen) == "simple_flex_attention"
+    eager = SimpleNamespace(model_type="glm_moe_dsa", _attn_implementation="eager")
+    assert _resolve_mtp_attn_implementation(eager) == "eager"
 
 
 @pytest.mark.parametrize("impl", BACKENDS)

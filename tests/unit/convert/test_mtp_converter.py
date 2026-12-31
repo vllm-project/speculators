@@ -5,7 +5,11 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from speculators.convert.mtp.converter import MTPConverter
+from speculators.convert.mtp.converter import (
+    GLM_MTP_EXACT_REMAP,
+    MTPConverter,
+    find_glm_mtp_layer_index,
+)
 from tests.conftest import requires_transformers_version
 
 
@@ -45,6 +49,130 @@ class TestRemapKey:
     )
     def test_remap_key(self, input_key, expected):
         assert MTPConverter._remap_key(input_key) == expected
+
+    @pytest.mark.parametrize(
+        ("input_key", "expected"),
+        [
+            (
+                "model.layers.78.eh_proj.weight",
+                "mtp_layers.0.input_proj.weight",
+            ),
+            (
+                "model.layers.78.enorm.weight",
+                "mtp_layers.0.token_layernorm.weight",
+            ),
+            (
+                "model.layers.78.hnorm.weight",
+                "mtp_layers.0.hidden_layernorm.weight",
+            ),
+            (
+                "model.layers.78.shared_head.norm.weight",
+                "mtp_layers.0.final_layernorm.weight",
+            ),
+            (
+                "model.layers.78.self_attn.q_a_proj.weight",
+                "mtp_layers.0.self_attn.q_a_proj.weight",
+            ),
+            (
+                "model.layers.78.mlp.experts.0.gate_proj.weight",
+                "mtp_layers.0.mlp.experts.0.gate_proj.weight",
+            ),
+            (
+                "mtp.fc.weight",
+                "mtp_layers.0.input_proj.weight",
+            ),
+        ],
+        ids=[
+            "glm_eh_proj",
+            "glm_enorm",
+            "glm_hnorm",
+            "glm_shared_head_norm",
+            "glm_decoder_key",
+            "glm_expert_key",
+            "qwen_still_supported",
+        ],
+    )
+    def test_remap_glm_key(self, input_key, expected):
+        assert MTPConverter._remap_key(input_key, glm_layer_index=78) == expected
+
+
+class TestFindGlmMtpLayer:
+    """Test detection of the GLM-MoE-DSA MTP layer index from checkpoint keys."""
+
+    def test_finds_complete_layer(self):
+        keys = [
+            "model.layers.0.self_attn.q_a_proj.weight",
+            "model.layers.77.mlp.gate.weight",
+            *(f"model.layers.78.{name}" for name in GLM_MTP_EXACT_REMAP),
+            "model.layers.78.self_attn.q_a_proj.weight",
+        ]
+        assert find_glm_mtp_layer_index(keys) == 78
+
+    def test_returns_none_for_qwen_or_partial_markers(self):
+        assert find_glm_mtp_layer_index(["mtp.fc.weight"]) is None
+        assert find_glm_mtp_layer_index(["model.layers.78.enorm.weight"]) is None
+
+    def test_rejects_multiple_mtp_layers(self):
+        keys = [
+            f"model.layers.{layer}.{name}"
+            for layer in (78, 79)
+            for name in GLM_MTP_EXACT_REMAP
+        ]
+        with pytest.raises(ValueError, match="Multiple GLM MTP layers"):
+            find_glm_mtp_layer_index(keys)
+
+
+class TestVerifyMtpFormat:
+    """Test detection of native MTP layouts in a checkpoint key list."""
+
+    def test_detects_glm(self):
+        keys = [f"model.layers.78.{name}" for name in GLM_MTP_EXACT_REMAP]
+        assert MTPConverter()._verify_mtp_format(keys) == ("glm", 78)
+
+    def test_detects_qwen(self):
+        assert MTPConverter()._verify_mtp_format(["mtp.fc.weight"]) == (
+            "mtp",
+            None,
+        )
+
+    def test_rejects_unknown_layout(self):
+        with pytest.raises(ValueError, match="No keys with prefix"):
+            MTPConverter()._verify_mtp_format(["model.layers.0.mlp.gate.weight"])
+
+
+class TestExtractWeightsRemap:
+    """Test that extraction remaps GLM keys and skips the shared LM head."""
+
+    def test_extract_remaps_glm_keys(self, tmp_path):
+        safetensors = pytest.importorskip("safetensors.torch")
+        keys = {
+            "model.layers.78.eh_proj.weight": torch.randn(4, 8),
+            "model.layers.78.self_attn.q_a_proj.weight": torch.randn(4, 4),
+            "model.layers.78.shared_head.head.weight": torch.randn(8, 8),
+        }
+        safetensors.save_file(keys, str(tmp_path / "model.safetensors"))
+        converter = MTPConverter()
+
+        weights = converter._extract_weights(
+            tmp_path,
+            list(keys),
+            ("glm", 78),
+        )
+
+        assert set(weights) == {
+            "mtp_layers.0.input_proj.weight",
+            "mtp_layers.0.self_attn.q_a_proj.weight",
+        }
+
+    def test_extract_keeps_qwen_keys(self, tmp_path):
+        safetensors = pytest.importorskip("safetensors.torch")
+        keys = {"mtp.fc.weight": torch.randn(4, 8)}
+        safetensors.save_file(keys, str(tmp_path / "model.safetensors"))
+        converter = MTPConverter()
+
+        weights = converter._extract_weights(tmp_path, list(keys))
+
+        assert set(weights) == {"mtp_layers.0.input_proj.weight"}
 
 
 class TestFuseMoeExperts:

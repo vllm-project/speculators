@@ -1,12 +1,22 @@
 # MTP (Multi-Token Prediction)
 
-MTP is a speculative decoding method that uses the model's own native multi-token prediction head to draft multiple tokens ahead, which are then verified by the target model in a single forward pass. Unlike Eagle-3 and DFlash which train draft models from scratch, MTP finetuning starts from the model's pre-existing MTP layers -- converting them to speculators format, finetuning on domain-specific data, and stitching the improved weights back. This approach is available for models that ship with native MTP support, such as Qwen3-Next and Qwen3.5.
+MTP is a speculative decoding method that uses the model's own native multi-token prediction head to draft multiple tokens ahead, which are then verified by the target model in a single forward pass. Unlike Eagle-3 and DFlash which train draft models from scratch, MTP finetuning starts from the model's pre-existing MTP layers -- converting them to speculators format, finetuning on domain-specific data, and stitching the improved weights back. This approach is available for models that ship with native MTP support, such as Qwen3-Next, Qwen3.5, and GLM-MoE-DSA (GLM-5).
 
 ## How It Works
 
 ### Architecture
 
 The MTP head consists of a single prediction layer that takes two inputs at each speculative step: the verifier's hidden states and token embeddings from the ground-truth input. These are normalized separately, concatenated, and projected down to the model's hidden dimension before passing through a standard decoder layer (attention + MLP). The output hidden states feed into the next step recursively, while a shared LM head produces draft logits at each step.
+
+### Supported MTP Layouts
+
+- **Qwen3-Next / Qwen3.5** store the MTP head under `mtp.*`.
+- **GLM-MoE-DSA (GLM-5)** stores the MTP head on the extra decoder layer
+  `model.layers.{num_hidden_layers}.*` (`eh_proj`, `enorm`, `hnorm`,
+  `shared_head.norm` plus the decoder block). `MTPConverter` and `stitch-mtp`
+  remap this layout automatically. GLM-MoE-DSA MTP training requires
+  `--draft-attn-impl sdpa` or `eager` (`simple_flex_attention` is rejected by
+  the DSA indexer) and `transformers>=5.17.0,<5.26.0`.
 
 ### Training Process
 
