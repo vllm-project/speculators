@@ -18,6 +18,7 @@ from speculators.train.recovery import (
     RecoveryMetadata,
     SampleUnavailable,
 )
+from speculators.train.slot_loader import SLOT_KEY, SlotPool
 
 BatchType = dict[str, Any]
 
@@ -108,6 +109,7 @@ class SpeculatorsDataset(Dataset):
         hidden_states_dtype=torch.bfloat16,
         num_target_layers: int = 3,
         preprocess: Callable[[BatchType], BatchType] | None = None,
+        slot_pool: SlotPool | None = None,
     ):
         self.max_len = max_len
         self.hidden_size = hidden_size
@@ -117,6 +119,8 @@ class SpeculatorsDataset(Dataset):
         self.records = records
         self.hidden_states = hidden_states
         self.approx_lengths = records.approx_lengths
+        # Batches pack their hidden states into a slot of this pool, if given.
+        self.slot_pool = slot_pool
 
     def __len__(self) -> int:
         return len(self.records)
@@ -207,8 +211,7 @@ class SpeculatorsDataset(Dataset):
                 valid_samples.append(item)
 
         if valid_samples:
-            batch = _pad_samples(valid_samples, self.max_len, self.hidden_states_dtype)
-            _add_document_ids(batch, self.max_len)
+            batch = self._collate(valid_samples)
             locally_empty = False
         else:
             # Create empty batch which then gets padded to full batch size if no
@@ -232,13 +235,45 @@ class SpeculatorsDataset(Dataset):
 
         return batch
 
+    def _collate(self, samples: list[BatchType]) -> BatchType:
+        """Pad the samples into one batch. With a slot pool, its hidden states go
+        into a free slot, which returns to the pool if building the batch fails."""
+        if self.slot_pool is None:
+            batch = _pad_samples(samples, self.max_len, self.hidden_states_dtype)
+            _add_document_ids(batch, self.max_len)
+            return batch
+        slot = self.slot_pool.acquire()
+        buffers = self.slot_pool.buffers(slot)
+        try:
+            batch = _pad_samples(
+                samples, self.max_len, self.hidden_states_dtype, buffers
+            )
+            _add_document_ids(batch, self.max_len)
+        except BaseException:
+            self.slot_pool.release(slot)
+            raise
+        # e.g. MTP's preprocess drops verifier_last_hidden_states
+        written = [key for key in buffers if key in samples[0]]
+        batch[SLOT_KEY] = (slot, written)
+        return batch
+
     def close(self) -> None:
         """Close resources owned by the hidden-state source."""
         self.hidden_states.close()
 
 
-def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> BatchType:
-    """Copy samples into one fixed-length, padded batch."""
+def _pad_samples(
+    batch: list[BatchType],
+    max_len: int,
+    dtype: torch.dtype,
+    out_buffers: dict[str, torch.Tensor] | None = None,
+) -> BatchType:
+    """Copy samples into one fixed-length, padded batch.
+
+    Keys in ``out_buffers`` are written into those ``[max_len, ...]`` buffers
+    instead of a new tensor, and are left out of the returned batch.
+    """
+    out_buffers = out_buffers or {}
     collated_data: BatchType = {}
     for key in batch[0]:
         if key == "lengths":
@@ -248,9 +283,11 @@ def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> Ba
         # One copy per sample: preallocated buffer, hidden states cast during write.
         first = batch[0][key]
         buffer_dtype = dtype if "hidden_states" in key else first.dtype
-        out = torch.zeros(
-            (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
-        )
+        out = out_buffers.get(key)
+        if out is None:
+            out = torch.zeros(
+                (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
+            )
         offset = 0
         for sample in batch:
             tensor = sample[key]
@@ -259,6 +296,9 @@ def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> Ba
             offset += num_rows
             if offset == max_len:
                 break
+        if key in out_buffers:
+            out[offset:].zero_()  # the slot holds the previous batch's rows
+            continue
         collated_data[key] = out.unsqueeze(0)
     return collated_data
 
