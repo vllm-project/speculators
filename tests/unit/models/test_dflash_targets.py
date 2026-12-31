@@ -65,3 +65,29 @@ def test_targets_match_full_sequence_roll(sample_from_anchor, max_anchors):
         expected = full_logits[:, anchored_block_indices]
 
     torch.testing.assert_close(targets, expected, atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("sample_from_anchor", [False, True])
+def test_loss_stays_in_the_anchors_document(sample_from_anchor):
+    # document A (0-7) and document B (8-15) with a one-token prompt: blocks
+    # anchored near A's end reach B's supervised tokens
+    model = _tiny_model(sample_from_anchor)
+    seq_len = 16
+    document_ids = torch.tensor([[0] * 8 + [1] * 8])
+    loss_mask = torch.tensor([[0, 0] + [1] * 6 + [0] + [1] * 7], dtype=torch.float)
+    with torch.no_grad():
+        _, layout = model.prepare_backbone_inputs(
+            torch.randn(1, seq_len, 2 * 16),
+            torch.randint(0, 64, (1, seq_len)),
+            loss_mask,
+            document_ids,
+            max_anchors=16,
+        )
+    predicted = layout.block_positions + int(sample_from_anchor)
+    anchors = layout.anchor_positions.repeat_interleave(model.block_size)
+    supervised = layout.loss_mask[0].bool()
+    assert supervised.any()
+    assert torch.equal(
+        document_ids[0, predicted][supervised], document_ids[0, anchors][supervised]
+    )
+    assert 7 in layout.anchor_positions.tolist()  # A's last token anchors a block
