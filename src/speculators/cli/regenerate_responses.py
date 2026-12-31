@@ -260,16 +260,24 @@ async def detect_model(endpoint: str) -> str:
         ) from e
 
 
-def build_detokenizer(model: str) -> Callable[[list[int]], str]:
+def build_detokenizer(
+    model: str, trust_remote_code: bool = False
+) -> Callable[[list[int]], str]:
     """Return a decoder for the review-only ``text`` twin (see _sample_from_response).
 
     Loads ``model``'s tokenizer so the twin is exactly ``decode(input_ids)``;
     ``skip_special_tokens=False`` keeps the chat/control tokens (``<|im_start|>``,
     ``<think>``, ``<|im_end|>``) visible. Pass a tokenizer path as ``--model``
     (the checkpoint, not a ``--served-model-name`` alias).
+
+    ``trust_remote_code`` mirrors ``prepare-data`` / ``train``: custom
+    tokenizer code from the Hub only runs when explicitly allowed, so the
+    client loads the same tokenizer vLLM serves with ``--trust-remote-code``.
     """
     typer.echo(f"Loading tokenizer: {model}")
-    tokenizer = AutoTokenizer.from_pretrained(model)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model, trust_remote_code=trust_remote_code
+    )
 
     def detokenize(token_ids: list[int]) -> str:
         # decode() is typed str | list[str]; a 1-D id list always yields str.
@@ -706,6 +714,7 @@ async def _run(  # noqa: C901
     reasoning_effort_dist: dict[str, float] | None,
     temperature_dist: dict[str, float] | None,
     seed: int | None,
+    trust_remote_code: bool = False,
 ) -> None:
     """Main async function to process dataset through vLLM endpoints."""
     typer.echo(f"Using endpoint: {endpoint}")
@@ -723,7 +732,7 @@ async def _run(  # noqa: C901
         typer.echo(f"Sampling seed: {seed}")
 
     # Decoder for the review-only `text` twin; see build_detokenizer.
-    detokenize = build_detokenizer(model)
+    detokenize = build_detokenizer(model, trust_remote_code=trust_remote_code)
 
     dataset_config, hf_dataset, split = load_input_dataset(dataset_name, split, subset)
     dataset_id = dataset_config.hf_path
@@ -1014,6 +1023,16 @@ def regenerate_responses(
             ),
         ),
     ] = None,
+    trust_remote_code: Annotated[
+        bool,
+        typer.Option(
+            "--trust-remote-code",
+            help=(
+                "Allow executing code from HF Hub when loading the target "
+                "model's tokenizer (match vLLM's --trust-remote-code)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Regenerate dataset responses via a vLLM Chat API endpoint.
 
@@ -1074,6 +1093,7 @@ def regenerate_responses(
                 reasoning_effort_dist=parsed_reasoning_effort,
                 temperature_dist=parsed_temperature,
                 seed=seed,
+                trust_remote_code=trust_remote_code,
             )
         )
     except KeyboardInterrupt:

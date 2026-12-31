@@ -23,6 +23,7 @@ from speculators.cli.regenerate_responses import (
     _validate_dataset,
     _worker,
     build_boundary_sample,
+    build_detokenizer,
     extract_conversation,
     extract_tools,
     load_input_dataset,
@@ -642,7 +643,7 @@ async def test_regenerate_responses_accepts_api_base_url(
         )
 
     module = import_module(regenerate_responses.__module__)
-    monkeypatch.setattr(module, "build_detokenizer", lambda _: _detok)
+    monkeypatch.setattr(module, "build_detokenizer", lambda *_a, **_k: _detok)
     dataset = tmp_path / "prompts.jsonl"
     await asyncio.to_thread(
         dataset.write_text, '{"prompt": "Hello"}\n', encoding="utf-8"
@@ -1239,3 +1240,31 @@ def test_instruction_fallback_preserves_roles_and_discards_tool_results(prompt, 
     )
     assert turns == expected
     assert results == []
+
+
+def test_build_detokenizer_forwards_trust_remote_code(monkeypatch):
+    """--trust-remote-code must reach AutoTokenizer.from_pretrained."""
+    seen: dict[str, Any] = {}
+
+    class _FakeTokenizer:
+        def decode(self, token_ids, skip_special_tokens=False):
+            return "decoded"
+
+    def _fake_from_pretrained(model, **kwargs):
+        seen["model"] = model
+        seen.update(kwargs)
+        return _FakeTokenizer()
+
+    module = import_module(regenerate_responses.__module__)
+    monkeypatch.setattr(module.AutoTokenizer, "from_pretrained", _fake_from_pretrained)
+
+    detokenize = build_detokenizer("some/model", trust_remote_code=True)
+
+    assert seen["model"] == "some/model"
+    assert seen["trust_remote_code"] is True
+    assert detokenize([1, 2, 3]) == "decoded"
+
+    # Default stays False so custom code is never run implicitly.
+    seen.clear()
+    build_detokenizer("some/model")
+    assert seen["trust_remote_code"] is False

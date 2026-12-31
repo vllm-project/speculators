@@ -148,6 +148,7 @@ class TestRegenerateResponsesCommand:
         assert "--dataset" in output
         assert "--concurrency" in output
         assert "--max-tokens" in output
+        assert "--trust-remote-code" in output
 
     def test_invalid_max_retries(self):
         result = runner.invoke(app, ["regenerate-responses", "--max-retries", "-1"])
