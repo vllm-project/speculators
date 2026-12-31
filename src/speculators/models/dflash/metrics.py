@@ -29,6 +29,8 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = False,
+    *,
+    first_predicted_slot: int | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Compute loss and accuracy metrics for draft model predictions.
 
@@ -41,6 +43,8 @@ def compute_metrics(
         loss_config: Mapping of ``{name: (loss_fn, weight)}``
         per_position_loss_weight: Weighting option for per-position block-drafting loss
         dpace_alpha: Smoothing constant for D-Pace loss weighting
+        first_predicted_slot: First trained slot of each block; see
+            ``resolve_first_predicted_slot``
 
     Returns:
         Tuple of (loss, metrics_dict) where metrics_dict contains:
@@ -59,6 +63,7 @@ def compute_metrics(
         per_position_loss_weight=per_position_loss_weight,
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
+        first_predicted_slot=first_predicted_slot,
     )
 
 
@@ -109,6 +114,7 @@ def _compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = False,
+    first_predicted_slot: int | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Shared body: ``loss_fn(loss_mask, pos_idx, loss_config=..., decay_fn=...)``
     returns the loss and both argmaxes; the rest is per-position accuracy."""
@@ -121,6 +127,7 @@ def _compute_metrics(
         per_position_loss_weight=per_position_loss_weight,
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
+        first_predicted_slot=first_predicted_slot,
     )
 
     # The argmaxes come from the fused loss pass when the config is all fused.
@@ -133,5 +140,6 @@ def _compute_metrics(
         loss_mask,
         block_size,
         sample_from_anchor,
+        first_predicted_slot=first_predicted_slot,
     )
     return out.loss, metrics

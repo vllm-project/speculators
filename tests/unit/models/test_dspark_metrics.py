@@ -98,6 +98,35 @@ class TestComputeMetrics:
         eal = metrics["eal_sum"] / metrics["eal_total"]
         assert abs(float(eal) - 3.0) < 1e-2
 
+    def test_dual_anchor_accepts_from_first_predicted_slot(self):
+        ids = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]])
+        targets = _ids_to_logits(ids, 8)
+        draft_ids = ids.clone()
+        draft_ids[0, [0, 1, 4, 5]] = 7
+        loss_mask = torch.tensor([[0, 0, 1, 1, 0, 0, 1, 1]], dtype=torch.float32)
+        high_confidence_logit = 20.0
+        loss, metrics = compute_metrics(
+            _ids_to_logits(draft_ids, 8),
+            targets,
+            torch.full((1, 8), high_confidence_logit),
+            loss_mask,
+            block_size=4,
+            loss_config=_DEFAULT_LOSS,
+            sample_from_anchor=False,
+            first_predicted_slot=2,
+        )
+        assert float(loss) < 1e-2
+        for name in ("accept_len", "eal"):
+            value = metrics[f"{name}_sum"] / metrics[f"{name}_total"]
+            assert float(value) == pytest.approx(3.0, abs=1e-2), name
+        assert not any(f"position_{i}_acc_sum" in metrics for i in (0, 1))
+        assert metrics["position_2_acc_sum"].item() == 2
+        bias = (
+            metrics["confidence_cumprod_bias_sum"]
+            / metrics["confidence_cumprod_bias_total"]
+        )
+        assert float(bias) == pytest.approx(0.0, abs=1e-2)
+
     def test_accept_rate_equals_softmax_overlap(self):
         """accept_rate (now 1 - tv) matches the explicit softmax-overlap formula."""
         torch.manual_seed(0)
@@ -162,9 +191,14 @@ class TestComputeMetrics:
         )
         assert float(loss_conf) > float(loss_no_conf)
 
-    @pytest.mark.parametrize("sample_from_anchor", [False, True])
+    @pytest.mark.parametrize(
+        ("sample_from_anchor", "first_predicted_slot", "offset"),
+        [(False, None, 1), (True, None, 0), (False, 2, 2)],
+    )
     @pytest.mark.parametrize("gamma", [1.0, 4.0])
-    def test_confidence_loss_keeps_fixed_decay(self, seed, sample_from_anchor, gamma):
+    def test_confidence_loss_keeps_fixed_decay(
+        self, seed, sample_from_anchor, first_predicted_slot, offset, gamma
+    ):
         """Drafter weights must not change the confidence loss or its gradients."""
         logits = torch.randn(1, 8, 16)
         targets = torch.randn(1, 8, 16)
@@ -180,8 +214,8 @@ class TestComputeMetrics:
             confidence_logits, accept_rate, reduction="none"
         )
         positions = torch.arange(8) % 4
-        offset = 0 if sample_from_anchor else 1
         weights = torch.exp(-(positions - offset).clamp_min(0) / gamma)
+        weights = weights * (positions >= offset)
         expected_loss = (bce * loss_mask * weights).sum()
         confidence_head_alpha = 0.3
         expected_grad = torch.autograd.grad(
@@ -201,6 +235,7 @@ class TestComputeMetrics:
                 confidence_head_alpha=confidence_head_alpha,
                 per_position_loss_weight=mode,
                 sample_from_anchor=sample_from_anchor,
+                first_predicted_slot=first_predicted_slot,
             )
             assert metrics["confidence_loss_total"].item() == loss_mask.count_nonzero()
             torch.testing.assert_close(

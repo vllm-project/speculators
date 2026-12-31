@@ -21,6 +21,7 @@ from speculators.losses import (
     LossConfig,
     compound_loss,
     dflash_loss_decay,
+    resolve_first_predicted_slot,
 )
 from speculators.models.dflash.utils import block_positions_and_loss_decay
 from speculators.models.metrics import (
@@ -59,16 +60,24 @@ def compute_confidence_loss_and_metrics(
     block_size: int,
     gamma: float,
     sample_from_anchor: bool,
+    *,
+    first_predicted_slot: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Supervise the confidence head and measure its calibration."""
     metrics: dict[str, torch.Tensor] = {}
+    start_pos = resolve_first_predicted_slot(
+        sample_from_anchor, first_predicted_slot, block_size=block_size
+    )
     c_star = accept_rate.detach().to(confidence_logits.dtype)
     bce = binary_cross_entropy_with_logits(
         confidence_logits, c_star, reduction="none"
     )  # [1, T]
     # D-PACE expects token CE, so keep the confidence BCE on fixed decay.
     confidence_decay_fn = partial(
-        dflash_loss_decay, gamma=gamma, sample_from_anchor=sample_from_anchor
+        dflash_loss_decay,
+        gamma=gamma,
+        sample_from_anchor=sample_from_anchor,
+        first_predicted_slot=start_pos,
     )
     conf_sum = _masked_decayed_sum(bce, loss_mask, pos_idx, confidence_decay_fn)
     token_count = loss_mask.count_nonzero()
@@ -87,7 +96,6 @@ def compute_confidence_loss_and_metrics(
         metrics["confidence_pred_mean_total"] = token_count
         # Calibration of the cumulative acceptance product, which is what
         # dynamic draft-length thresholding consumes (signed pred - target).
-        start_pos = 0 if sample_from_anchor else 1
         conf_prefix = (
             conf_prob.reshape(-1, block_size)[:, start_pos:] * draft_mask
         ).cumprod(dim=-1)
@@ -110,6 +118,8 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = True,
+    *,
+    first_predicted_slot: int | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Compute the DSpark loss and a metrics dict (``*_sum``/``*_total`` pairs)."""
 
@@ -120,6 +130,7 @@ def compute_metrics(
         per_position_loss_weight=per_position_loss_weight,
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
+        first_predicted_slot=first_predicted_slot,
     )
 
     # With an all-fused config the TV behind accept_rate and both argmaxes
@@ -141,7 +152,11 @@ def compute_metrics(
     # = 1 - TV; the fused kernel avoids the two full-vocab fp32 softmaxes.
     accept_rate = 1.0 - out.metric_terms["tv"]
     metrics, accept_prefix, draft_mask = compute_analytical_block_acceptance(
-        accept_rate, loss_mask, block_size, sample_from_anchor
+        accept_rate,
+        loss_mask,
+        block_size,
+        sample_from_anchor,
+        first_predicted_slot=first_predicted_slot,
     )
     if confidence_logits is not None:
         conf_loss, confidence_metrics = compute_confidence_loss_and_metrics(
@@ -154,6 +169,7 @@ def compute_metrics(
             block_size,
             gamma,
             sample_from_anchor,
+            first_predicted_slot=first_predicted_slot,
         )
         loss = loss + confidence_head_alpha * conf_loss
         metrics.update(confidence_metrics)
@@ -167,6 +183,7 @@ def compute_metrics(
             loss_mask,
             block_size,
             sample_from_anchor,
+            first_predicted_slot=first_predicted_slot,
         )
     )
     return loss, metrics

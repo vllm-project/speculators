@@ -1,5 +1,6 @@
 """Unit tests for DFlash2 convolution and candidate selection."""
 
+import math
 from typing import Any
 
 import pytest
@@ -544,6 +545,67 @@ def test_top_k_oracle_accepted_length_respects_anchor_sampling(
 
     assert metrics["unary_top_1_oracle_accepted_length_sum"].item() == expected_sum
     assert metrics["unary_top_1_oracle_accepted_length_total"].item() == expected_total
+
+
+@pytest.mark.parametrize("per_position_loss_weight", ["fixed-exp-decay", "dpace"])
+def test_dual_anchor_metrics_start_at_first_predicted_slot(per_position_loss_weight):
+    hit, miss = [100.0, 0.0], [0.0, 100.0]
+    logits = torch.tensor([[miss, miss, hit, hit, miss, miss, miss, hit]])
+    targets = torch.tensor([[hit] * 8])
+    target_ids = targets.argmax(dim=-1)
+    candidate_ids = logits.topk(1, dim=-1).indices
+    _, target_positions, contains_target = selector_training_candidates(
+        candidate_ids, target_ids, miss_policy="strict"
+    )
+    _, metrics = compute_dflash2_metrics(
+        unary_logits=logits,
+        targets=targets,
+        correction=SelectorTrainingOutput(
+            unary_candidate_ids=candidate_ids,
+            candidate_logits=logits.gather(-1, candidate_ids),
+            target_positions=target_positions,
+            contains_target=contains_target,
+            selected_token_ids=candidate_ids.squeeze(-1),
+            target_ids=target_ids,
+        ),
+        loss_mask=torch.tensor([[0, 0, 1, 1, 0, 0, 1, 1]], dtype=torch.float),
+        block_size=4,
+        top_k=1,
+        loss_config=resolve_loss_config("ce", "eager"),
+        per_position_loss_weight=per_position_loss_weight,
+        first_predicted_slot=2,
+    )
+
+    expected_accepted_len_sum = (2 + 1) + (0 + 1)
+    for name in ("eal", "unary_top_1_oracle_accepted_length", "unary_accept_len"):
+        assert metrics[f"{name}_sum"].item() == pytest.approx(
+            expected_accepted_len_sum
+        ), name
+        assert metrics[f"{name}_total"].item() == 2, name
+    assert not any(f"position_{i}_acc_sum" in metrics for i in (0, 1))
+    assert metrics["position_2_acc_sum"].item() == 1
+    assert metrics["position_3_acc_sum"].item() == 2
+
+
+def test_dual_anchor_selector_loss_decays_from_first_predicted_slot():
+    torch.manual_seed(0)
+    candidate_logits = torch.randn(1, 8, 3)
+    target_positions = torch.randint(0, 3, (1, 8))
+    loss = compute_selector_loss(
+        candidate_logits,
+        target_positions,
+        torch.ones(1, 8),
+        4,
+        gamma=4.0,
+        per_position_loss_weight="fixed-exp-decay",
+        dpace_alpha=0.5,
+        first_predicted_slot=2,
+    )
+    ce = torch.nn.functional.cross_entropy(
+        candidate_logits[0], target_positions[0], reduction="none"
+    )
+    weights = torch.tensor([0.0, 0.0, 1.0, math.exp(-1 / 4.0)] * 2)
+    torch.testing.assert_close(loss, (ce * weights).sum())
 
 
 @pytest.mark.parametrize("all_hits", [False, True])
