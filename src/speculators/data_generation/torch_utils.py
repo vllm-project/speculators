@@ -21,7 +21,7 @@ def set_default_torch_num_threads(num_threads: int | None = None):
         num_threads = 1
 
         try:
-            num_threads = int(os.environ["OMP_NUM_THREADS"])
+            env_threads = int(os.environ["OMP_NUM_THREADS"])
         except KeyError:
             log.debug(
                 f"OMP_NUM_THREADS is not set; "
@@ -32,6 +32,22 @@ def set_default_torch_num_threads(num_threads: int | None = None):
                 f"OMP_NUM_THREADS is invalid; "
                 f"defaulting Torch threads to {num_threads}.",
             )
+        else:
+            if env_threads <= 0:
+                log.warning(
+                    f"OMP_NUM_THREADS is invalid ({env_threads} <= 0); "
+                    f"defaulting Torch threads to {num_threads}.",
+                )
+            else:
+                num_threads = env_threads
+    elif (
+        isinstance(num_threads, bool)
+        or not isinstance(num_threads, int)
+        or num_threads <= 0
+    ):
+        raise ValueError(
+            f"num_threads must be a positive integer, got {num_threads!r}."
+        )
 
     old_num_threads = torch.get_num_threads()
     torch.set_num_threads(num_threads)
