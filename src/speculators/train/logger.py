@@ -205,20 +205,28 @@ class IsRank0Filter(logging.Filter):
             self.rank_attr = "rank"
 
     def _get_rank(self, record):
-        rank = (
-            self.rank_val
-            or getattr(record, self.rank_attr, None)
-            or (isinstance(record.msg, Mapping) and record.msg.get(self.rank_attr))
-            or os.environ.get(self.rank_attr.upper(), None)
-            or (
-                self.rank_attr == "rank"
-                and torch.distributed.is_initialized()
-                and torch.distributed.get_rank()
-            )
-            or 0
-        )
+        if self.rank_val is not None:
+            return int(self.rank_val)
 
-        return int(rank)
+        record_rank = getattr(record, self.rank_attr, None)
+        if record_rank is not None and record_rank != "":
+            return int(record_rank)
+
+        if isinstance(record.msg, Mapping):
+            msg_rank = record.msg.get(self.rank_attr)
+            if msg_rank is not None and msg_rank != "":
+                return int(msg_rank)
+
+        env_rank = os.environ.get(self.rank_attr.upper())
+        if env_rank is not None and env_rank != "":
+            return int(env_rank)
+
+        if self.rank_attr == "rank" and torch.distributed.is_initialized():
+            dist_rank = torch.distributed.get_rank()
+            if dist_rank is not None:
+                return int(dist_rank)
+
+        return 0
 
     def filter(self, record):
         if hasattr(record, "override_rank0_filter") and record.override_rank0_filter:
