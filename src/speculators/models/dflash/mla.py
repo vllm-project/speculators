@@ -33,9 +33,15 @@ def _apply_mla_rope(
     trailing draft block. The upstream helpers expect Q and K of equal length,
     so each side is rotated separately (cheap: ``qk_rope_head_dim`` wide).
     """
+    q_len = q_rot.size(-2)
+    if q_len == 0:
+        if interleave:
+            _, k_rot = apply_rotary_pos_emb_interleave(k_rot, k_rot, cos, sin)
+        else:
+            _, k_rot = apply_rotary_pos_emb(k_rot, k_rot, cos, sin)
+        return q_rot, k_rot
     if not interleave:
         return apply_rotary_pos_emb(q_rot, k_rot, cos, sin)
-    q_len = q_rot.size(-2)
     q_rot, _ = apply_rotary_pos_emb_interleave(
         q_rot, q_rot, cos[..., -q_len:, :], sin[..., -q_len:, :]
     )
@@ -82,6 +88,11 @@ class DFlashMLAAttention(DeepseekV3Attention):
         v_head_dim = (
             self.v_head_dim if self.v_head_dim is not None else self.qk_head_dim
         )
+        if v_head_dim <= 0 or v_head_dim > self.qk_head_dim:
+            raise ValueError(
+                f"v_head_dim ({v_head_dim}) must be positive and <= "
+                f"qk_head_dim ({self.qk_head_dim})."
+            )
 
         if self.q_lora_rank is None:
             if self.q_proj is None:
@@ -97,7 +108,7 @@ class DFlashMLAAttention(DeepseekV3Attention):
                     "when q_lora_rank is set"
                 )
             q = q_b_proj(q_a_layernorm(q_a_proj(hidden_states)))
-        q = q.view(bsz, q_len, -1, self.qk_head_dim).transpose(1, 2)
+        q = q.view(bsz, q_len, self.num_heads, self.qk_head_dim).transpose(1, 2)
         q_pass, q_rot = torch.split(
             q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
@@ -111,7 +122,7 @@ class DFlashMLAAttention(DeepseekV3Attention):
         )
         k_pass = (
             self.kv_b_proj(self.kv_a_layernorm(k_pass))
-            .view(bsz, kv_len, -1, self.qk_nope_head_dim + v_head_dim)
+            .view(bsz, kv_len, self.num_heads, self.qk_nope_head_dim + v_head_dim)
             .transpose(1, 2)
         )
         k_pass, v = torch.split(k_pass, [self.qk_nope_head_dim, v_head_dim], dim=-1)
@@ -139,7 +150,7 @@ class DFlashMLAAttention(DeepseekV3Attention):
         )
         if v_head_dim != self.qk_head_dim:
             attn_output = attn_output[..., :v_head_dim]
-        attn_output = attn_output.reshape(bsz, q_len, -1)
+        attn_output = attn_output.reshape(bsz, q_len, self.num_heads * v_head_dim)
         return self.o_proj(attn_output), attn_weights
 
 
