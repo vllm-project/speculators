@@ -722,6 +722,12 @@ class Trainer:
         *,
         step_callback: Callable[[], None] | None = None,
     ):
+        if (
+            self.config.max_steps is not None
+            and self.global_step >= self.config.max_steps
+        ):
+            return
+
         self.model.train()
         if hasattr(self.train_loader.batch_sampler, "set_epoch"):
             self.train_loader.batch_sampler.set_epoch(epoch)  # type: ignore[union-attr]
@@ -1007,7 +1013,15 @@ class Trainer:
     @with_graceful_shutdown()
     def run_training(self):
         n_epochs = self.config.num_epochs
+        max_steps = self.config.max_steps
         for epoch in range(self.current_epoch, n_epochs):
+            if max_steps is not None and self.global_step >= max_steps:
+                root_logger.info(
+                    f"Reached max_steps ({self.global_step}/{max_steps}); "
+                    "stopping training before remaining epochs."
+                )
+                break
+
             root_logger.info(f"Training epoch {epoch + 1}/{n_epochs} started")
             self.train_epoch(epoch)
             root_logger.info(f"Training epoch {epoch + 1}/{n_epochs} completed")
@@ -1036,3 +1050,10 @@ class Trainer:
 
             if self.is_distributed:
                 dist.barrier()
+
+            if max_steps is not None and self.global_step >= max_steps:
+                root_logger.info(
+                    f"Reached max_steps ({self.global_step}/{max_steps}); "
+                    "stopping training."
+                )
+                break
