@@ -435,3 +435,48 @@ def test_bad_record_does_not_discard_valid_records(tmp_path):
         handle.write("{\n")
     assert not evaluate.summarize_output_directory(tmp_path, "acceptance")
     assert read_csv(tmp_path)[0]["acceptance_length"] == "2.5"
+
+
+def test_failed_records_with_null_metrics_bucket_as_unknown(tmp_path):
+    valid_record = request_record(tokens=100)
+    null_metrics = {
+        "metadata": {"benchmark_phase": "profiling", "conversation_id": "err1"},
+        "error": {"code": 500, "msg": "boom"},
+        "metrics": None,
+    }
+    null_metric_entry = {
+        "metadata": {"benchmark_phase": "profiling", "conversation_id": "err2"},
+        "error": {"code": 500, "msg": "boom"},
+        "metrics": {"error_isl": None},
+    }
+    write_report(
+        tmp_path,
+        [valid_record, null_metrics, null_metric_entry],
+        request_count={"avg": 1},
+        spec_decode_acceptance_length={"count": 1},
+        error_request_count={"avg": 2},
+    )
+    assert not evaluate.summarize_output_directory(tmp_path, "acceptance")
+    assert read_csv(tmp_path)[0]["acceptance_length"] == "2.5"
+    rows = read_csv(tmp_path, "acceptance_by_prompt_length.csv")
+    assert [(row["prompt_length"], row["requests"]) for row in rows] == [
+        ("0-8192", "1"),
+        ("unknown", "2"),
+    ]
+    assert rows[-1]["acceptance_length"] == ""
+
+
+def test_null_metrics_on_non_failed_record_marks_run_invalid(tmp_path):
+    valid_record = request_record(tokens=100)
+    malformed = {
+        "metadata": {"benchmark_phase": "profiling", "conversation_id": "bad"},
+        "metrics": None,
+    }
+    write_report(
+        tmp_path,
+        [valid_record, malformed],
+        request_count={"avg": 1},
+        spec_decode_acceptance_length={"count": 1},
+    )
+    assert not evaluate.summarize_output_directory(tmp_path, "acceptance")
+    assert read_csv(tmp_path)[0]["acceptance_length"] == "2.5"

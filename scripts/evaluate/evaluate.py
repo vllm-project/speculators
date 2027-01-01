@@ -141,8 +141,26 @@ def summarize_acceptance_run(
                 if record["metadata"]["benchmark_phase"] != "profiling":
                     continue
                 failed = bool(record.get("error"))
-                token_metric = "error_isl" if failed else "input_sequence_length"
-                tokens = record["metrics"].get(token_metric, {}).get("value")
+                record_metrics = record["metrics"]
+                if failed and record_metrics is None:
+                    tokens = None
+                elif isinstance(record_metrics, dict):
+                    token_metric = "error_isl" if failed else "input_sequence_length"
+                    metric_entry = record_metrics.get(token_metric)
+                    if metric_entry is None:
+                        tokens = None
+                    elif isinstance(metric_entry, dict):
+                        tokens = metric_entry.get("value")
+                    else:
+                        raise TypeError(
+                            f"Expected dict for metric {token_metric!r}, "
+                            f"got {type(metric_entry).__name__}"
+                        )
+                else:
+                    raise TypeError(
+                        "Expected dict for record metrics, "
+                        f"got {type(record_metrics).__name__}"
+                    )
                 bucket = prompt_bin(tokens)
                 spec = None if failed else record.get("spec_decode_acceptance")
                 metrics.append(spec)
