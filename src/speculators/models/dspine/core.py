@@ -114,6 +114,11 @@ class DSpineDraftModel(DFlashDraftModel):
     @staticmethod
     def get_trainer_kwargs(**kwargs) -> tuple[dict, dict]:
         """Return paper-specific loss and curriculum settings."""
+        if kwargs.get("loss_implementation", "fused") == "fused_linear":
+            raise ValueError(
+                "loss_implementation='fused_linear' is only supported by DFlash; "
+                "use 'fused' or 'eager' for this model"
+            )
         shared = {
             "gamma": kwargs.get("dflash_decay_gamma", 4.0),
             "max_anchors": kwargs.get("max_anchors", 512),
@@ -159,8 +164,14 @@ class DSpineDraftModel(DFlashDraftModel):
         max_anchors: int = 512,
         global_step: int = 0,
         total_training_steps: int = 1,
+        fused_linear: bool = False,
         **kwargs,
     ) -> tuple[None, torch.Tensor, dict[str, Any]]:
+        if fused_linear:
+            raise ValueError(
+                "loss_implementation='fused_linear' is only supported by DFlash; "
+                "use 'fused' or 'eager' for this model"
+            )
         return super().forward(
             hidden_states,
             input_ids,
