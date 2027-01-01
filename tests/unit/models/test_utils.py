@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from transformers import PretrainedConfig
+from transformers import LlamaConfig, PretrainedConfig
+from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
 
 from speculators.models.utils import (
     flatten_rope_parameters,
@@ -90,6 +91,40 @@ def test_flatten_rope_parameters_already_flat():
     )
     result = flatten_rope_parameters(config)
     assert result is config
+
+
+@pytest.mark.smoke
+def test_flatten_rope_parameters_full_attention_only():
+    config = _fake_verifier(
+        rope_parameters={
+            "full_attention": {"rope_type": "default", "rope_theta": 500000.0},
+        }
+    )
+    result = flatten_rope_parameters(config)
+    assert result is not config
+    assert result.rope_parameters == {"rope_type": "default", "rope_theta": 500000.0}
+
+
+@pytest.mark.smoke
+def test_flatten_rope_parameters_full_attention_enables_rotary_embedding():
+    config = LlamaConfig(
+        hidden_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        intermediate_size=32,
+        vocab_size=64,
+        max_position_embeddings=128,
+    )
+    config.rope_parameters = {
+        "full_attention": {"rope_type": "default", "rope_theta": 500000.0},
+    }
+
+    flat = flatten_rope_parameters(config)
+    rotary = LlamaRotaryEmbedding(flat)  # type: ignore[arg-type]
+    assert rotary.rope_type == "default"
+    assert rotary.inv_freq.shape == (4,)
+    assert flat.rope_parameters == {"rope_type": "default", "rope_theta": 500000.0}
 
 
 @pytest.mark.smoke

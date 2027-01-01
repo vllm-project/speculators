@@ -208,14 +208,19 @@ def flatten_rope_parameters(config: PretrainedConfig) -> PretrainedConfig:
     Models like Laguna store separate rope configs per layer type
     (``sliding_attention``, ``full_attention``). Rotary embedding classes expect
     a flat dict with ``rope_type``/``rope_theta`` at the top level. This helper
-    selects the ``sliding_attention`` variant when nested parameters are detected
-    and returns a deep-copied config; otherwise returns the original unchanged.
+    selects the ``sliding_attention`` variant (falling back to ``full_attention``)
+    when nested parameters are detected and returns a deep-copied config;
+    otherwise returns the original unchanged.
     """
     rope_params = getattr(config, "rope_parameters", None)
-    if not rope_params or "sliding_attention" not in rope_params:
+    if not isinstance(rope_params, dict):
         return config
-    config = deepcopy(config)
-    config.rope_parameters = rope_params["sliding_attention"]
+    for layer_type in ("sliding_attention", "full_attention"):
+        candidate = rope_params.get(layer_type)
+        if isinstance(candidate, dict):
+            config = deepcopy(config)
+            config.rope_parameters = deepcopy(candidate)
+            return config
     return config
 
 
