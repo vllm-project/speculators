@@ -1,7 +1,7 @@
 [build-system]
 requires = [
     "setuptools >= 84.0.0",
-    "setuptools-git-versioning>=2.0,<4",
+    "setuptools-git-versioning>=3.2.2,<4",
 ]
 build-backend = "setuptools.build_meta"
 
@@ -90,7 +90,7 @@ dev = [
     # build
     "build>=1.6.1",
     "setuptools>=84.0.0",
-    "setuptools-git-versioning>=2.0,<4",
+    "setuptools-git-versioning>=3.2.2,<4",
 
     # docs build
     "mike~=2.2.0",
