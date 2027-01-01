@@ -321,39 +321,41 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
             draft_tokens.append(input_ids.detach().clone())
             # shape: [1, total_seq_len]
 
-            # Teacher forcing: feed the ground-truth tokens (already in the verifier
-            # vocabulary) into the next TTT step instead of the draft's own
-            # predictions. Shift left by 1 + ttt_step and right-pad with 0; the padded
-            # positions produce logits that no longer line up with
-            # verifier_last_hidden_states and are sliced out of the loss (see
-            # align_for_step).
-            input_ids = torch.cat(
-                [
-                    original_input_ids[:, 1 + ttt_step :],
-                    original_input_ids.new_zeros(1, 1 + ttt_step),
-                ],
-                dim=-1,
-            )
-            # shape: [1, total_seq_len]
+            if ttt_step + 1 < ttt_steps:
+                # Teacher forcing: feed the ground-truth tokens (already in the verifier
+                # vocabulary) into the next TTT step instead of the draft's own
+                # predictions. Shift left by 1 + ttt_step (clamped to total_seq_len)
+                # and right-pad with 0; the padded positions produce logits that no
+                # longer line up with verifier_last_hidden_states and are sliced out
+                # of the loss (see align_for_step).
+                shift = min(1 + ttt_step, total_seq_len)
+                input_ids = torch.cat(
+                    [
+                        original_input_ids[:, shift:],
+                        original_input_ids.new_zeros(1, shift),
+                    ],
+                    dim=-1,
+                )
+                # shape: [1, total_seq_len]
 
-            if self._attn_impl == "simple_flex_attention":
-                if full_attn_mask is not None:
-                    full_attn_mask = extend_mask_for_draft_tokens(full_attn_mask)
-                if sliding_window_attn_mask is not None:
-                    sliding_window_attn_mask = extend_mask_for_draft_tokens(
-                        sliding_window_attn_mask
-                    )
-            else:
-                if full_attn_mask is not None:
-                    full_attn_mask = extend_dense_mask_for_draft_tokens(
-                        full_attn_mask, total_seq_len
-                    )
-                if sliding_window_attn_mask is not None:
-                    sliding_window_attn_mask = extend_dense_mask_for_draft_tokens(
-                        sliding_window_attn_mask, total_seq_len
-                    )
-            position_ids = position_ids + 1
-            # shape: [1, total_seq_len]
+                if self._attn_impl == "simple_flex_attention":
+                    if full_attn_mask is not None:
+                        full_attn_mask = extend_mask_for_draft_tokens(full_attn_mask)
+                    if sliding_window_attn_mask is not None:
+                        sliding_window_attn_mask = extend_mask_for_draft_tokens(
+                            sliding_window_attn_mask
+                        )
+                else:
+                    if full_attn_mask is not None:
+                        full_attn_mask = extend_dense_mask_for_draft_tokens(
+                            full_attn_mask, total_seq_len
+                        )
+                    if sliding_window_attn_mask is not None:
+                        sliding_window_attn_mask = extend_dense_mask_for_draft_tokens(
+                            sliding_window_attn_mask, total_seq_len
+                        )
+                position_ids = position_ids + 1
+                # shape: [1, total_seq_len]
 
         if return_loss:
             metrics["loss_sum"] = loss.detach()
