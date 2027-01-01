@@ -32,12 +32,16 @@ def atomic_write(path: Path, content: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}_", suffix=".tmp")
     tmp_path = Path(tmp)
     try:
-        with os.fdopen(fd, "w") as f:
+        try:
+            f = os.fdopen(fd, "w")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
             f.write(content)
         tmp_path.replace(path)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        tmp_path.unlink(missing_ok=True)
 
 
 def pkg_version(name: str) -> str:
@@ -87,6 +91,8 @@ def git_sha(repo_root: Path | None) -> str:
             timeout=5,
             check=False,
         )
+        if result.returncode != 0:
+            return "unknown"
         return result.stdout.strip() or "unknown"
     except (OSError, subprocess.TimeoutExpired):
         return "unknown"
