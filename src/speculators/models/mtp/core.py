@@ -285,6 +285,31 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             return extend_mask_for_draft_tokens(mask)
         return extend_dense_mask_for_draft_tokens(mask, seq_len)
 
+    def _zero_grad_loss(self, device: torch.device) -> torch.Tensor:
+        """Return a zero scalar connected to trainable parameters for backward/DDP."""
+        loss = torch.tensor(0.0, device=device)
+        if torch.is_grad_enabled():
+            for param in self.parameters():
+                if param.requires_grad and param.numel() > 0:
+                    loss = loss + param.reshape(-1)[0].float() * 0.0
+        return loss
+
+    @staticmethod
+    def _record_skipped_steps(
+        metrics: dict[str, float | torch.Tensor],
+        effective_steps: int,
+        num_steps: int,
+        zero_loss: torch.Tensor,
+        device: torch.device,
+    ) -> None:
+        zero_count = torch.zeros((), device=device, dtype=torch.int64)
+        for step in range(effective_steps, num_steps):
+            metrics[f"loss_step_{step}"] = zero_loss
+            metrics[f"accept_pos_{step + 1}_sum"] = zero_count
+            metrics[f"accept_pos_{step + 1}_total"] = zero_count
+            metrics[f"step_{step + 1}_acc_sum"] = zero_count
+            metrics[f"step_{step + 1}_acc_total"] = zero_count
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -340,14 +365,11 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         metrics: dict[str, float | torch.Tensor] = {}
         effective_steps = min(num_steps, max(0, seq_len - 2))
         if effective_steps < num_steps:
-            zero_count = torch.zeros((), device=device, dtype=torch.int64)
-            for step in range(effective_steps, num_steps):
-                metrics[f"loss_step_{step}"] = total_loss.detach()
-                metrics[f"accept_pos_{step + 1}_sum"] = zero_count
-                metrics[f"accept_pos_{step + 1}_total"] = zero_count
-                metrics[f"step_{step + 1}_acc_sum"] = zero_count
-                metrics[f"step_{step + 1}_acc_total"] = zero_count
+            self._record_skipped_steps(
+                metrics, effective_steps, num_steps, total_loss.detach(), device
+            )
         if effective_steps == 0:
+            total_loss = self._zero_grad_loss(device)
             metrics["loss_sum"] = total_loss.detach()
             metrics["loss_total"] = loss_total
             return (draft_tokens, total_loss, metrics)
