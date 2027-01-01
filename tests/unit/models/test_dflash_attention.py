@@ -142,7 +142,7 @@ def test_create_mask_each_query_sees_its_own_block():
 
 @pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize("anchor", [2, 7, 12])
-@pytest.mark.parametrize("window", [8, 16])
+@pytest.mark.parametrize("window", [1, 4, 8, 16])
 @pytest.mark.parametrize("lengths", [[20], [10, 10]])
 def test_sliding_window_matches_serving(anchor, window, is_causal, lengths):
     """The prefix and synthetic keys share the FlashAttention per-query window."""
