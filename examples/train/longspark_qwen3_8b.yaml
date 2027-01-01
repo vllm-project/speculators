@@ -1,0 +1,36 @@
+# python -m speculators.train --config examples/train/longspark_qwen3_8b.yaml
+# One process on CUDA or Ascend with torch_npu. No serving backend is needed.
+# Each JSONL row is one unpadded sequence with equal-length integer arrays
+# input_ids and loss_mask. Mark assistant tokens with 1 and prompt tokens with 0.
+# One document per microbatch, constant LR, final draft export only.
+train:
+  speculator_type: longspark
+  verifier:
+    verifier_name_or_path: Qwen/Qwen3-8B
+  draft:
+    target_layer_ids: [0, 9, 18, 26, 35]
+    mask_token_id: 151669
+  data:
+    data_path: train.jsonl
+    total_seq_len: 4096
+    hidden_states_dtype: bfloat16
+    max_anchors: 512
+  dflash:
+    block_size: 7
+    dflash_decay_gamma: 4.0
+  dspark:
+    markov_rank: 256
+  longspark:
+    global_memory_slots: 16
+    recent_kv_window: 256
+  loss:
+    # TV = L1 / 2, so this gives 0.1 CE + 0.9 probability L1.
+    loss_fn: '{"ce": 0.1, "tv": 1.8}'
+  optimizer:
+    optimizer: adamw
+    optimizer_implementation: eager
+    lr: 0.0001
+  trainer:
+    gradient_checkpointing: false
+    save_path: outputs/longspark-qwen3-8b
+    epochs: 1

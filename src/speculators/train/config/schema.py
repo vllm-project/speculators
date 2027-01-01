@@ -583,6 +583,13 @@ class DFlash2Args(_Group):
     )
 
 
+class LongSparkArgs(_Group):
+    """LongSpark attention over frozen verifier K/V."""
+
+    global_memory_slots: int = Field(default=16, gt=0)
+    recent_kv_window: int = Field(default=256, gt=0)
+
+
 class DSparkArgs(_Group):
     """DSpark-exclusive heads (sequential Markov head + confidence head)."""
 
@@ -712,6 +719,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "dflash": DFlashArgs,
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
+    "longspark": LongSparkArgs,
     "dspine": DSpineArgs,
     "xpress": XPressArgs,
     "lilicorr": LiLiCorrArgs,
@@ -726,6 +734,8 @@ _GROUPS: dict[str, type[_Group]] = {
 _DEFAULT_LOSS_FN: dict[str, str] = {
     "dflash": "ce",
     "lilicorr": "ce",
+    # TV is half the probability L1 distance.
+    "longspark": '{"ce": 0.1, "tv": 1.8}',
     "xpress": '{"ce": 0.1, "tv": 0.9}',
 }
 
@@ -812,7 +822,8 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, dspine, xpress, lilicorr, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, longspark, dspine, xpress, "
+        "lilicorr, peagle, mtp).",
     )
     dry_run: bool = Field(
         default=False,
@@ -838,6 +849,7 @@ class TrainConfig(BaseSettings):
     logging: LoggingArgs = Field(default_factory=LoggingArgs)
     dflash: DFlashArgs = Field(default_factory=DFlashArgs)
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
+    longspark: LongSparkArgs = Field(default_factory=LongSparkArgs)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
     dspine: DSpineArgs = Field(default_factory=DSpineArgs)
     xpress: XPressArgs = Field(default_factory=XPressArgs)
@@ -879,6 +891,7 @@ class TrainConfig(BaseSettings):
         is_dflash = self.speculator_type == "dflash"
         is_dflash_family = self.speculator_type in {
             "dflash",
+            "longspark",
             "dspark",
             "dflash2",
             "xpress",
@@ -896,7 +909,12 @@ class TrainConfig(BaseSettings):
         if self.optimizer.muon_lr is None:
             self.optimizer.muon_lr = self.optimizer.lr
         if self.draft.num_layers is None:
-            self.draft.num_layers = 5 if is_dflash_family else 1
+            ids = (
+                self.draft.target_layer_ids
+                if self.speculator_type == "longspark"
+                else None
+            )
+            self.draft.num_layers = len(ids) if ids else (5 if is_dflash_family else 1)
         if self.dflash.per_position_loss_weight is None:
             self.dflash.per_position_loss_weight = (
                 "dpace" if is_dflash else "fixed-exp-decay"
@@ -904,7 +922,7 @@ class TrainConfig(BaseSettings):
         if self.loss.loss_fn is None:
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
         if self.dflash.block_size is None:
-            self.dflash.block_size = 8
+            self.dflash.block_size = 7 if self.speculator_type == "longspark" else 8
         return self
 
     @model_validator(mode="after")

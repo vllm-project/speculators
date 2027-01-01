@@ -726,6 +726,12 @@ def main(cfg: TrainConfig):  # noqa: C901
 
     # Setup logging
     setup_root_logger()
+    if cfg.speculator_type == "longspark":
+        # LongSpark captures K/V and hidden states together on the training device.
+        from speculators.train.longspark import train_longspark  # noqa: PLC0415
+
+        train_longspark(cfg)
+        return
     setup_metric_logger(
         loggers=args.logger, run_name=args.run_name, output_dir=args.log_dir
     )

@@ -94,10 +94,11 @@ REQUIRED_FLAGS: dict[str, str] = _required_flags()
 # architecture knobs remain in their own groups. eagle3 uses no group.
 _ALGORITHM_GROUP_USERS: dict[str, frozenset[str]] = {
     "dflash": frozenset(
-        {"dflash", "dflash2", "dspark", "dspine", "xpress", "lilicorr"}
+        {"dflash", "dflash2", "dspark", "dspine", "xpress", "lilicorr", "longspark"}
     ),
     "dflash2": frozenset({"dflash2"}),
-    "dspark": frozenset({"dspark"}),
+    "dspark": frozenset({"dspark", "longspark"}),
+    "longspark": frozenset({"longspark"}),
     "dspine": frozenset({"dspine"}),
     "xpress": frozenset({"xpress"}),
     "lilicorr": frozenset({"lilicorr"}),
