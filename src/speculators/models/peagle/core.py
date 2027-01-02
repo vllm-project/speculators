@@ -3,18 +3,72 @@
 from typing import ClassVar
 
 import torch
+from torch.nn.attention.flex_attention import create_block_mask, create_mask
 from transformers import PretrainedConfig
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.losses import LossConfig, resolve_loss_config
 from speculators.model import SpeculatorModel
+from speculators.models.attention import create_float_mask
 from speculators.models.eagle3.core import Eagle3DraftModel
-from speculators.models.peagle.attention import create_peagle_mask_mod
+from speculators.models.peagle.attention import (
+    create_peagle_block_mask,
+    create_peagle_float_mask,
+    create_peagle_mask,
+    create_peagle_mask_mod,
+)
 from speculators.models.peagle.config import PEagleSpeculatorConfig
 from speculators.models.peagle.data import generate_cod_sample_indices
 from speculators.models.peagle.metrics import compute_metrics
 from speculators.models.utils import conditional_torch_compile, resolve_target_layer_ids
 from speculators.proposals.greedy import GreedyTokenProposalConfig
+
+
+def _build_peagle_attn_mask(
+    create_mask_fn,
+    anchor_pos: torch.Tensor,
+    depth: torch.Tensor,
+    document_ids: torch.Tensor,
+    device: torch.device,
+    sliding_window: int | None = None,
+):
+    if not torch.compiler.is_compiling():
+        if create_mask_fn is create_block_mask:
+            return create_peagle_block_mask(
+                anchor_pos=anchor_pos,
+                depth=depth,
+                document_ids=document_ids,
+                sliding_window=sliding_window,
+            )
+        if create_mask_fn is create_mask:
+            return create_peagle_mask(
+                anchor_pos=anchor_pos,
+                depth=depth,
+                document_ids=document_ids,
+                sliding_window=sliding_window,
+            )
+        if create_mask_fn is create_float_mask:
+            return create_peagle_float_mask(
+                anchor_pos=anchor_pos,
+                depth=depth,
+                document_ids=document_ids,
+                sliding_window=sliding_window,
+            )
+    mask_mod = create_peagle_mask_mod(
+        anchor_pos=anchor_pos,
+        depth=depth,
+        document_ids=document_ids,
+        sliding_window=sliding_window,
+    )
+    total_sampled = anchor_pos.shape[0]
+    return create_mask_fn(
+        mask_mod,
+        B=None,
+        H=None,
+        Q_LEN=total_sampled,
+        KV_LEN=total_sampled,
+        device=device,
+    )
 
 
 @SpeculatorModel.register("peagle")
@@ -101,16 +155,18 @@ class PEagleDraftModel(Eagle3DraftModel):
             down_sample_ratio_min=down_sample_ratio_min,
             max_anchors=max_anchors,
         )
-        total_sampled = anchor_pos.shape[0]
 
         orig_positions = anchor_pos + depth
         is_depth_0 = depth == 0  # [total_sampled]
+
+        if self.mask_token_id is None:
+            raise ValueError("mask_token_id required for P-EAGLE training")
 
         # Build sampled input_ids: real tokens for depth 0, mask for others
         sampled_ids = torch.where(
             is_depth_0,
             input_ids[0, orig_positions],
-            torch.tensor(self.mask_token_id, dtype=input_ids.dtype, device=device),
+            self.mask_token_id,
         ).unsqueeze(0)  # [1, total_sampled]
         inputs_embeds = self.embed_tokens(sampled_ids).to(
             hidden_states.dtype
@@ -145,25 +201,26 @@ class PEagleDraftModel(Eagle3DraftModel):
 
         doc_ids_1d = document_ids.squeeze(0).to(device)
 
-        def _build_attn_mask(sliding_window=None):
-            mask_mod = create_peagle_mask_mod(
-                anchor_pos=anchor_pos,
-                depth=depth,
-                document_ids=doc_ids_1d,
-                sliding_window=sliding_window,
+        full_attn_mask = (
+            _build_peagle_attn_mask(
+                self._create_mask_fn,
+                anchor_pos,
+                depth,
+                doc_ids_1d,
+                device,
             )
-            return self._create_mask_fn(
-                mask_mod,
-                B=None,
-                H=None,
-                Q_LEN=total_sampled,
-                KV_LEN=total_sampled,
-                device=device,
-            )
-
-        full_attn_mask = _build_attn_mask() if self.uses_full_attn else None
+            if self.uses_full_attn
+            else None
+        )
         sliding_window_attn_mask = (
-            _build_attn_mask(self.sliding_window)
+            _build_peagle_attn_mask(
+                self._create_mask_fn,
+                anchor_pos,
+                depth,
+                doc_ids_1d,
+                device,
+                self.sliding_window,
+            )
             if self.uses_sliding_window_attn
             else None
         )

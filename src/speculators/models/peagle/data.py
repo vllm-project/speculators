@@ -35,7 +35,12 @@ def generate_cod_sample_indices(
     """
     loss_mask = loss_mask.squeeze(0)
     device = loss_mask.device
-    all_valid_indices = torch.where(loss_mask == 1)[0]
+    if seq_length == 0:
+        empty = torch.empty(0, dtype=torch.long, device=device)
+        return empty, empty.clone()
+
+    valid_mask = loss_mask == 1
+    all_valid_indices = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
 
     if max_anchors is not None and all_valid_indices.shape[0] > max_anchors:
         perm = torch.randperm(all_valid_indices.shape[0], device=device)[:max_anchors]
@@ -67,10 +72,10 @@ def generate_cod_sample_indices(
 
         # Build candidate pool for next depth: shift by +1 (next-token targets),
         next_candidates = (sampled_idx + 1) % seq_length
+        keep = valid_mask[next_candidates]
         if filter_position_zero:
-            next_candidates = next_candidates[next_candidates != 0]
-        mask = torch.isin(next_candidates, all_valid_indices)
-        prev_indices = next_candidates[mask]
+            keep = keep & (next_candidates != 0)
+        prev_indices = next_candidates[keep]
 
         sample_indices.append(sampled_idx - d)
         n_per_depth.append(sampled_idx.shape[0])
