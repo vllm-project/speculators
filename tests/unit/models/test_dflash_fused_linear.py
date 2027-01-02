@@ -197,7 +197,7 @@ def test_grad_mode_reaches_fused_linear(monkeypatch):
 @requires_gpu
 @pytest.mark.parametrize("sample_from_anchor", [False, True])
 def test_recomputed_targets_cover_the_full_sequence_branch(sample_from_anchor):
-    """max_anchors * block == seq_len takes DFlash's full-sequence target branch
+    """max_anchors * block > seq_len takes DFlash's full-sequence target branch
     (roll then gather); the recompute path gathers verifier rows first."""
     model = _model(sample_from_anchor, torch.float32)
     with torch.compiler.set_stance("force_eager"):
@@ -208,7 +208,7 @@ def test_recomputed_targets_cover_the_full_sequence_branch(sample_from_anchor):
             "fixed-exp-decay",
             1e-5,
             1e-3,
-            max_anchors=SEQ_LEN // BLOCK,
+            max_anchors=SEQ_LEN // BLOCK + 1,
         )
 
 
