@@ -1,6 +1,6 @@
 # Algorithms
 
-Speculators supports nine speculative decoding algorithms. When paired with lossless verification, speculative decoding preserves the target model’s output distribution.
+Speculators supports ten speculative decoding algorithms. When paired with lossless verification, speculative decoding preserves the target model’s output distribution.
 
 ## [Eagle-3](eagle3.md)
 
@@ -21,6 +21,10 @@ Adds local dynamic convolutions and a predecessor-conditioned candidate selector
 ## [DSpark](dspark.md)
 
 Extends DFlash with a Markov head for intra-block token dependencies and a confidence head predicting per-position acceptance. Newest, with support improving rapidly.
+
+## [LongSpark](longspark.md)
+
+Combines a fixed number of memory slots that summarize the full prefix with a sliding window of recent verifier keys and values. Supports single-device training.
 
 ## [XPress](xpress.md)
 
