@@ -64,6 +64,64 @@ def test_check_hidden_states_reports_inf_float8_e5m2():
         )
 
 
+def test_check_hidden_states_accepts_empty_sequence():
+    check_hidden_states(
+        {
+            "token_ids": torch.empty(0, dtype=torch.int64),
+            "hidden_states": torch.empty(0, 4, 2, dtype=torch.bfloat16),
+        },
+        [],
+    )
+    check_hidden_states(
+        {
+            "token_ids": torch.empty(0, dtype=torch.int64),
+            "hidden_states": torch.empty(0, 4, 2, dtype=torch.float8_e4m3fn),
+        },
+        [],
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("numel", [3, 7, 8, 17, 64])
+def test_check_hidden_states_fp8_tail_and_noncontiguous(dtype, numel):
+    # Cover SWAR 8-byte word boundaries (< 8, exact 8, non-multiple of 8) and
+    # non-contiguous views.
+    hs = torch.zeros(1, numel, dtype=torch.float32).to(dtype)
+    check_hidden_states(
+        {"token_ids": torch.zeros(1, dtype=torch.int64), "hidden_states": hs}, [0]
+    )
+
+    hs_nc = torch.zeros(2, numel, dtype=torch.float32).to(dtype).t()
+    hs_nc[-1, -1] = torch.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        check_hidden_states(
+            {"token_ids": torch.arange(numel), "hidden_states": hs_nc},
+            list(range(numel)),
+        )
+
+
+def test_check_hidden_states_fp8_e5m2_neg_inf():
+    hidden_states = torch.zeros(3, 4, 2, dtype=torch.float32)
+    hidden_states[-1, -1, -1] = -torch.inf
+
+    with pytest.raises(ValueError, match=r"min=-inf"):
+        check_hidden_states(
+            {
+                "token_ids": torch.tensor([1, 2, 3]),
+                "hidden_states": hidden_states.to(torch.float8_e5m2),
+            },
+            [1, 2, 3],
+        )
+
+
+def test_get_existing_hidden_state_indices_deduplicates_padded_names(tmp_path):
+    (tmp_path / "hs_1.safetensors").touch()
+    (tmp_path / "hs_01.safetensors").touch()
+    (tmp_path / "hs_2.safetensors").touch()
+
+    assert get_existing_hidden_state_indices(tmp_path) == [1, 2]
+
+
 # ===== get_indices_to_process Tests =====
 
 
