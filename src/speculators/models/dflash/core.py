@@ -433,12 +433,18 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             # below: RMSNorm and the head are per-row, and
             # roll(x, 1)[i] == x[(i - 1) % T]. Without the head, or with fewer
             # block positions than base positions, gather first.
-            if not project or block_positions.numel() < total_seq_len:
+            if not project or block_positions.numel() <= total_seq_len:
                 target_indices = (
                     block_positions
                     if self.config.sample_from_anchor
                     else (block_positions - 1) % total_seq_len
                 )
+                if project and block_positions.numel() == total_seq_len:
+                    # Preserve norm order and projection shape, but gather
+                    # hidden rows instead of vocabulary-sized logits.
+                    hidden = self.verifier_norm(verifier_last_hidden_states)
+                    return self.verifier_lm_head(hidden.index_select(1, target_indices))
+
                 hidden = self.verifier_norm(
                     verifier_last_hidden_states[:, target_indices]
                 )
