@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from speculators.provenance import (
     atomic_write,
@@ -31,6 +36,37 @@ class TestAtomicWrite:
     def test_no_leftover_tmp_files(self, tmp_path: Path):
         dest = tmp_path / "out.txt"
         atomic_write(dest, "data")
+        tmp_files = [f for f in tmp_path.iterdir() if f.name.startswith(".")]
+        assert tmp_files == []
+
+    def test_closes_fd_and_cleans_up_on_fdopen_error(self, tmp_path: Path):
+        dest = tmp_path / "out.txt"
+        real_mkstemp = tempfile.mkstemp
+        opened_fds: list[int] = []
+
+        def tracking_mkstemp(*args, **kwargs):
+            fd, name = real_mkstemp(*args, **kwargs)
+            opened_fds.append(fd)
+            return fd, name
+
+        with (
+            patch(
+                "speculators.provenance.tempfile.mkstemp", side_effect=tracking_mkstemp
+            ),
+            patch(
+                "speculators.provenance.os.fdopen", side_effect=OSError("fdopen failed")
+            ),
+            pytest.raises(OSError, match="fdopen failed"),
+        ):
+            atomic_write(dest, "data")
+
+        assert len(opened_fds) == 1
+        try:
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                os.fstat(opened_fds[0])
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(opened_fds[0])
         tmp_files = [f for f in tmp_path.iterdir() if f.name.startswith(".")]
         assert tmp_files == []
 
@@ -87,6 +123,28 @@ class TestGitSha:
             side_effect=subprocess.TimeoutExpired("git", 5),
         ):
             assert git_sha(Path("/tmp")) == "unknown"
+
+    def test_nonzero_returncode_returns_unknown(self):
+        completed = subprocess.CompletedProcess(
+            ["git", "rev-parse", "HEAD"],
+            128,
+            stdout="HEAD\n",
+            stderr="fatal: ambiguous argument 'HEAD'",
+        )
+        with patch("speculators.provenance.subprocess.run", return_value=completed):
+            assert git_sha(Path("/tmp")) == "unknown"
+
+    def test_unborn_head_returns_unknown(self, tmp_path: Path):
+        repo = tmp_path / "empty_repo"
+        repo.mkdir()
+        subprocess.run(
+            ["git", "init"],  # noqa: S607
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert git_sha(repo) == "unknown"
 
 
 class TestGitDiff:
