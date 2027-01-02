@@ -726,12 +726,6 @@ def main(cfg: TrainConfig):  # noqa: C901
 
     # Setup logging
     setup_root_logger()
-    if cfg.speculator_type == "longspark":
-        # LongSpark captures K/V and hidden states together on the training device.
-        from speculators.train.longspark import train_longspark  # noqa: PLC0415
-
-        train_longspark(cfg)
-        return
     setup_metric_logger(
         loggers=args.logger, run_name=args.run_name, output_dir=args.log_dir
     )
@@ -741,6 +735,22 @@ def main(cfg: TrainConfig):  # noqa: C901
 
     # Publish train config to metric backends that support hyperparameter logging
     log_run_config(cfg)
+
+    if cfg.speculator_type == "longspark":
+        from speculators.train.longspark import build_longspark  # noqa: PLC0415
+
+        try:
+            draft, loader, call = build_longspark(cfg)
+            if get_rank() == 0:
+                cfg.save(cfg.trainer.save_path)
+            if not cfg.dry_run:
+                config = build_trainer_config(cfg, call, None)
+                Trainer(draft, config, loader).run_training()
+            if get_rank() == 0:
+                draft.save_pretrained(cfg.trainer.save_path)
+        finally:
+            maybe_destroy_distributed()
+        return
 
     if args.fsdp_shard and not is_distributed():
         raise ValueError(

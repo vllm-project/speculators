@@ -1,6 +1,6 @@
 # train
 
-Trains speculator models using either online or offline hidden states. Supports single-GPU and multi-GPU distributed training. [LongSpark](../user_guide/algorithms/longspark.md) requires a single process on one device.
+Trains speculator models using either online or offline hidden states. Supports single-GPU and multi-GPU distributed training.
 
 ## Basic Usage
 

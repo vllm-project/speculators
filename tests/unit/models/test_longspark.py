@@ -1,7 +1,10 @@
 """LongSpark training, reference checkpoint and kernel parity tests."""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -23,8 +26,10 @@ from speculators.models.longspark.training import (
     LongSparkTrainingModel,
     objective,
 )
+from speculators.train import longspark
 from speculators.train.cli import main
 from speculators.train.config import TrainConfig
+from tests.conftest import requires_multi_gpu
 
 
 def tiny_model():
@@ -559,8 +564,29 @@ def test_recent_cpu_matches_dense_gradient():
     )
 
 
-def test_online_training_cli(tmp_path, monkeypatch):
-    """The shipped recipe should work without hidden-state files or a server."""
+def test_document_shards(tmp_path, monkeypatch):
+    """Filter before sharding and drop the unmatched final document."""
+    path = tmp_path / "train.jsonl"
+    with path.open("w") as stream:
+        for i in range(6):
+            row = {"input_ids": [i] * 9, "loss_mask": [int(i != 1)] * 9}
+            stream.write(json.dumps(row) + "\n")
+
+    data = SimpleNamespace(data_path=path, total_seq_len=9)
+    draft = SimpleNamespace(block_size=7, target_layer_ids=[0])
+    target = SimpleNamespace(device="cpu")
+    monkeypatch.setattr(longspark, "get_dp_size", lambda: 2)
+    monkeypatch.setattr(longspark, "capture_target_features", lambda *_: {})
+    for rank, expected in enumerate(([0, 3], [2, 4])):
+        monkeypatch.setattr(longspark, "get_dp_rank", lambda r=rank: r)
+        docs = longspark._Documents(SimpleNamespace(data=data), draft, target)
+        assert len(docs) == len(expected)
+        assert [doc["input_ids"][0, 0].item() for doc in docs] == expected
+
+
+@pytest.fixture
+def online_config(tmp_path):
+    """Run the shipped recipe against a tiny local verifier."""
     recipe = (
         Path(__file__).resolve().parents[3] / "examples/train/longspark_qwen3_8b.yaml"
     )
@@ -582,11 +608,7 @@ def test_online_training_cli(tmp_path, monkeypatch):
         )
     )
     target.save_pretrained(target_path)
-    monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setattr(
-        torch.accelerator, "current_accelerator", lambda *args, **kwargs: None
-    )
-    cfg = TrainConfig.resolve(
+    return TrainConfig.resolve(
         [
             "--config",
             str(recipe),
@@ -604,17 +626,29 @@ def test_online_training_cli(tmp_path, monkeypatch):
             str(data),
             "--save-path",
             str(output),
-            "--max-steps",
-            "1",
+            "--scheduler-type",
+            "cosine",
+            "--scheduler-total-steps",
+            "2",
             "--hidden-states-dtype",
             "float32",
         ]
     )
+
+
+def test_online_training_cli(online_config):
+    """The shipped recipe should work without hidden-state files or a server."""
+    cfg = online_config
+    output = Path(cfg.trainer.save_path)
     options, _ = LongSparkDraftModel.get_trainer_kwargs(**cfg.flatten())
     assert options["ce_weight"] == 0.1
     assert options["l1_weight"] == 0.9
     assert options["gamma"] == 4.0
     main(cfg)
+    assert (
+        json.loads((output / "0/training_state.json").read_text())["global_step"] == 1
+    )
+    assert (output / "0/optimizer_state_dict.pt").is_file()
     for name in (
         "run.yaml",
         "train_command.txt",
@@ -625,3 +659,36 @@ def test_online_training_cli(tmp_path, monkeypatch):
     draft = SpeculatorModel.from_pretrained(output)
     assert isinstance(draft, LongSparkDraftModel)
     assert all(torch.isfinite(p).all() for p in draft.parameters())
+
+    # Resume through Trainer, including its scheduler and optimizer state.
+    resumed = TrainConfig.resolve([*cfg.argv[1:], "--epochs", "2", "--max-steps", "2"])
+    main(resumed)
+    assert (
+        json.loads((output / "1/training_state.json").read_text())["global_step"] == 2
+    )
+    assert (output / "1/scheduler_state_dict.pt").is_file()
+
+
+@requires_multi_gpu
+def test_online_training_ddp(online_config):
+    """Five documents should produce two synchronized updates and one export."""
+    data = Path(online_config.data.data_path)
+    data.write_text(data.read_text() * 5)
+    subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc-per-node=2",
+            "-m",
+            "speculators.train",
+            *online_config.argv[1:],
+        ],
+        check=True,
+        timeout=180,
+    )
+    output = Path(online_config.trainer.save_path)
+    state = json.loads((output / "0/training_state.json").read_text())
+    assert state["global_step"] == 2
+    assert (output / "model.safetensors").is_file()

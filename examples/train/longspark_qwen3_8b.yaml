@@ -1,8 +1,8 @@
 # python -m speculators.train --config examples/train/longspark_qwen3_8b.yaml
-# One process on CUDA or Ascend with torch_npu. No serving backend is needed.
+# torchrun --standalone --nproc-per-node=2 -m speculators.train --config examples/train/longspark_qwen3_8b.yaml
 # Each JSONL row is one unpadded sequence with equal-length integer arrays
 # input_ids and loss_mask. Mark assistant tokens with 1 and prompt tokens with 0.
-# One document per microbatch, constant LR, final draft export only.
+# One document per worker per microbatch, constant LR, epoch checkpoints and final draft export.
 train:
   speculator_type: longspark
   verifier:
@@ -30,6 +30,8 @@ train:
     optimizer: adamw
     optimizer_implementation: eager
     lr: 0.0001
+  scheduler:
+    scheduler_type: none
   trainer:
     gradient_checkpointing: false
     save_path: outputs/longspark-qwen3-8b

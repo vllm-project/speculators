@@ -367,7 +367,7 @@ class LongSparkTrainingModel(nn.Module):
         selected_hidden = hidden_states.reshape(
             batch, length, config.num_hidden_layers, config.hidden_size
         )[source, position - 1].detach()
-        states = self.draft_model(
+        states = self.draft_model.draft(
             keys=target_keys.detach().permute(0, 2, 3, 1, 4),
             values=target_values.detach().permute(0, 2, 3, 1, 4),
             source_indices=source,

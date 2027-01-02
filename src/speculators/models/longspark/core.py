@@ -161,10 +161,12 @@ class LongSparkDraftModel(SpeculatorModel):
 
     _no_split_modules = ["LongSparkDecoderLayer"]
     _supports_sdpa = True
+    supports_gradient_checkpointing = True
 
     def __init__(self, config: LongSparkConfig):
         super().__init__(config)
         self.target_layer_ids = list(config.target_layer_ids)
+        self.gradient_checkpointing = config.gradient_checkpointing
         self.block_size = config.block_size
         self.mask_token_id = config.mask_token_id
         self.state_encoder = DraftStateEncoder(
@@ -208,7 +210,28 @@ class LongSparkDraftModel(SpeculatorModel):
         elif isinstance(module, RMSNorm):
             init.ones_(module.weight)
 
-    def forward(
+    def forward(self, *, objective=None, total_seq_len=None, **batch):
+        """Keep direct draft calls independent of the frozen training objective."""
+        if objective is None:
+            return self.draft(**batch)
+        numerator, denominator, ratios = objective(
+            batch["input_ids"],
+            batch["loss_mask"],
+            batch["hidden_states"],
+            batch["target_last_hidden_states"],
+            batch["target_keys"],
+            batch["target_values"],
+        )
+        # Trainer divides by total_seq_len and the accumulation count.
+        # LongSpark weights each document by its own supervised anchor mass.
+        loss = numerator / denominator
+        metrics = {"loss": loss.detach()}
+        for name, (value, count) in ratios.items():
+            metrics[f"{name}_sum"] = value
+            metrics[f"{name}_total"] = count
+        return None, loss * total_seq_len, metrics
+
+    def draft(
         self,
         *,
         keys: torch.Tensor,
@@ -288,7 +311,7 @@ class LongSparkDraftModel(SpeculatorModel):
                 )
 
             if (
-                self.config.gradient_checkpointing
+                self.gradient_checkpointing
                 and self.training
                 and torch.is_grad_enabled()
             ):

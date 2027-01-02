@@ -42,9 +42,6 @@ def _rms_norm(hidden, weight, eps, rotary_embeddings):
 
 # Retain eager's intermediate BF16 rounding when fusing the pointwise ops.
 _COMPILE_OPTIONS = {"emulate_precision_casts": True}
-_compiled_norm = conditional_torch_compile(
-    _rms_norm, dynamic=True, options=_COMPILE_OPTIONS
-)
 
 
 @conditional_torch_compile(dynamic=True, options=_COMPILE_OPTIONS)
@@ -70,8 +67,7 @@ class RMSNorm(nn.Module):
         hidden_states: torch.Tensor,
         rotary_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        norm = _compiled_norm if _can_fuse(hidden_states) else _rms_norm
-        return norm(hidden_states, self.weight, self.eps, rotary_embeddings)
+        return _rms_norm(hidden_states, self.weight, self.eps, rotary_embeddings)
 
 
 class DraftStateEncoder(nn.Module):

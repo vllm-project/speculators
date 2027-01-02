@@ -24,7 +24,7 @@ Extends DFlash with a Markov head for intra-block token dependencies and a confi
 
 ## [LongSpark](longspark.md)
 
-Combines a fixed number of memory slots that summarize the full prefix with a sliding window of recent verifier keys and values. Supports single-device training.
+Combines a fixed number of memory slots that summarize the full prefix with a sliding window of recent verifier keys and values.
 
 ## [XPress](xpress.md)
 
