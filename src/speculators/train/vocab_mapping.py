@@ -2,12 +2,20 @@
 
 import logging
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import torch
 from datasets import Dataset as HFDataset
 from tqdm import tqdm  # type: ignore[import-untyped]
 from transformers import AutoConfig
+
+try:
+    import pyarrow as pa  # type: ignore[import-untyped]
+except ImportError:  # pragma: no cover -- datasets depends on pyarrow
+    pa = None  # type: ignore[assignment]
 
 logger = logging.getLogger("speculators")
 
@@ -18,15 +26,208 @@ __all__ = [
     "save_token_frequency_distribution",
 ]
 
+_INITIAL_VOCAB_CAPACITY = 65_536
+# Cap the dense bincount array at ~32 MB (4M int64 slots); token IDs beyond
+# this threshold are accumulated sparsely via np.unique so huge/sparse IDs
+# never trigger an unbounded allocation.
+_MAX_DENSE_VOCAB = 4_000_000
+_ARROW_BATCH_SIZE = 4_096
+_ITERABLE_FLUSH_TOKENS = 262_144
+
+
+class _TokenFreqAccumulator:
+    """Linear-time dense bincount accumulator with sparse overflow fallback."""
+
+    def __init__(self) -> None:
+        self.counts = np.zeros(_INITIAL_VOCAB_CAPACITY, dtype=np.int64)
+        self.overflow: Counter[int] = Counter()
+
+    def _add_sparse(self, token_ids: np.ndarray) -> None:
+        if token_ids.size == 0:
+            return
+        unique_ids, batch_counts = np.unique(token_ids, return_counts=True)
+        for token_id, count in zip(
+            unique_ids.tolist(), batch_counts.tolist(), strict=True
+        ):
+            self.overflow[token_id] += count
+
+    def _add_dense_int64(self, token_ids: np.ndarray) -> None:
+        batch_counts = np.bincount(token_ids)
+        if batch_counts.size > self.counts.size:
+            new_counts = np.zeros(batch_counts.size, dtype=np.int64)
+            new_counts[: self.counts.size] = self.counts
+            self.counts = new_counts
+        self.counts[: batch_counts.size] += batch_counts
+
+    def _normalize_to_int64(self, token_ids: np.ndarray) -> np.ndarray | None:
+        if not np.issubdtype(token_ids.dtype, np.integer):
+            return token_ids.astype(np.int64, copy=False)
+        if token_ids.dtype == np.uint64:
+            # Guard unsigned 64-bit IDs against signed int64 wraparound.
+            in_range = token_ids < _MAX_DENSE_VOCAB
+            if not in_range.all():
+                self._add_sparse(token_ids[~in_range])
+                token_ids = token_ids[in_range]
+            return token_ids.astype(np.int64, copy=False) if token_ids.size else None
+        # NumPy's np.bincount fast path is specialized for intp (int64 on 64-bit);
+        # casting narrower int32 buffers avoids a ~30x scalar fallback.
+        if token_ids.dtype != np.int64:
+            return token_ids.astype(np.int64, copy=False)
+        return token_ids
+
+    def add_masked(self, token_ids: np.ndarray) -> None:
+        if token_ids.size == 0:
+            return
+
+        normalized = self._normalize_to_int64(token_ids)
+        if normalized is None or normalized.size == 0:
+            return
+
+        if int(normalized.max()) >= _MAX_DENSE_VOCAB:
+            in_range = normalized < _MAX_DENSE_VOCAB
+            self._add_sparse(normalized[~in_range])
+            normalized = normalized[in_range]
+            if normalized.size == 0:
+                return
+
+        try:
+            self._add_dense_int64(normalized)
+        except ValueError:
+            # Negative token IDs take the sparse path; non-negative IDs are
+            # already guaranteed < _MAX_DENSE_VOCAB.
+            pos_mask = normalized >= 0
+            self._add_sparse(normalized[~pos_mask])
+            pos_ids = normalized[pos_mask]
+            if pos_ids.size:
+                self._add_dense_int64(pos_ids)
+
+    def to_dict(self) -> dict[int, int]:
+        nz = np.flatnonzero(self.counts)
+        result = dict(zip(nz.tolist(), self.counts[nz].tolist(), strict=True))
+        if self.overflow:
+            result.update(self.overflow)
+        return result
+
+
+def _extract_arrow_flat_columns(
+    ids_col: Any, mask_col: Any
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Zero-copy extract aligned flat (input_ids, loss_mask) from Arrow list chunks."""
+    if pa is None or not (
+        isinstance(ids_col, (pa.ListArray, pa.LargeListArray))
+        and isinstance(mask_col, (pa.ListArray, pa.LargeListArray))
+    ):
+        return None
+    if (
+        ids_col.null_count > 0
+        or ids_col.values.null_count > 0
+        or mask_col.null_count > 0
+        or mask_col.values.null_count > 0
+        or len(ids_col) != len(mask_col)
+    ):
+        return None
+    if len(ids_col) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.bool_)
+
+    ids_off = ids_col.offsets.to_numpy(zero_copy_only=False)
+    mask_off = mask_col.offsets.to_numpy(zero_copy_only=False)
+    if ids_off[0] != mask_off[0] or not np.array_equal(ids_off[1:], mask_off[1:]):
+        return None
+
+    start = int(ids_off[0])
+    length = int(ids_off[-1]) - start
+    if length == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.bool_)
+
+    # Slice the child arrays before converting to NumPy so sliced Arrow chunks
+    # only unpack the current batch instead of the entire backing buffer.
+    ids_vals = ids_col.values.slice(start, length).to_numpy(zero_copy_only=False)
+    mask_vals = mask_col.values.slice(start, length).to_numpy(zero_copy_only=False)
+    return ids_vals, mask_vals
+
+
+def _as_1d_numpy(value: Any) -> np.ndarray:
+    if isinstance(value, torch.Tensor):
+        tensor = value if value.device.type == "cpu" else value.detach().cpu()
+        return np.asarray(tensor.numpy())
+    return np.asarray(value)
+
+
+def _count_from_iterable(
+    dataset: Iterable[Mapping[str, Any]],
+    acc: _TokenFreqAccumulator,
+) -> None:
+    buffered: list[np.ndarray] = []
+    buffered_len = 0
+
+    def flush() -> None:
+        nonlocal buffered_len
+        if not buffered:
+            return
+        acc.add_masked(buffered[0] if len(buffered) == 1 else np.concatenate(buffered))
+        buffered.clear()
+        buffered_len = 0
+
+    for item in tqdm(dataset, desc="Counting token frequencies"):
+        input_ids = _as_1d_numpy(item["input_ids"])
+        loss_mask = _as_1d_numpy(item["loss_mask"])
+        mask_bool = (
+            loss_mask
+            if loss_mask.dtype == np.bool_
+            else loss_mask.astype(np.bool_, copy=False)
+        )
+        # Only count tokens where loss_mask is non-zero (assistant tokens).
+        masked = np.extract(mask_bool, input_ids)
+        if masked.size == 0:
+            continue
+        buffered.append(masked)
+        buffered_len += masked.size
+        if buffered_len >= _ITERABLE_FLUSH_TOKENS:
+            flush()
+    flush()
+
+
+def _count_from_hf_dataset(
+    dataset: HFDataset,
+    acc: _TokenFreqAccumulator,
+) -> None:
+    arrow_ds = dataset.select_columns(["input_ids", "loss_mask"]).with_format("arrow")
+    with tqdm(total=len(dataset), desc="Counting token frequencies") as pbar:
+        for table in arrow_ds.iter(batch_size=_ARROW_BATCH_SIZE):
+            pbar.update(len(table))
+            ids_chunks = table.column("input_ids").chunks
+            mask_chunks = table.column("loss_mask").chunks
+            for ids_col, mask_col in zip(ids_chunks, mask_chunks, strict=True):
+                extracted = _extract_arrow_flat_columns(ids_col, mask_col)
+                if extracted is not None:
+                    ids_vals, mask_vals = extracted
+                    if ids_vals.size == 0:
+                        continue
+                    mask_bool = (
+                        mask_vals
+                        if mask_vals.dtype == np.bool_
+                        else mask_vals.astype(np.bool_, copy=False)
+                    )
+                    acc.add_masked(np.extract(mask_bool, ids_vals))
+                else:
+                    for ids_row, mask_row in zip(
+                        ids_col.to_pylist(), mask_col.to_pylist(), strict=True
+                    ):
+                        ids_arr = np.asarray(ids_row)
+                        mask_arr = np.asarray(mask_row, dtype=np.bool_)
+                        if ids_arr.size:
+                            acc.add_masked(np.extract(mask_arr, ids_arr))
+
 
 def save_token_frequency_distribution(
-    dataset: HFDataset,
+    dataset: HFDataset | Iterable[Mapping[str, Any]],
     output_path: Path | str = "./token_freq.pt",
 ) -> Path:
     """Save token frequency distribution from the dataset.
 
     Args:
-        dataset: HuggingFace dataset with input_ids and loss_mask
+        dataset: HuggingFace dataset (or iterable of mappings) with input_ids
+            and loss_mask
         output_path: Path where to save the token frequency distribution
 
     Returns:
@@ -43,18 +244,14 @@ def save_token_frequency_distribution(
         )
         return path
 
-    token_freq: Counter[int] = Counter()
-    for item in tqdm(dataset, desc="Counting token frequencies"):
-        input_ids = item["input_ids"]
-        loss_mask = item["loss_mask"]
-        # Only count tokens where loss_mask is 1 (assistant tokens)
-        masked_token_ids = input_ids[loss_mask.to(torch.bool)]
-        unique_ids, counts = masked_token_ids.unique(return_counts=True)
-        batch_token_freq = dict(zip(unique_ids.tolist(), counts.tolist(), strict=True))
-        token_freq.update(batch_token_freq)
+    acc = _TokenFreqAccumulator()
+    if isinstance(dataset, HFDataset):
+        _count_from_hf_dataset(dataset, acc)
+    else:
+        _count_from_iterable(dataset, acc)
 
-    token_freq_dict = dict(token_freq)
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    token_freq_dict = acc.to_dict()
+    path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(token_freq_dict, path)
     return path
 
