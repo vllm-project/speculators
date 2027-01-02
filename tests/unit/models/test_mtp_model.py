@@ -290,3 +290,122 @@ def test_head_ce_chunking_matches_single_chunk(mtp_model, seed, monkeypatch):
     chunked = run(3)  # uneven last chunk
     for a, b in zip(chunked, full, strict=True):
         torch.testing.assert_close(a, b)
+
+
+@pytest.mark.parametrize("weight_requires_grad", [True, False])
+def test_head_ce_chunking_matches_baseline_bf16_and_nograd(
+    mtp_model, seed, monkeypatch, weight_requires_grad
+):
+    """Fused chunked LM head + CE matches baseline checkpointed CE in bf16 and eval."""
+    num_positions = 11
+    mtp_model.lm_head.to(torch.bfloat16)
+    hidden = torch.randn(
+        num_positions, mtp_model.config.hidden_size, dtype=torch.bfloat16
+    )
+    targets = torch.randint(0, mtp_model.config.vocab_size, (num_positions,))
+    mtp_model.lm_head.weight.requires_grad_(weight_requires_grad)
+
+    def run_baseline(chunk, grad_enabled):
+        monkeypatch.setattr(mtp_core, "_HEAD_CE_CHUNK", chunk)
+        h = hidden.clone().requires_grad_(grad_enabled)
+        mtp_model.zero_grad()
+        losses, preds = [], []
+        for start in range(0, num_positions, chunk):
+            h_c = h[start : start + chunk]
+            t_c = targets[start : start + chunk]
+            if grad_enabled:
+                l_c, p_c = torch.utils.checkpoint.checkpoint(
+                    mtp_model._head_ce, h_c, t_c, use_reentrant=False
+                )
+            else:
+                l_c, p_c = mtp_model._head_ce(h_c, t_c)
+            losses.append(l_c)
+            preds.append(p_c)
+        loss = torch.cat(losses)
+        pred = torch.cat(preds)
+        if grad_enabled:
+            loss.sum().backward()
+        w_grad = (
+            mtp_model.lm_head.weight.grad.clone()
+            if (grad_enabled and weight_requires_grad)
+            else None
+        )
+        return loss.detach(), pred, h.grad, w_grad
+
+    def run_opt(chunk, grad_enabled):
+        monkeypatch.setattr(mtp_core, "_HEAD_CE_CHUNK", chunk)
+        h = hidden.clone().requires_grad_(grad_enabled)
+        mtp_model.zero_grad()
+        with torch.set_grad_enabled(grad_enabled):
+            loss, pred = mtp_model._head_ce_chunked(h, targets)
+            if grad_enabled:
+                loss.sum().backward()
+        w_grad = (
+            mtp_model.lm_head.weight.grad.clone()
+            if (grad_enabled and weight_requires_grad)
+            else None
+        )
+        return loss.detach(), pred, h.grad, w_grad
+
+    ref = run_baseline(num_positions, grad_enabled=True)
+    opt = run_opt(4, grad_enabled=True)
+    torch.testing.assert_close(opt[0], ref[0], atol=1e-4, rtol=1e-4)
+    assert torch.equal(opt[1], ref[1])
+    assert opt[2] is not None
+    assert ref[2] is not None
+    torch.testing.assert_close(opt[2], ref[2], atol=5e-2, rtol=1e-2)
+    if weight_requires_grad:
+        assert opt[3] is not None
+        assert ref[3] is not None
+        torch.testing.assert_close(opt[3], ref[3], atol=5e-2, rtol=1e-2)
+    else:
+        assert opt[3] is None
+
+    ref_eval = run_baseline(4, grad_enabled=False)
+    opt_eval = run_opt(4, grad_enabled=False)
+    torch.testing.assert_close(opt_eval[0], ref_eval[0], atol=1e-4, rtol=1e-4)
+    assert torch.equal(opt_eval[1], ref_eval[1])
+
+
+def test_head_ce_chunking_non_uniform_upstream_weights(mtp_model, seed, monkeypatch):
+    """Non-uniform per-token upstream loss weights match exact single-chunk grads."""
+    num_positions = 9
+    hidden = torch.randn(num_positions, mtp_model.config.hidden_size)
+    targets = torch.randint(0, mtp_model.config.vocab_size, (num_positions,))
+    token_weights = torch.linspace(0.5, 2.0, num_positions)
+    mtp_model.lm_head.weight.requires_grad_(True)
+
+    def run(chunk):
+        monkeypatch.setattr(mtp_core, "_HEAD_CE_CHUNK", chunk)
+        h = hidden.clone().requires_grad_()
+        mtp_model.zero_grad()
+        loss, pred = mtp_model._head_ce_chunked(h, targets)
+        (loss * token_weights).sum().backward()
+        assert h.grad is not None
+        assert mtp_model.lm_head.weight.grad is not None
+        return (
+            loss.detach(),
+            pred,
+            h.grad.clone(),
+            mtp_model.lm_head.weight.grad.clone(),
+        )
+
+    ref = run(num_positions)
+    opt = run(4)
+    for a, b in zip(opt, ref, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+
+def test_head_ce_chunking_empty_positions_preserves_graph(mtp_model, seed):
+    """Zero supervised positions keep a differentiable zero loss for backward/DDP."""
+    hidden = torch.randn(0, mtp_model.config.hidden_size, requires_grad=True)
+    targets = torch.empty(0, dtype=torch.long)
+    mtp_model.lm_head.weight.requires_grad_(True)
+
+    loss, pred = mtp_model._head_ce_chunked(hidden, targets)
+    assert loss.shape == (0,)
+    assert pred.shape == (0,)
+    assert loss.requires_grad
+    loss.sum().backward()
+    assert hidden.grad is not None
+    assert hidden.grad.shape == (0, mtp_model.config.hidden_size)

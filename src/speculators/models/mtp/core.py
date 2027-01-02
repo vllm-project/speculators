@@ -42,6 +42,133 @@ _QWEN3_5_MROPE_SECTIONS = 3
 _HEAD_CE_CHUNK = 2048
 
 
+@torch.compile(dynamic=True)
+def _ce_and_grad_inplace_fused(
+    logits: torch.Tensor, targets: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused fp32-precision CE + argmax + in-place dlogits overwrite.
+
+    Computes max, logsumexp, loss, and ``(probs - one_hot)`` in fp32 registers
+    and writes ``dlogits`` back into ``logits`` in its native dtype. This avoids
+    materializing ``[C, V]`` fp32 copies (``logits.float()`` and ``log_softmax``)
+    while preserving full target-gradient precision when ``p -> 1``.
+    """
+    logits_f32 = logits.float()
+    max_vals, pred = logits_f32.max(dim=-1)
+    exp_shifted = (logits_f32 - max_vals.unsqueeze(-1)).exp()
+    sum_exp = exp_shifted.sum(dim=-1)
+    target_logits = logits.gather(-1, targets.unsqueeze(-1)).squeeze(-1).float()
+    loss = torch.log(sum_exp) + max_vals - target_logits
+    dlogits_f32 = exp_shifted / sum_exp.unsqueeze(-1)
+    dlogits_f32.scatter_add_(
+        -1, targets.unsqueeze(-1), dlogits_f32.new_full((logits.shape[0], 1), -1.0)
+    )
+    logits.copy_(dlogits_f32)
+    return loss, pred
+
+
+@torch.compile(dynamic=True)
+def _ce_nograd_inplace_fused(
+    logits: torch.Tensor, targets: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused fp32-precision CE + argmax for eval without ``[C, V]`` fp32 copies."""
+    logits_f32 = logits.float()
+    max_vals, pred = logits_f32.max(dim=-1)
+    sum_exp = (logits_f32 - max_vals.unsqueeze(-1)).exp().sum(dim=-1)
+    target_logits = logits.gather(-1, targets.unsqueeze(-1)).squeeze(-1).float()
+    loss = torch.log(sum_exp) + max_vals - target_logits
+    return loss, pred
+
+
+class _FusedChunkedHeadCEFn(torch.autograd.Function):
+    """Single-pass chunked LM-head + CE that computes dh/dW without recompute.
+
+    Standard ``torch.utils.checkpoint`` recomputes the full ``h @ W^T`` GEMM and
+    materializes two ``[C, V]`` fp32 tensors in both forward and backward. This
+    function computes ``loss``, ``pred``, ``grad_hidden``, and ``grad_weight``
+    in one chunked pass while keeping only a single ``[C, V]`` logits buffer
+    live at a time.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        targets: torch.Tensor,
+        chunk_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        need_dh = ctx.needs_input_grad[0]
+        need_dw = ctx.needs_input_grad[1]
+        n = hidden.shape[0]
+
+        losses = torch.empty(n, device=hidden.device, dtype=torch.float32)
+        preds = torch.empty(n, device=hidden.device, dtype=torch.int64)
+        grad_hidden = torch.empty_like(hidden) if need_dh else None
+        grad_weight = torch.zeros_like(weight) if need_dw else None
+
+        h_det = hidden.detach()
+        w_det = weight.detach()
+        t_det = targets.detach().long()
+
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            h_c = h_det[start:end]
+            t_c = t_det[start:end]
+            with torch.no_grad():
+                logits = nn.functional.linear(h_c, w_det)
+                loss_c, pred_c = _ce_and_grad_inplace_fused(logits, t_c)
+                losses[start:end] = loss_c
+                preds[start:end] = pred_c
+                if grad_hidden is not None:
+                    torch.matmul(logits, w_det, out=grad_hidden[start:end])
+                if grad_weight is not None:
+                    grad_weight.addmm_(logits.t(), h_c)
+                del logits
+
+        ctx.grad_hidden = grad_hidden
+        ctx.grad_weight = grad_weight
+        if need_dw:
+            ctx.save_for_backward(hidden, weight, targets)
+        ctx.chunk_size = chunk_size
+        return losses, preds
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_loss: torch.Tensor,
+        _grad_pred: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
+        grad_hidden: torch.Tensor | None = ctx.grad_hidden
+        grad_weight: torch.Tensor | None = ctx.grad_weight
+        ctx.grad_hidden = None
+        ctx.grad_weight = None
+
+        dh = grad_hidden * grad_loss.unsqueeze(-1) if grad_hidden is not None else None
+        if grad_weight is None:
+            return dh, None, None, None
+
+        first = grad_loss[0]
+        if grad_loss.numel() <= 1 or bool((grad_loss == first).all()):
+            return dh, grad_weight * first, None, None
+
+        hidden, weight, targets = ctx.saved_tensors
+        dW = torch.zeros_like(weight)  # noqa: N806
+        n = hidden.shape[0]
+        chunk_size: int = ctx.chunk_size
+        w_det = weight.detach()
+        t_det = targets.detach().long()
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            h_c = hidden[start:end].detach()
+            with torch.no_grad():
+                logits = nn.functional.linear(h_c, w_det)
+                _ce_and_grad_inplace_fused(logits, t_det[start:end])
+                dW.addmm_(logits.t(), h_c * grad_loss[start:end].unsqueeze(-1))
+                del logits
+        return dh, dW, None, None
+
+
 class _TTTCache:
     """Minimal cache for the HF attention's `past_key_values.update` call.
 
@@ -249,17 +376,57 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         loss = nn.functional.cross_entropy(logits.float(), targets, reduction="none")
         return loss, logits.argmax(dim=-1)
 
+    def _can_use_fused_head_ce(self) -> bool:
+        lm_head = self.lm_head
+        return (
+            type(lm_head) is nn.Linear
+            and lm_head.bias is None
+            and not lm_head._forward_hooks  # noqa: SLF001
+            and not lm_head._forward_pre_hooks  # noqa: SLF001
+            and getattr(self._head_ce, "__func__", None) is MTPDraftModel._head_ce
+        )
+
+    def _head_ce_chunked_fused(
+        self, hidden: torch.Tensor, targets: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n = hidden.shape[0]
+        if n == 0:
+            return hidden.float().sum(dim=-1), targets.new_zeros(0)
+        if not torch.is_grad_enabled() or (
+            not hidden.requires_grad and not self.lm_head.weight.requires_grad
+        ):
+            with torch.no_grad():
+                losses = torch.empty(n, device=hidden.device, dtype=torch.float32)
+                preds = torch.empty(n, device=hidden.device, dtype=torch.int64)
+                w_det = self.lm_head.weight.detach()
+                h_det = hidden.detach()
+                t_det = targets.detach().long()
+                for start in range(0, n, _HEAD_CE_CHUNK):
+                    end = min(start + _HEAD_CE_CHUNK, n)
+                    logits = nn.functional.linear(h_det[start:end], w_det)
+                    loss_c, pred_c = _ce_nograd_inplace_fused(logits, t_det[start:end])
+                    losses[start:end] = loss_c
+                    preds[start:end] = pred_c
+                    del logits
+                return losses, preds
+        return _FusedChunkedHeadCEFn.apply(
+            hidden, self.lm_head.weight, targets, _HEAD_CE_CHUNK
+        )
+
     @torch.compiler.disable
     def _head_ce_chunked(
         self, hidden: torch.Tensor, targets: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`_head_ce` over chunks of supervised positions, each checkpointed.
+        """`_head_ce` over chunks of supervised positions.
 
-        A single checkpoint over all positions still materializes the full fp32
-        logits in forward and again in backward (~10 GB at 10k positions x 248k
-        vocab), which happens when almost every token is supervised (e.g.
-        self-distilled chat data). Per-chunk checkpoints keep one chunk alive.
+        Uses a single-pass fused chunked autograd path for standard bias-free
+        ``nn.Linear`` LM heads (eliminating checkpoint GEMM recomputation and
+        ``[C, V]`` fp32 logits/log_softmax buffers), falling back to
+        checkpointed ``_head_ce`` for custom LM-head modules or hooks.
         """
+        if self._can_use_fused_head_ce():
+            return self._head_ce_chunked_fused(hidden, targets)
+
         losses, preds = [], []
         for start in range(0, hidden.shape[0], _HEAD_CE_CHUNK):
             h = hidden[start : start + _HEAD_CE_CHUNK]
