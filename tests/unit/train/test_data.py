@@ -662,3 +662,224 @@ def test_getitems_keeps_valid_samples_when_one_generation_fails(tmp_path):
     client = source.client
     assert isinstance(client, _QueuedAsyncOpenAI)
     assert client.requests == [[1, 2, 3], [1, 2, 3]]
+
+
+class _StaticRecords:
+    def __init__(self, records: list[DatasetRecord]):
+        self._records = records
+        self.approx_lengths = [r.seq_len for r in records]
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def __getitem__(self, index: int) -> DatasetRecord:
+        return self._records[index]
+
+    def __getitems__(self, indices: list[int]) -> list[DatasetRecord]:
+        return [self._records[i] for i in indices]
+
+
+class _StaticSource:
+    def __init__(self, samples: list[dict[str, torch.Tensor]]):
+        self._samples = samples
+
+    def get_one(self, record: DatasetRecord) -> dict[str, torch.Tensor]:
+        return self._samples[record.storage_index]
+
+    def get_batch(self, records: list[DatasetRecord]) -> list[dict[str, torch.Tensor]]:
+        return [self._samples[r.storage_index] for r in records]
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("num_payload_layers", [3, 4, 5])
+@pytest.mark.parametrize(
+    ("src_dtype", "dst_dtype"),
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.float32, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+    ],
+)
+def test_getitems_zero_copy_collate_matches_per_sample_pad_path(
+    num_payload_layers, src_dtype, dst_dtype
+):
+    torch.manual_seed(0)
+    max_len = 10
+    hidden_size = 4
+    num_target_layers = 3
+
+    records = [
+        DatasetRecord(
+            input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+            loss_mask=torch.tensor([0, 1, 1, 0], dtype=torch.bool),
+            seq_len=4,
+            storage_index=0,
+        ),
+        DatasetRecord(
+            input_ids=torch.tensor([5, 6, 7], dtype=torch.long),
+            loss_mask=torch.tensor([1, 1, 1], dtype=torch.bool),
+            seq_len=3,
+            storage_index=1,
+        ),
+        DatasetRecord(
+            input_ids=torch.tensor([8, 9, 10, 11, 12], dtype=torch.long),
+            loss_mask=torch.tensor([1, 0, 1, 0, 1], dtype=torch.bool),
+            seq_len=5,
+            storage_index=2,
+        ),
+    ]
+    samples = [
+        {
+            "hidden_states": torch.randn(
+                r.seq_len, num_payload_layers, hidden_size, dtype=src_dtype
+            ),
+            "token_ids": r.input_ids.clone(),
+        }
+        for r in records
+    ]
+    dataset = SpeculatorsDataset(
+        max_len=max_len,
+        records=cast("ArrowDataset", _StaticRecords(records)),
+        hidden_states=cast("source_module.HiddenStatesSource", _StaticSource(samples)),
+        hidden_size=hidden_size,
+        hidden_states_dtype=dst_dtype,
+        num_target_layers=num_target_layers,
+    )
+
+    batch = dataset.__getitems__([0, 1, 2])
+
+    # Reference via _build_sample + _pad_samples + _add_document_ids
+    ref_samples = [dataset._build_sample(i, records[i], samples[i]) for i in range(3)]
+    ref_batch = _pad_samples(ref_samples, max_len, dst_dtype)  # type: ignore[arg-type]
+    _add_document_ids(ref_batch, max_len)
+
+    assert batch["hidden_states"].is_contiguous()
+    assert batch["verifier_last_hidden_states"].is_contiguous()
+    for key, ref_val in ref_batch.items():
+        assert torch.equal(batch[key], ref_val), f"mismatch on {key}"
+
+
+def test_getitems_zero_copy_collate_handles_exact_max_len_and_mismatch():
+    max_len = 6
+    hidden_size = 2
+    num_target_layers = 2
+    r0 = DatasetRecord(
+        input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+        loss_mask=torch.ones(4, dtype=torch.bool),
+        seq_len=4,
+        storage_index=0,
+    )
+    r1 = DatasetRecord(
+        input_ids=torch.tensor([5, 6, 7], dtype=torch.long),
+        loss_mask=torch.ones(3, dtype=torch.bool),
+        seq_len=3,
+        storage_index=1,
+    )
+    # Truncated sample at boundary (4 + 2 = 6) plus a dropped sample beyond max_len.
+    r2 = DatasetRecord(
+        input_ids=torch.tensor([8, 9], dtype=torch.long),
+        loss_mask=torch.ones(2, dtype=torch.bool),
+        seq_len=2,
+        storage_index=2,
+    )
+    s0 = {
+        "hidden_states": torch.arange(4 * 3 * 2, dtype=torch.float32).view(4, 3, 2),
+        "token_ids": r0.input_ids.clone(),
+    }
+    s1_bad = {
+        "hidden_states": torch.zeros(3, 3, 2, dtype=torch.float32),
+        "token_ids": torch.tensor([9, 9, 9], dtype=torch.long),
+    }
+    s2 = {
+        "hidden_states": torch.arange(2 * 3 * 2, dtype=torch.float32).view(2, 3, 2)
+        + 50,
+        "token_ids": r2.input_ids.clone(),
+    }
+    dataset = SpeculatorsDataset(
+        max_len=max_len,
+        records=cast("ArrowDataset", _StaticRecords([r0, r1, r2])),
+        hidden_states=cast(
+            "source_module.HiddenStatesSource",
+            _StaticSource([s0, s1_bad, s2]),
+        ),
+        hidden_size=hidden_size,
+        hidden_states_dtype=torch.float32,
+        num_target_layers=num_target_layers,
+    )
+
+    with pytest.warns(UserWarning, match="index 1"):
+        batch = dataset.__getitems__([0, 1, 2])
+
+    assert batch["error_records"] == 1
+    assert torch.equal(
+        batch["document_ids"], torch.tensor([[0, 0, 0, 0, 1, 1]], dtype=torch.long)
+    )
+    assert torch.equal(batch["input_ids"], torch.tensor([[1, 2, 3, 4, 8, 9]]))
+    assert torch.equal(
+        batch["position_ids"], torch.tensor([[0, 1, 2, 3, 0, 1]], dtype=torch.long)
+    )
+    assert torch.equal(
+        batch["hidden_states"][0, :4], s0["hidden_states"][:, :-1].flatten(1)
+    )
+    assert torch.equal(
+        batch["hidden_states"][0, 4:6], s2["hidden_states"][:, :-1].flatten(1)
+    )
+    assert torch.equal(
+        batch["verifier_last_hidden_states"][0, :4], s0["hidden_states"][:, -1]
+    )
+    assert torch.equal(
+        batch["verifier_last_hidden_states"][0, 4:6], s2["hidden_states"][:, -1]
+    )
+
+
+def test_getitems_with_custom_preprocess_preserves_shift_semantics():
+    max_len = 6
+    hidden_size = 4
+    num_target_layers = 2
+    records = [
+        DatasetRecord(
+            input_ids=torch.tensor([10, 11, 12, 13], dtype=torch.long),
+            loss_mask=torch.tensor([0, 1, 1, 1], dtype=torch.bool),
+            seq_len=4,
+            storage_index=0,
+        ),
+        DatasetRecord(
+            input_ids=torch.tensor([20, 21, 22], dtype=torch.long),
+            loss_mask=torch.tensor([0, 1, 1], dtype=torch.bool),
+            seq_len=3,
+            storage_index=1,
+        ),
+    ]
+    samples = [
+        {
+            "hidden_states": torch.arange(r.seq_len * 3 * 4, dtype=torch.float32).view(
+                r.seq_len, 3, 4
+            ),
+            "token_ids": r.input_ids.clone(),
+        }
+        for r in records
+    ]
+    dataset = SpeculatorsDataset(
+        max_len=max_len,
+        records=cast("ArrowDataset", _StaticRecords(records)),
+        hidden_states=cast("source_module.HiddenStatesSource", _StaticSource(samples)),
+        hidden_size=hidden_size,
+        hidden_states_dtype=torch.bfloat16,
+        num_target_layers=num_target_layers,
+        preprocess=shift_batch,
+    )
+
+    batch = dataset.__getitems__([0, 1])
+
+    # shift_batch drops position 0 of each sample -> lengths 3 and 2, 1 padding row.
+    assert batch["hidden_states"].dtype == torch.bfloat16
+    assert batch["hidden_states"].shape == (1, max_len, num_target_layers * hidden_size)
+    assert torch.equal(
+        batch["document_ids"], torch.tensor([[0, 0, 0, 1, 1, -1]], dtype=torch.long)
+    )
+    assert torch.equal(batch["input_ids"], torch.tensor([[11, 12, 13, 21, 22, 0]]))
+    assert torch.equal(batch["position_ids"], torch.tensor([[1, 2, 3, 1, 2, 0]]))
+    assert torch.count_nonzero(batch["hidden_states"][0, 5]) == 0
+    assert torch.count_nonzero(batch["verifier_last_hidden_states"][0, 5]) == 0
