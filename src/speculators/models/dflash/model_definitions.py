@@ -1,3 +1,5 @@
+from typing import Any
+
 import torch
 from torch import nn
 from transformers import PretrainedConfig
@@ -50,6 +52,173 @@ def _rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
+def _apply_rotary_single_eager(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    seq_len = x.size(-2)
+    if seq_len == 0 or seq_len == cos.size(-2):
+        cos_x = cos
+        sin_x = sin
+    else:
+        cos_x = cos[..., -seq_len:, :]
+        sin_x = sin[..., -seq_len:, :]
+    half = cos_x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half : 2 * half]
+    xo1 = (x1 * cos_x[..., :half]) - (x2 * sin_x[..., :half])
+    xo2 = (x2 * cos_x[..., half:]) + (x1 * sin_x[..., half:])
+    if 2 * half == x.shape[-1]:
+        return torch.cat((xo1, xo2), dim=-1)
+    return torch.cat((xo1, xo2, x[..., 2 * half :]), dim=-1)
+
+
+def _apply_rotary_pair_eager(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cos_u = cos.unsqueeze(1)
+    sin_u = sin.unsqueeze(1)
+    return _apply_rotary_single_eager(q, cos_u, sin_u), _apply_rotary_single_eager(
+        k, cos_u, sin_u
+    )
+
+
+@torch.compile(dynamic=True)
+def _apply_rotary_pair_fused(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos_q: torch.Tensor,
+    sin_q: torch.Tensor,
+    cos_k: torch.Tensor,
+    sin_k: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    half = cos_k.shape[-1] // 2
+    cq1 = cos_q.unsqueeze(1)[..., :half]
+    cq2 = cos_q.unsqueeze(1)[..., half : 2 * half]
+    sq1 = sin_q.unsqueeze(1)[..., :half]
+    sq2 = sin_q.unsqueeze(1)[..., half : 2 * half]
+    ck1 = cos_k.unsqueeze(1)[..., :half]
+    ck2 = cos_k.unsqueeze(1)[..., half : 2 * half]
+    sk1 = sin_k.unsqueeze(1)[..., :half]
+    sk2 = sin_k.unsqueeze(1)[..., half : 2 * half]
+
+    q1 = q[..., :half]
+    q2 = q[..., half : 2 * half]
+    qo1 = (q1 * cq1) - (q2 * sq1)
+    qo2 = (q2 * cq2) + (q1 * sq2)
+
+    k1 = k[..., :half]
+    k2 = k[..., half : 2 * half]
+    ko1 = (k1 * ck1) - (k2 * sk1)
+    ko2 = (k2 * ck2) + (k1 * sk2)
+
+    return (
+        torch.cat((qo1, qo2, q[..., 2 * half :]), dim=-1),
+        torch.cat((ko1, ko2, k[..., 2 * half :]), dim=-1),
+    )
+
+
+@torch.compile(dynamic=True)
+def _apply_rotary_single_fused(
+    x: torch.Tensor,
+    cos_x: torch.Tensor,
+    sin_x: torch.Tensor,
+) -> torch.Tensor:
+    half = cos_x.shape[-1] // 2
+    c1 = cos_x.unsqueeze(1)[..., :half]
+    c2 = cos_x.unsqueeze(1)[..., half : 2 * half]
+    s1 = sin_x.unsqueeze(1)[..., :half]
+    s2 = sin_x.unsqueeze(1)[..., half : 2 * half]
+
+    x1 = x[..., :half]
+    x2 = x[..., half : 2 * half]
+    xo1 = (x1 * c1) - (x2 * s1)
+    xo2 = (x2 * c2) + (x1 * s2)
+    return torch.cat((xo1, xo2, x[..., 2 * half :]), dim=-1)
+
+
+def _slice_q_rotary_tables(
+    cos: torch.Tensor, sin: torch.Tensor, q_len: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if q_len == cos.size(-2):
+        return cos, sin
+    return cos[..., -q_len:, :], sin[..., -q_len:, :]
+
+
+def _invert_rotary_sin(sin: torch.Tensor) -> torch.Tensor:
+    half = sin.shape[-1] // 2
+    return torch.cat((-sin[..., half:], -sin[..., :half]), dim=-1)
+
+
+class _DFlashRotaryFn(torch.autograd.Function):
+    """Single-kernel forward/backward wrapper for fused DFlash RoPE.
+
+    Detaching inputs inside ``forward`` and ``backward`` keeps ``requires_grad``
+    constant across both directions so forward and backward reuse the compiled
+    kernels without duplicate Dynamo graphs.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.save_for_backward(cos, sin)
+        ctx.q_len = q.size(-2)
+        with torch.no_grad():
+            cos_d = cos.detach()
+            sin_d = sin.detach()
+            cos_q, sin_q = _slice_q_rotary_tables(cos_d, sin_d, ctx.q_len)
+            return _apply_rotary_pair_fused(
+                q.detach(), k.detach(), cos_q, sin_q, cos_d, sin_d
+            )
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_q: torch.Tensor | None,
+        grad_k: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
+        if grad_q is None and grad_k is None:
+            return None, None, None, None
+        cos, sin = ctx.saved_tensors
+        q_len: int = ctx.q_len
+        with torch.no_grad():
+            cos_d = cos.detach()
+            sin_bwd = _invert_rotary_sin(sin.detach())
+            cos_q, sin_q_bwd = _slice_q_rotary_tables(cos_d, sin_bwd, q_len)
+            if grad_q is not None and grad_k is not None:
+                dq, dk = _apply_rotary_pair_fused(
+                    grad_q.detach(),
+                    grad_k.detach(),
+                    cos_q,
+                    sin_q_bwd,
+                    cos_d,
+                    sin_bwd,
+                )
+                return dq, dk, None, None
+            if grad_q is not None:
+                return (
+                    _apply_rotary_single_fused(grad_q.detach(), cos_q, sin_q_bwd),
+                    None,
+                    None,
+                    None,
+                )
+            if grad_k is not None:
+                return (
+                    None,
+                    _apply_rotary_single_fused(grad_k.detach(), cos_d, sin_bwd),
+                    None,
+                    None,
+                )
+            return None, None, None, None
+
+
 def apply_rotary_pos_emb(
     q,
     k,
@@ -59,13 +228,53 @@ def apply_rotary_pos_emb(
     unsqueeze_dim=1,
 ):
     """Apply rotary position embeddings (local implementation)."""
+    rotary_dim = cos.shape[-1]
+    if rotary_dim % 2 != 0:
+        raise ValueError(f"rotary_dim must be even, got {rotary_dim}")
+    if cos.shape != sin.shape:
+        raise ValueError(
+            f"cos and sin must have the same shape, got {tuple(cos.shape)} and "
+            f"{tuple(sin.shape)}"
+        )
+    head_dim = q.shape[-1]
+    if k.shape[-1] != head_dim:
+        raise ValueError(
+            f"q and k must have the same head_dim, got {head_dim} and {k.shape[-1]}"
+        )
+    if rotary_dim > head_dim:
+        raise ValueError(
+            f"cos last dim ({rotary_dim}) exceeds q last dim "
+            f"({head_dim}); rotary tables larger than head_dim are unsupported."
+        )
+    if rotary_dim == 0:
+        return q.clone(), k.clone()
 
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
-    q_len = q.size(-2)
-    q_embed = (q * cos[..., -q_len:, :]) + (_rotate_half(q) * sin[..., -q_len:, :])
-    k_embed = (k * cos) + (_rotate_half(k) * sin)
-    return q_embed, k_embed
+    if (
+        unsqueeze_dim != 1
+        or torch.compiler.is_compiling()
+        or cos.requires_grad
+        or sin.requires_grad
+        or q.numel() == 0
+        or k.numel() == 0
+    ):
+        if unsqueeze_dim != 1:
+            cos = cos.unsqueeze(unsqueeze_dim)
+            sin = sin.unsqueeze(unsqueeze_dim)
+            return _apply_rotary_single_eager(q, cos, sin), _apply_rotary_single_eager(
+                k, cos, sin
+            )
+        return _apply_rotary_pair_eager(q, k, cos, sin)
+
+    if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad):
+        return _DFlashRotaryFn.apply(q, k, cos, sin)
+
+    with torch.no_grad():
+        cos_d = cos.detach()
+        sin_d = sin.detach()
+        cos_q, sin_q = _slice_q_rotary_tables(cos_d, sin_d, q.size(-2))
+        return _apply_rotary_pair_fused(
+            q.detach(), k.detach(), cos_q, sin_q, cos_d, sin_d
+        )
 
 
 class Qwen3DFlashAttention(nn.Module):
