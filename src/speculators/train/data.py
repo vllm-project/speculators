@@ -127,6 +127,28 @@ class SpeculatorsDataset(Dataset):
 
         return self._build_sample(index, record, loaded_hs)
 
+    def _validate_sample(
+        self,
+        index: int,
+        record: DatasetRecord,
+        loaded_hs: HiddenStateSample | SampleUnavailable,
+    ) -> HiddenStateSample | SampleUnavailable:
+        """Return the valid sample or a ``SampleUnavailable`` if unusable."""
+        if isinstance(loaded_hs, SampleUnavailable):
+            return loaded_hs
+
+        if not torch.equal(loaded_hs["token_ids"], record.input_ids):
+            warnings.warn(
+                f"Loaded token ids {loaded_hs['token_ids']} for index {index} don't"
+                f"match input ids {record.input_ids}",
+                stacklevel=2,
+            )
+            return SampleUnavailable(
+                reason=f"Extracted token ids do not match sample {index}"
+            )
+
+        return loaded_hs
+
     def _build_sample(
         self,
         index: int,
@@ -134,24 +156,14 @@ class SpeculatorsDataset(Dataset):
         loaded_hs: HiddenStateSample | SampleUnavailable,
     ) -> BatchType | SampleUnavailable:
         """Combine one record with its loaded hidden states."""
-
-        if isinstance(loaded_hs, SampleUnavailable):
-            return loaded_hs
+        validated = self._validate_sample(index, record, loaded_hs)
+        if not isinstance(validated, dict):
+            return validated
 
         # loaded_hs structure: {
         #   "hidden_states": [seq_len, num_layers, hidden_size]
         #   "token_ids": [seq_len]
         # }
-
-        if not torch.equal(loaded_hs["token_ids"], record.input_ids):
-            warnings.warn(
-                f"Loaded token ids {loaded_hs['token_ids']} for index {index} don't"
-                f"match input ids {record.input_ids}",
-                stacklevel=1,
-            )
-            return SampleUnavailable(
-                reason=f"Extracted token ids do not match sample {index}"
-            )
 
         # The payload carries one entry per captured layer, ordered by layer id,
         # and its trailing entry is the verifier's final hidden state -- the input
@@ -166,18 +178,18 @@ class SpeculatorsDataset(Dataset):
         # verifier's final hidden state. Any other width keeps the original
         # behaviour of dropping the trailing entry, so no configuration that ran
         # before this change can start failing.
-        num_payload_layers = loaded_hs["hidden_states"].shape[1]
+        num_payload_layers = validated["hidden_states"].shape[1]
         if num_payload_layers == self.num_target_layers:
-            hs_features = loaded_hs["hidden_states"]
+            hs_features = validated["hidden_states"]
         else:
-            hs_features = loaded_hs["hidden_states"][:, :-1]
+            hs_features = validated["hidden_states"][:, :-1]
 
-        seq_len = loaded_hs["token_ids"].shape[0]
+        seq_len = validated["token_ids"].shape[0]
 
         sample = {
             "hidden_states": hs_features.flatten(1),  # [seq_len, n_feat * h]
-            "input_ids": loaded_hs["token_ids"],  # [seq_len]
-            "verifier_last_hidden_states": loaded_hs["hidden_states"][
+            "input_ids": validated["token_ids"],  # [seq_len]
+            "verifier_last_hidden_states": validated["hidden_states"][
                 :, -1
             ],  # [seq_len, hidden_size]
             "loss_mask": record.loss_mask,  # [seq_len]
@@ -187,40 +199,160 @@ class SpeculatorsDataset(Dataset):
 
         return self.preprocess(sample) if self.preprocess else sample
 
+    def _collate_raw_samples(
+        self,
+        valid_entries: list[tuple[DatasetRecord, HiddenStateSample]],
+    ) -> BatchType:
+        """Collate validated raw samples directly into padded contiguous buffers.
+
+        Avoids materializing intermediate flattened ``[seq_len, n_feat * h]`` and
+        ``[seq_len, hidden_size]`` copies per sample when no custom ``preprocess``
+        hook is configured.
+        """
+        first_record, first_hs = valid_entries[0]
+        first_tensor = first_hs["hidden_states"]
+        num_payload_layers = first_tensor.shape[1]
+        n_feat_layers = (
+            num_payload_layers
+            if num_payload_layers == self.num_target_layers
+            else num_payload_layers - 1
+        )
+        hidden_size = first_tensor.shape[2]
+        device = first_tensor.device
+        max_len = self.max_len
+        dtype = self.hidden_states_dtype
+
+        out_hs = torch.empty(
+            (max_len, n_feat_layers, hidden_size), dtype=dtype, device=device
+        )
+        out_vlhs = torch.empty((max_len, hidden_size), dtype=dtype, device=device)
+        out_input_ids = torch.empty(
+            (max_len,),
+            dtype=first_record.input_ids.dtype,
+            device=first_record.input_ids.device,
+        )
+        out_loss_mask = torch.empty(
+            (max_len,),
+            dtype=first_record.loss_mask.dtype,
+            device=first_record.loss_mask.device,
+        )
+        out_pos_ids = torch.empty((max_len,), dtype=torch.long, device=device)
+
+        new_lengths: list[int] = []
+        offset = 0
+        for record, loaded_hs in valid_entries:
+            hs = loaded_hs["hidden_states"]
+            seq_len = loaded_hs["token_ids"].shape[0]
+            if seq_len + offset >= max_len:
+                new_lengths.append(max_len - offset)
+            else:
+                new_lengths.append(seq_len)
+
+            if offset < max_len:
+                num_rows = min(seq_len, max_len - offset)
+                if num_rows > 0:
+                    raw_hs = hs[:num_rows]
+                    src_features = (
+                        raw_hs if hs.shape[1] == n_feat_layers else raw_hs[:, :-1]
+                    )
+                    out_hs[offset : offset + num_rows].copy_(src_features)
+                    out_vlhs[offset : offset + num_rows].copy_(raw_hs[:, -1])
+                    out_input_ids[offset : offset + num_rows].copy_(
+                        record.input_ids[:num_rows]
+                    )
+                    out_loss_mask[offset : offset + num_rows].copy_(
+                        record.loss_mask[:num_rows]
+                    )
+                    torch.arange(
+                        num_rows,
+                        dtype=torch.long,
+                        device=device,
+                        out=out_pos_ids[offset : offset + num_rows],
+                    )
+                    offset += num_rows
+
+        if offset < max_len:
+            out_hs[offset:].zero_()
+            out_vlhs[offset:].zero_()
+            out_input_ids[offset:].zero_()
+            out_loss_mask[offset:].zero_()
+            out_pos_ids[offset:].zero_()
+
+        document_ids = torch.full((1, max_len), -1, dtype=torch.long)
+        doc_offset = 0
+        for doc_idx, length in enumerate(new_lengths):
+            if length > 0:
+                document_ids[0, doc_offset : doc_offset + length] = doc_idx
+                doc_offset += length
+
+        return {
+            "hidden_states": out_hs.view(1, max_len, n_feat_layers * hidden_size),
+            "input_ids": out_input_ids.unsqueeze(0),
+            "verifier_last_hidden_states": out_vlhs.unsqueeze(0),
+            "loss_mask": out_loss_mask.unsqueeze(0),
+            "position_ids": out_pos_ids.unsqueeze(0),
+            "document_ids": document_ids,
+        }
+
     def __getitems__(self, indices: list[int]) -> BatchType:
         """Fetch and collate a DataLoader batch into its final representation."""
         records = self.records.__getitems__(indices)
         loaded_hs = self.hidden_states.get_batch(records)
-        samples = [
-            self._build_sample(index, record, hidden_states)
-            for index, record, hidden_states in zip(
-                indices, records, loaded_hs, strict=True
-            )
-        ]
 
         unavailable: list[SampleUnavailable] = []
-        valid_samples: list[BatchType] = []
-        for item in samples:
-            if isinstance(item, SampleUnavailable):
-                unavailable.append(item)
-            else:
-                valid_samples.append(item)
+        if self.preprocess is None:
+            valid_entries: list[tuple[DatasetRecord, HiddenStateSample]] = []
+            for index, record, hidden_states in zip(
+                indices, records, loaded_hs, strict=True
+            ):
+                validated = self._validate_sample(index, record, hidden_states)
+                if isinstance(validated, SampleUnavailable):
+                    unavailable.append(validated)
+                else:
+                    valid_entries.append((record, validated))
 
-        if valid_samples:
-            batch = _pad_samples(valid_samples, self.max_len, self.hidden_states_dtype)
-            _add_document_ids(batch, self.max_len)
-            locally_empty = False
+            if valid_entries:
+                batch = self._collate_raw_samples(valid_entries)
+                locally_empty = False
+            else:
+                # Create empty batch which then gets padded to full batch size if no
+                # valid samples are found. Match the configured dtype so the placeholder
+                # doesn't crash downstream layers loaded at a different precision.
+                batch = create_empty_batch(
+                    self.max_len,
+                    self.hidden_size,
+                    self.num_target_layers,
+                    dtype=self.hidden_states_dtype,
+                )
+                locally_empty = True
         else:
-            # Create empty batch which then gets padded to full batch size if no
-            # valid samples are found. Match the configured dtype so the placeholder
-            # doesn't crash downstream layers loaded at a different precision.
-            batch = create_empty_batch(
-                self.max_len,
-                self.hidden_size,
-                self.num_target_layers,
-                dtype=self.hidden_states_dtype,
-            )
-            locally_empty = True
+            samples = [
+                self._build_sample(index, record, hidden_states)
+                for index, record, hidden_states in zip(
+                    indices, records, loaded_hs, strict=True
+                )
+            ]
+            valid_samples: list[BatchType] = []
+            for item in samples:
+                if isinstance(item, SampleUnavailable):
+                    unavailable.append(item)
+                else:
+                    valid_samples.append(item)
+
+            if valid_samples:
+                batch = _pad_samples(
+                    valid_samples, self.max_len, self.hidden_states_dtype
+                )
+                _add_document_ids(batch, self.max_len)
+                locally_empty = False
+            else:
+                batch = create_empty_batch(
+                    self.max_len,
+                    self.hidden_size,
+                    self.num_target_layers,
+                    dtype=self.hidden_states_dtype,
+                )
+                locally_empty = True
 
         batch["error_records"] = len(unavailable)
         metadata = RecoveryMetadata.from_unavailable(
@@ -248,17 +380,20 @@ def _pad_samples(batch: list[BatchType], max_len: int, dtype: torch.dtype) -> Ba
         # One copy per sample: preallocated buffer, hidden states cast during write.
         first = batch[0][key]
         buffer_dtype = dtype if "hidden_states" in key else first.dtype
-        out = torch.zeros(
+        out = torch.empty(
             (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
         )
         offset = 0
         for sample in batch:
             tensor = sample[key]
             num_rows = min(tensor.shape[0], max_len - offset)
-            out[offset : offset + num_rows] = tensor[:num_rows]
-            offset += num_rows
+            if num_rows > 0:
+                out[offset : offset + num_rows] = tensor[:num_rows]
+                offset += num_rows
             if offset == max_len:
                 break
+        if offset < max_len:
+            out[offset:].zero_()
         collated_data[key] = out.unsqueeze(0)
     return collated_data
 
