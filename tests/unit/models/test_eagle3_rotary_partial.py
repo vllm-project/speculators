@@ -162,3 +162,69 @@ def test_rejects_cos_longer_than_head_dim():
 
     with pytest.raises(ValueError, match="exceeds q last dim"):
         partial_neox_apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1)
+
+
+def test_rejects_odd_rotary_dim_and_shape_mismatches():
+    q = torch.randn(1, 2, 4, 8)
+    k = torch.randn(1, 2, 4, 8)
+
+    with pytest.raises(ValueError, match="rotary_dim must be even"):
+        partial_neox_apply_rotary_pos_emb(
+            q, k, torch.randn(1, 4, 3), torch.randn(1, 4, 3)
+        )
+
+    with pytest.raises(ValueError, match="cos and sin must have the same shape"):
+        partial_neox_apply_rotary_pos_emb(
+            q, k, torch.randn(1, 4, 4), torch.randn(1, 4, 8)
+        )
+
+    with pytest.raises(ValueError, match="q and k must have the same head_dim"):
+        partial_neox_apply_rotary_pos_emb(
+            q, torch.randn(1, 2, 4, 16), torch.randn(1, 4, 4), torch.randn(1, 4, 4)
+        )
+
+
+@pytest.mark.parametrize("rotary_dim", [16, 32])
+@pytest.mark.parametrize(
+    ("req_q", "req_k"), [(True, True), (True, False), (False, True)]
+)
+def test_partial_and_full_rotary_backward_matches_reference(rotary_dim, req_q, req_k):
+    torch.manual_seed(42)
+    head_dim = 32
+    q_ref = torch.randn(2, 4, 8, head_dim, requires_grad=req_q)
+    k_ref = torch.randn(2, 2, 8, head_dim, requires_grad=req_k)
+    q_opt = q_ref.detach().clone().requires_grad_(req_q)
+    k_opt = k_ref.detach().clone().requires_grad_(req_k)
+    cos = torch.cos(torch.randn(2, 8, rotary_dim))
+    sin = torch.sin(torch.randn(2, 8, rotary_dim))
+    gq = torch.randn_like(q_ref)
+    gk = torch.randn_like(k_ref)
+
+    q_out_ref, k_out_ref = _vllm_neox_partial_reference(q_ref, k_ref, cos, sin)
+    q_out_opt, k_out_opt = partial_neox_apply_rotary_pos_emb(q_opt, k_opt, cos, sin)
+
+    torch.testing.assert_close(q_out_opt, q_out_ref, atol=1e-6, rtol=0)
+    torch.testing.assert_close(k_out_opt, k_out_ref, atol=1e-6, rtol=0)
+
+    (q_out_ref * gq).sum().add((k_out_ref * gk).sum()).backward()
+    (q_out_opt * gq).sum().add((k_out_opt * gk).sum()).backward()
+
+    if req_q:
+        torch.testing.assert_close(q_opt.grad, q_ref.grad, atol=1e-6, rtol=0)
+    else:
+        assert q_opt.grad is None
+    if req_k:
+        torch.testing.assert_close(k_opt.grad, k_ref.grad, atol=1e-6, rtol=0)
+    else:
+        assert k_opt.grad is None
+
+
+def test_zero_rotary_dim_preserves_input():
+    q = torch.randn(1, 2, 4, 8)
+    k = torch.randn(1, 2, 4, 8)
+    cos = torch.empty(1, 4, 0)
+    sin = torch.empty(1, 4, 0)
+
+    q_out, k_out = partial_neox_apply_rotary_pos_emb(q, k, cos, sin)
+    assert torch.equal(q_out, q)
+    assert torch.equal(k_out, k)
