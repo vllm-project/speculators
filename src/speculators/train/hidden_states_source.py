@@ -1,6 +1,7 @@
 """Hidden-state acquisition for training data."""
 
 import asyncio
+import concurrent.futures
 import logging
 import warnings
 from collections.abc import Sequence
@@ -96,6 +97,67 @@ class OfflineHiddenStatesSource:
 
     def close(self) -> None:
         """Offline transfers do not currently own closeable resources."""
+
+
+def _copy_callback_future_state(
+    done_future: Any,
+    wrapped: asyncio.Future[HiddenStateSample],
+) -> None:
+    if wrapped.done():
+        return
+    if done_future.cancelled():
+        wrapped.cancel()
+        return
+    try:
+        exc = done_future.exception()
+    except asyncio.CancelledError:
+        wrapped.cancel()
+        return
+    if exc is not None:
+        wrapped.set_exception(exc)
+    else:
+        wrapped.set_result(done_future.result())
+
+
+async def _await_callback_future(future: Any) -> HiddenStateSample:
+    loop = asyncio.get_running_loop()
+    wrapped: asyncio.Future[HiddenStateSample] = loop.create_future()
+
+    def _propagate_cancel(done_wrapped: asyncio.Future[HiddenStateSample]) -> None:
+        if done_wrapped.cancelled():
+            cancel_fn = getattr(future, "cancel", None)
+            if callable(cancel_fn):
+                cancel_fn()
+
+    def _on_done(done_future: Any) -> None:
+        if not (wrapped.cancelled() or loop.is_closed()):
+            loop.call_soon_threadsafe(_copy_callback_future_state, done_future, wrapped)
+
+    wrapped.add_done_callback(_propagate_cancel)
+    future.add_done_callback(_on_done)
+    return await wrapped
+
+
+async def _await_transfer_future(
+    future: asyncio.Future[HiddenStateSample]
+    | concurrent.futures.Future[HiddenStateSample],
+) -> HiddenStateSample:
+    """Await a transfer executor future via event-driven completion callbacks."""
+    if isinstance(future, (asyncio.Future, concurrent.futures.Future)):
+        return await asyncio.wrap_future(future, loop=asyncio.get_running_loop())
+
+    done_fn = getattr(future, "done", None)
+    if callable(done_fn) and done_fn():
+        return future.result()
+
+    if not callable(getattr(future, "add_done_callback", None)):
+        msg = (
+            "Transfer future must be an asyncio.Future, "
+            "concurrent.futures.Future, or implement add_done_callback()"
+        )
+        raise TypeError(msg)
+
+    return await _await_callback_future(future)
 
 
 class VllmHiddenStatesSource:
@@ -260,9 +322,7 @@ class VllmHiddenStatesSource:
             )
             receipt = GenerationReceipt(handle, transfer_params)
             future = transfer_executor.submit(self._load_generated, record, receipt)
-            while not future.done():  # noqa: ASYNC110 - keep request tasks running
-                await asyncio.sleep(0.001)
-            return future.result()
+            return await _await_transfer_future(future)
 
         return await self.generation_recovery.run_async(
             generate_and_transfer,

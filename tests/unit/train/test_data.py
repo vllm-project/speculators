@@ -1,7 +1,9 @@
 """Unit tests for data processing in speculators.train.data."""
 
 import asyncio
+import concurrent.futures
 import logging
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -662,3 +664,236 @@ def test_getitems_keeps_valid_samples_when_one_generation_fails(tmp_path):
     client = source.client
     assert isinstance(client, _QueuedAsyncOpenAI)
     assert client.requests == [[1, 2, 3], [1, 2, 3]]
+
+
+def test_vllm_source_transfer_await_is_event_driven_not_sleep_polled(monkeypatch):
+    sample = _valid_generated_sample()
+    sleep_calls = 0
+
+    async def _forbid_sleep(*_args, **_kwargs):
+        nonlocal sleep_calls
+        sleep_calls += 1
+        raise AssertionError("asyncio.sleep should not be called")
+
+    monkeypatch.setattr(asyncio, "sleep", _forbid_sleep)
+
+    # 1. Direct _await_transfer_future never invokes asyncio.sleep on pending Future
+    async def _run_direct():
+        fut: concurrent.futures.Future[dict[str, torch.Tensor]] = (
+            concurrent.futures.Future()
+        )
+        timer = threading.Timer(0.005, fut.set_result, args=(sample,))
+        timer.start()
+        try:
+            return await source_module._await_transfer_future(fut)
+        finally:
+            timer.cancel()
+
+    assert asyncio.run(_run_direct()) is sample
+    assert sleep_calls == 0
+
+    # 2. VllmHiddenStatesSource.get_batch completes ThreadPoolExecutor transfers
+    # with zero sleep-polling while keeping concurrent HTTP requests overlapping.
+    class _BarrierAsyncOpenAI:
+        def __init__(self, handles, expected_concurrency: int):
+            self.handles = iter(handles)
+            self.expected_concurrency = expected_concurrency
+            self.arrived = 0
+            self.release = asyncio.Event()
+            self.active_requests = 0
+            self.max_active_requests = 0
+            self.completions = self
+
+        async def create(self, *, prompt, **_kwargs):
+            self.active_requests += 1
+            self.max_active_requests = max(
+                self.max_active_requests, self.active_requests
+            )
+            self.arrived += 1
+            if self.arrived >= self.expected_concurrency:
+                self.release.set()
+            await self.release.wait()
+            self.active_requests -= 1
+            return SimpleNamespace(
+                prompt_token_ids=prompt,
+                kv_transfer_params={"handle": next(self.handles)},
+            )
+
+        async def close(self):
+            return None
+
+    source = source_module.VllmHiddenStatesSource(
+        transfer=_SequenceTransfer([sample, sample, sample, sample]),  # type: ignore[arg-type]
+        model="model",
+        generation_validation_retries=0,
+        max_transfer_workers=2,
+    )
+    client = _BarrierAsyncOpenAI(["h0", "h1", "h2", "h3"], expected_concurrency=4)
+    source.client = client  # type: ignore[assignment]
+    records = [
+        DatasetRecord(
+            input_ids=torch.tensor([1, 2, 3]),
+            loss_mask=torch.ones(3, dtype=torch.bool),
+            seq_len=3,
+            storage_index=idx,
+        )
+        for idx in range(4)
+    ]
+
+    out = source.get_batch(records)
+    source.close()
+
+    assert len(out) == 4
+    assert client.max_active_requests == 4
+    assert sleep_calls == 0
+
+
+def test_vllm_source_transfer_propagates_exception_and_retries():
+    sample = _valid_generated_sample()
+    attempts = 0
+
+    class _FlakyTransfer(_SequenceTransfer):
+        def get_generated(self, params):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ValueError("corrupt transfer")
+            return super().get_generated(params)
+
+    source = source_module.VllmHiddenStatesSource(
+        transfer=_FlakyTransfer([sample]),  # type: ignore[arg-type]
+        model="model",
+        generation_validation_retries=1,
+    )
+    source.client = _QueuedAsyncOpenAI(["bad", "good"])  # type: ignore[assignment]
+    record = DatasetRecord(
+        input_ids=torch.tensor([1, 2, 3]),
+        loss_mask=torch.ones(3, dtype=torch.bool),
+        seq_len=3,
+        storage_index=0,
+    )
+
+    result = source.get_one(record)
+    source.close()
+
+    assert isinstance(result, dict)
+    assert attempts == 2
+
+
+def test_vllm_source_transfer_cancellation_cancels_pending_future():
+    pending: concurrent.futures.Future[dict[str, torch.Tensor]] = (
+        concurrent.futures.Future()
+    )
+    started = threading.Event()
+
+    async def _run():
+        task = asyncio.create_task(source_module._await_transfer_future(pending))
+        await real_sleep(0)
+        started.set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    real_sleep = asyncio.sleep
+    asyncio.run(_run())
+    assert started.is_set()
+    assert pending.cancelled()
+
+
+class _CallbackFuture:
+    def __init__(self) -> None:
+        self._callbacks: list = []
+        self._done = False
+        self._cancelled = False
+        self._exc: BaseException | None = None
+        self._result = None
+
+    def done(self) -> bool:
+        return self._done
+
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    def _fire(self) -> None:
+        for cb in self._callbacks:
+            cb(self)
+
+    def cancel(self) -> bool:
+        if self._done:
+            return False
+        self._done = True
+        self._cancelled = True
+        self._fire()
+        return True
+
+    def exception(self):
+        return self._exc
+
+    def result(self):
+        return self._result
+
+    def add_done_callback(self, cb) -> None:
+        self._callbacks.append(cb)
+
+    def set_result(self, val) -> None:
+        self._result = val
+        self._done = True
+        self._fire()
+
+    def set_exception(self, exc: BaseException) -> None:
+        self._exc = exc
+        self._done = True
+        self._fire()
+
+
+def test_await_transfer_future_supports_duck_typed_futures():
+    sample = _valid_generated_sample()
+
+    class _MinimalDoneFuture:
+        def done(self) -> bool:
+            return True
+
+        def result(self):
+            return sample
+
+    async def _run():
+        done_afut: asyncio.Future[dict[str, torch.Tensor]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        done_afut.set_result(sample)
+        assert await source_module._await_transfer_future(done_afut) is sample
+
+        minimal = _MinimalDoneFuture()
+        assert await source_module._await_transfer_future(minimal) is sample  # type: ignore[arg-type]
+
+        cb_ok = _CallbackFuture()
+        t1 = threading.Timer(0.002, cb_ok.set_result, args=(sample,))
+        t1.start()
+        try:
+            assert await source_module._await_transfer_future(cb_ok) is sample  # type: ignore[arg-type]
+        finally:
+            t1.cancel()
+
+        cb_err = _CallbackFuture()
+        t2 = threading.Timer(0.002, cb_err.set_exception, args=(ValueError("boom"),))
+        t2.start()
+        try:
+            with pytest.raises(ValueError, match="boom"):
+                await source_module._await_transfer_future(cb_err)  # type: ignore[arg-type]
+        finally:
+            t2.cancel()
+
+        cb_cancel = _CallbackFuture()
+        task = asyncio.create_task(
+            source_module._await_transfer_future(cb_cancel)  # type: ignore[arg-type]
+        )
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cb_cancel.cancelled()
+
+        with pytest.raises(TypeError, match="Transfer future"):
+            await source_module._await_transfer_future(object())  # type: ignore[arg-type]
+
+    asyncio.run(_run())
