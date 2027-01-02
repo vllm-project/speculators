@@ -8,6 +8,8 @@ behavior, while keeping full-rotation paths unchanged.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 __all__ = [
@@ -24,6 +26,121 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
+def _apply_neox_rotary_pair_eager(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rotary_dim = cos.shape[-1]
+    half = rotary_dim // 2
+    cos1 = cos[..., :half]
+    cos2 = cos[..., half:rotary_dim]
+    sin1 = sin[..., :half]
+    sin2 = sin[..., half:rotary_dim]
+
+    q1 = q[..., :half]
+    q2 = q[..., half:rotary_dim]
+    qo1 = (q1 * cos1) + ((-q2) * sin1)
+    qo2 = (q2 * cos2) + (q1 * sin2)
+
+    k1 = k[..., :half]
+    k2 = k[..., half:rotary_dim]
+    ko1 = (k1 * cos1) + ((-k2) * sin1)
+    ko2 = (k2 * cos2) + (k1 * sin2)
+
+    if rotary_dim == q.shape[-1]:
+        return torch.cat((qo1, qo2), dim=-1), torch.cat((ko1, ko2), dim=-1)
+    return (
+        torch.cat((qo1, qo2, q[..., rotary_dim:]), dim=-1),
+        torch.cat((ko1, ko2, k[..., rotary_dim:]), dim=-1),
+    )
+
+
+@torch.compile(dynamic=True)
+def _apply_neox_rotary_pair_fused(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rotary_dim = cos.shape[-1]
+    half = rotary_dim // 2
+    cos1 = cos[..., :half]
+    cos2 = cos[..., half:rotary_dim]
+    sin1 = sin[..., :half]
+    sin2 = sin[..., half:rotary_dim]
+
+    q1 = q[..., :half]
+    q2 = q[..., half:rotary_dim]
+    qo1 = (q1 * cos1) + ((-q2) * sin1)
+    qo2 = (q2 * cos2) + (q1 * sin2)
+
+    k1 = k[..., :half]
+    k2 = k[..., half:rotary_dim]
+    ko1 = (k1 * cos1) + ((-k2) * sin1)
+    ko2 = (k2 * cos2) + (k1 * sin2)
+
+    return (
+        torch.cat((qo1, qo2, q[..., rotary_dim:]), dim=-1),
+        torch.cat((ko1, ko2, k[..., rotary_dim:]), dim=-1),
+    )
+
+
+class _PartialNeoxRotaryFn(torch.autograd.Function):
+    """Single-kernel forward/backward wrapper for fused partial/full Neox RoPE.
+
+    Detaching inputs inside ``forward`` and ``backward`` keeps ``requires_grad``
+    constant across both directions so forward and backward reuse the same
+    compiled kernel instead of compiling duplicate graphs.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.save_for_backward(cos, sin)
+        with torch.no_grad():
+            return _apply_neox_rotary_pair_fused(
+                q.detach(), k.detach(), cos.detach(), sin.detach()
+            )
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_q: torch.Tensor | None,
+        grad_k: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
+        if grad_q is None and grad_k is None:
+            return None, None, None, None
+        cos, sin = ctx.saved_tensors
+        half = sin.shape[-1] // 2
+        # Inverse rotation uses sin_bwd = (-sin2, -sin1) so that
+        # dx1 = g1*cos1 + g2*sin2 and dx2 = g2*cos2 - g1*sin1.
+        sin_bwd = torch.cat((-sin[..., half:], -sin[..., :half]), dim=-1)
+        with torch.no_grad():
+            cos_d = cos.detach()
+            sin_d = sin_bwd.detach()
+            if grad_q is not None and grad_k is not None:
+                dq, dk = _apply_neox_rotary_pair_fused(
+                    grad_q.detach(), grad_k.detach(), cos_d, sin_d
+                )
+                return dq, dk, None, None
+            if grad_q is not None:
+                gq_d = grad_q.detach()
+                dq, _ = _apply_neox_rotary_pair_fused(gq_d, gq_d, cos_d, sin_d)
+                return dq, None, None, None
+            if grad_k is not None:
+                gk_d = grad_k.detach()
+                _, dk = _apply_neox_rotary_pair_fused(gk_d, gk_d, cos_d, sin_d)
+                return None, dk, None, None
+            return None, None, None, None
+
+
 def partial_neox_apply_rotary_pos_emb(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -37,33 +154,47 @@ def partial_neox_apply_rotary_pos_emb(
     - If ``cos`` is shorter, rotate only the first ``rotary_dim`` channels
       and keep the remaining channels unchanged.
     """
+    rotary_dim = cos.shape[-1]
+    if rotary_dim % 2 != 0:
+        raise ValueError(f"rotary_dim must be even, got {rotary_dim}")
+    if cos.shape != sin.shape:
+        raise ValueError(
+            f"cos and sin must have the same shape, got {tuple(cos.shape)} and "
+            f"{tuple(sin.shape)}"
+        )
+    head_dim = q.shape[-1]
+    if k.shape[-1] != head_dim:
+        raise ValueError(
+            f"q and k must have the same head_dim, got {head_dim} and {k.shape[-1]}"
+        )
+    if rotary_dim > head_dim:
+        raise ValueError(
+            f"cos last dim ({rotary_dim}) exceeds q last dim "
+            f"({head_dim}); rotary tables larger than head_dim are "
+            "unsupported by this partial-neox replacement."
+        )
+    if rotary_dim == 0:
+        return q.clone(), k.clone()
+
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
 
-    if cos.shape[-1] == q.shape[-1]:
-        # Full rotation — identical to HF apply_rotary_pos_emb.
-        q_embed = (q * cos) + (_rotate_half(q) * sin)
-        k_embed = (k * cos) + (_rotate_half(k) * sin)
-        return q_embed, k_embed
+    if (
+        torch.compiler.is_compiling()
+        or cos.requires_grad
+        or sin.requires_grad
+        or q.numel() == 0
+        or k.numel() == 0
+    ):
+        return _apply_neox_rotary_pair_eager(q, k, cos, sin)
 
-    if cos.shape[-1] > q.shape[-1]:
-        raise ValueError(
-            f"cos last dim ({cos.shape[-1]}) exceeds q last dim "
-            f"({q.shape[-1]}); rotary tables larger than head_dim are "
-            "unsupported by this partial-neox replacement."
+    if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad):
+        return _PartialNeoxRotaryFn.apply(q, k, cos, sin)
+
+    with torch.no_grad():
+        return _apply_neox_rotary_pair_fused(
+            q.detach(), k.detach(), cos.detach(), sin.detach()
         )
-
-    rotary_dim = cos.shape[-1]
-    # Rotate leading rotary channels; keep tail as pass-through.
-    q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
-    k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
-
-    q_rot = (q_rot * cos) + (_rotate_half(q_rot) * sin)
-    k_rot = (k_rot * cos) + (_rotate_half(k_rot) * sin)
-
-    q_embed = torch.cat([q_rot, q_pass], dim=-1)
-    k_embed = torch.cat([k_rot, k_pass], dim=-1)
-    return q_embed, k_embed
 
 
 _PATCH_STATE = {"installed": False}
