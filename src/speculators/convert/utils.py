@@ -97,6 +97,63 @@ def load_checkpoint_config(checkpoint_dir: Path) -> dict:
         return json.load(f)
 
 
+def _resolve_shard_path(
+    checkpoint_root: Path, shard_name: str, index_path: Path
+) -> Path:
+    """Resolve *shard_name* and ensure it stays within *checkpoint_root*."""
+    shard_rel = Path(shard_name)
+    if shard_rel.is_absolute():
+        raise ValueError(
+            f"Shard '{shard_name}' referenced by {index_path.name} "
+            f"must be a relative path inside {checkpoint_root}."
+        )
+    resolved_shard = (checkpoint_root / shard_rel).resolve()
+    if (
+        not resolved_shard.is_relative_to(checkpoint_root)
+        or resolved_shard == checkpoint_root
+    ):
+        raise ValueError(
+            f"Shard '{shard_name}' referenced by {index_path.name} "
+            f"escapes checkpoint directory {checkpoint_root}."
+        )
+    return resolved_shard
+
+
+def _parse_shard_index(
+    checkpoint_root: Path, index_path: Path
+) -> tuple[dict[str, list[str]], dict[str, Path]]:
+    """Load and validate an `*.index.json` shard map."""
+    with index_path.open() as f:
+        index = json.load(f)
+    if not isinstance(index, dict):
+        raise ValueError(
+            f"Index file {index_path} must contain a JSON object, "
+            f"got {type(index).__name__}."
+        )
+    weight_map = index.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"Index file {index_path} does not contain a 'weight_map'.")
+
+    shard_to_keys: dict[str, list[str]] = {}
+    shard_paths: dict[str, Path] = {}
+    for key, shard_name in weight_map.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(
+                f"Index file {index_path} contains an invalid weight key: {key!r}."
+            )
+        if not isinstance(shard_name, str) or not shard_name:
+            raise ValueError(
+                f"Index file {index_path} contains an invalid shard name for "
+                f"weight '{key}': {shard_name!r}."
+            )
+        if shard_name not in shard_paths:
+            shard_paths[shard_name] = _resolve_shard_path(
+                checkpoint_root, shard_name, index_path
+            )
+        shard_to_keys.setdefault(shard_name, []).append(key)
+    return shard_to_keys, shard_paths
+
+
 def _load_sharded_weights(
     checkpoint_dir: Path, index_path: Path
 ) -> dict[str, torch.Tensor]:
@@ -106,24 +163,20 @@ def _load_sharded_weights(
     :param checkpoint_dir: Path to checkpoint directory
     :param index_path: Path to the `*.index.json` describing the shards
     :return: Dictionary mapping weight names to tensors
-    :raises ValueError: If the index has no `weight_map` or a mapped weight is absent
+    :raises ValueError: If the index is malformed, has no valid `weight_map`,
+        or a mapped weight is absent
     :raises FileNotFoundError: If a referenced shard file is missing
     """
     logger.debug(f"Loading sharded checkpoint from index: {index_path}")
-    with index_path.open() as f:
-        index = json.load(f)
-    weight_map = index.get("weight_map")
-    if not weight_map:
-        raise ValueError(f"Index file {index_path} does not contain a 'weight_map'.")
+    shard_to_keys, shard_paths = _parse_shard_index(
+        checkpoint_dir.resolve(), index_path
+    )
 
     is_safetensors = index_path.name.endswith("safetensors.index.json")
-    shard_to_keys: dict[str, list[str]] = {}
-    for key, shard_name in weight_map.items():
-        shard_to_keys.setdefault(shard_name, []).append(key)
 
     weights: dict[str, torch.Tensor] = {}
     for shard_name, keys in shard_to_keys.items():
-        shard_path = checkpoint_dir / shard_name
+        shard_path = shard_paths[shard_name]
         if not shard_path.exists():
             raise FileNotFoundError(
                 f"Shard '{shard_name}' referenced by {index_path.name} "
@@ -143,6 +196,11 @@ def _load_sharded_weights(
             shard_weights = torch.load(
                 shard_path, map_location="cpu", weights_only=True
             )
+            if not isinstance(shard_weights, dict):
+                raise ValueError(
+                    f"Shard '{shard_name}' referenced by {index_path.name} "
+                    f"must contain a state dict, got {type(shard_weights).__name__}."
+                )
             missing = set(keys) - set(shard_weights)
             if missing:
                 raise ValueError(
@@ -187,7 +245,13 @@ def load_checkpoint_weights(checkpoint_dir: Path) -> dict[str, torch.Tensor]:
     pytorch_path = checkpoint_dir / "pytorch_model.bin"
     if pytorch_path.exists():
         logger.debug(f"Loading PyTorch weights from: {pytorch_path}")
-        return torch.load(pytorch_path, map_location="cpu", weights_only=True)
+        loaded_weights = torch.load(pytorch_path, map_location="cpu", weights_only=True)
+        if not isinstance(loaded_weights, dict):
+            raise ValueError(
+                f"PyTorch checkpoint {pytorch_path} must contain a state dict, "
+                f"got {type(loaded_weights).__name__}."
+            )
+        return loaded_weights
 
     index_path = checkpoint_dir / "pytorch_model.bin.index.json"
     if index_path.exists():
