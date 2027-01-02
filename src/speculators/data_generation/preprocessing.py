@@ -17,6 +17,7 @@ from transformers import (
 
 from speculators.data_generation.logging_utils import PipelineLogger
 from speculators.data_generation.render_client import (
+    RenderAuthError,
     RenderError,
     RenderRouteError,
     render_conversation,
@@ -375,7 +376,7 @@ def _render_conversation_rows(
             max_length,
             tools=parsed_tools,
         )
-    except (RenderRouteError, RenderError, httpx.RequestError):
+    except (RenderRouteError, RenderAuthError, RenderError, httpx.RequestError):
         raise
     # One row the render endpoint or boundary derivation can't handle must
     # not kill the run. The failure modes can't be enumerated -- templates

@@ -55,6 +55,10 @@ class RenderRouteError(InvalidResponseError):
     """The configured server does not expose a usable render route."""
 
 
+class RenderAuthError(InvalidResponseError):
+    """The render endpoint rejected authentication or proxy credentials."""
+
+
 @with_retries
 def render_conversation(
     endpoint: str,
@@ -109,6 +113,14 @@ def render_conversation(
             f"--seq-length ({truncate_prompt_tokens}), then rerun prepare-data."
         )
 
+    if resp.status_code in {
+        HTTPStatus.UNAUTHORIZED,
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.PROXY_AUTHENTICATION_REQUIRED,
+    }:
+        raise RenderAuthError(
+            f"Render endpoint returned {resp.status_code}: {resp.text}"
+        )
     if (
         HTTPStatus.BAD_REQUEST <= resp.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
         and resp.status_code not in TRANSIENT_STATUSES

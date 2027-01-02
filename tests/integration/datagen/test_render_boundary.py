@@ -447,6 +447,33 @@ def test_preprocess_aborts_on_systemic_render_failure(monkeypatch, failure):
             )
 
 
+@pytest.mark.parametrize("status", [401, 403, 407])
+def test_preprocess_aborts_on_render_auth_failure(monkeypatch, status):
+    requests = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if body["messages"][0]["content"] == "missing":
+            return httpx.Response(status, text="auth failed")
+        ids = [1, 2] if body["add_generation_prompt"] else [1, 2, 3]
+        return httpx.Response(200, json={"token_ids": ids})
+
+    conversations = [
+        [{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}]
+        for text in ["good", "missing"]
+    ]
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(render_client, "_client", client)
+        monkeypatch.setattr(render_client, "_client_pid", os.getpid())
+        with pytest.raises(render_client.RenderAuthError, match=str(status)):
+            preprocessing._preprocess_batch(
+                {"conversations": conversations}, False, "http://render.test", 2048
+            )
+    assert len(requests) == 3  # two valid renders, then one permanent auth failure
+
+
 @pytest.mark.parametrize("status", [200, 400, 422])
 def test_preprocess_keeps_conversation_specific_render_error_policy(
     monkeypatch, status
