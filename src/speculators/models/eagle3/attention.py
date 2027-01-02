@@ -1,9 +1,5 @@
 import torch
-from torch.nn.attention.flex_attention import (
-    BlockMask,
-    and_masks,
-    or_masks,
-)
+from torch.nn.attention.flex_attention import BlockMask
 
 from speculators.models.attention import ALL_ATTENTION_FUNCTIONS  # noqa: F401
 
@@ -13,25 +9,15 @@ def create_combined_mask_mod(
     total_seq_len: int,
     sliding_window: int | None = None,
 ):
-    def causal_mask_mod(_b, _h, q_idx, kv_idx):
-        causal = q_idx >= kv_idx
+    def combined_mask_mod(_b, _h, q_idx, kv_idx):
+        q_doc = document_ids[q_idx]
+        kv_mod = kv_idx % total_seq_len
+        causal = (q_doc != -1) & (q_idx >= kv_idx) & (q_doc == document_ids[kv_mod])
         if sliding_window is not None:
             causal = causal & (kv_idx > q_idx - sliding_window)
-        return causal
+        return causal | (kv_mod == q_idx)
 
-    def document_mask_mod(_b, _h, q_idx, kv_idx):
-        # Exclude padding tokens in attention mask
-        return torch.logical_and(
-            document_ids[q_idx] != -1,
-            document_ids[q_idx] == document_ids[kv_idx % total_seq_len],
-        )
-
-    def diagonal_draft_mask_mod(_b, _h, q_idx, kv_idx):
-        return kv_idx % total_seq_len == q_idx
-
-    return or_masks(
-        and_masks(causal_mask_mod, document_mask_mod), diagonal_draft_mask_mod
-    )
+    return combined_mask_mod
 
 
 @torch.compiler.disable
@@ -132,27 +118,41 @@ def extend_dense_mask_for_draft_tokens(mask: torch.Tensor, total_seq_len: int):
     Returns:
         Extended mask of shape [1, 1, total_seq_len, kv_len + total_seq_len].
     """
-    idx = torch.arange(total_seq_len, device=mask.device)
-    diag = idx.unsqueeze(1) == idx.unsqueeze(0)
+    if total_seq_len < 0:
+        raise ValueError(f"total_seq_len must be >= 0, got {total_seq_len}")
+    if total_seq_len == 0:
+        return mask.clone()
+    kv_len = mask.shape[-1]
+    out = mask.new_empty((*mask.shape[:-1], kv_len + total_seq_len))
+    out[..., :kv_len] = mask
+    tail = out[0, 0, :, kv_len:]
     if mask.dtype.is_floating_point:
-        new_cols = torch.zeros(diag.shape, dtype=mask.dtype, device=mask.device)
-        new_cols.masked_fill_(~diag, float("-inf"))
+        tail.fill_(float("-inf"))
+        tail.diagonal().fill_(0.0)
     else:
-        new_cols = diag.to(dtype=mask.dtype)
-    new_cols = new_cols.unsqueeze(0).unsqueeze(0)
-    return torch.cat([mask, new_cols], dim=-1)
+        tail.zero_()
+        tail.diagonal().fill_(True if mask.dtype == torch.bool else 1)
+    if mask.shape[0] != 1 or mask.shape[1] != 1:
+        out[..., kv_len:] = tail
+    return out
 
 
 def block_mask_to_dense_attention_mask(
     block_mask: BlockMask, device: torch.device, dtype: torch.dtype
 ):
-    attention_mask = torch.ones(block_mask.shape, device=device, dtype=dtype)
-
-    for q_idx in range(attention_mask.shape[2]):
-        attention_mask[0, 0, q_idx, :] = block_mask.mask_mod(
-            torch.zeros(1, device=device, dtype=torch.long),
-            torch.zeros(1, device=device, dtype=torch.long),
-            torch.ones(1, device=device, dtype=torch.long) * q_idx,
-            torch.arange(attention_mask.shape[3], device=device, dtype=torch.long),
+    b_size, h_size, q_len, kv_len = block_mask.shape
+    q_grid = torch.arange(q_len, device=device, dtype=torch.long).unsqueeze(1)
+    kv_grid = torch.arange(kv_len, device=device, dtype=torch.long).unsqueeze(0)
+    zero = torch.zeros((), device=device, dtype=torch.long)
+    raw = block_mask.mask_mod(zero, zero, q_grid, kv_grid)
+    if isinstance(raw, torch.Tensor):
+        attention_mask = raw.to(dtype=dtype).reshape(1, 1, q_len, kv_len)
+    else:
+        attention_mask = torch.full(
+            (1, 1, q_len, kv_len), raw, device=device, dtype=dtype
         )
+    if b_size != 1 or h_size != 1:
+        out = torch.ones((b_size, h_size, q_len, kv_len), device=device, dtype=dtype)
+        out[0, 0] = attention_mask[0, 0]
+        return out
     return attention_mask

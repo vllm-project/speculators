@@ -2,10 +2,11 @@
 
 import pytest
 import torch
-from torch.nn.attention.flex_attention import BlockMask, create_mask
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask, create_mask
 
 from speculators.models.attention import create_float_mask
 from speculators.models.eagle3.attention import (
+    block_mask_to_dense_attention_mask,
     create_combined_mask_mod,
     extend_dense_mask_for_draft_tokens,
     extend_mask_for_draft_tokens,
@@ -195,3 +196,73 @@ def test_extend_dense_integral_mask_keeps_one_zero_diagonal():
     new_block = extended[0, 0, :, -total_seq_len:]
     assert new_block.dtype == torch.long
     assert torch.equal(new_block, torch.eye(total_seq_len, dtype=torch.long))
+
+
+@pytest.mark.parametrize("sliding_window", [None, 3])
+@pytest.mark.parametrize(
+    "dtype", [torch.bool, torch.bfloat16, torch.float32, torch.long]
+)
+def test_block_mask_to_dense_attention_mask_matches_scalar_reference(
+    sliding_window, dtype
+):
+    total_seq_len = 10
+    document_ids = torch.tensor([-1, 0, 0, 0, 1, 1, 1, 1, -1, -1], dtype=torch.long)
+    mask_mod = create_combined_mask_mod(
+        document_ids, total_seq_len=total_seq_len, sliding_window=sliding_window
+    )
+    kv_len = total_seq_len * 2
+    block_mask = create_block_mask(
+        mask_mod,
+        B=None,
+        H=None,
+        Q_LEN=total_seq_len,
+        KV_LEN=kv_len,
+        device="cpu",
+    )
+    dense = block_mask_to_dense_attention_mask(
+        block_mask, device=torch.device("cpu"), dtype=dtype
+    )
+    assert dense.shape == (1, 1, total_seq_len, kv_len)
+    assert dense.dtype == dtype
+
+    t0 = torch.tensor(0)
+    expected = torch.zeros(total_seq_len, kv_len, dtype=dtype)
+    for q in range(total_seq_len):
+        for kv in range(kv_len):
+            expected[q, kv] = mask_mod(t0, t0, q, kv)
+    assert torch.equal(dense[0, 0], expected)
+
+
+def test_block_mask_to_dense_constant_mask_mod_and_multi_head():
+    def always_true(_b, _h, _q, _kv):
+        return True
+
+    block_mask = BlockMask.from_kv_blocks(
+        kv_num_blocks=torch.ones(2, 3, 2, dtype=torch.int32),
+        kv_indices=torch.zeros(2, 3, 2, 2, dtype=torch.int32),
+        full_kv_num_blocks=None,
+        full_kv_indices=None,
+        BLOCK_SIZE=2,
+        mask_mod=always_true,
+    )
+    dense = block_mask_to_dense_attention_mask(
+        block_mask, device=torch.device("cpu"), dtype=torch.float32
+    )
+    assert dense.shape == (2, 3, 4, 4)
+    assert torch.all(dense == 1.0)
+
+
+def test_extend_dense_mask_edge_cases_and_fullgraph_compile():
+    mask = torch.zeros(1, 1, 6, 6, dtype=torch.float32)
+    empty_ext = extend_dense_mask_for_draft_tokens(mask, 0)
+    assert torch.equal(empty_ext, mask)
+    empty_ext[0, 0, 0, 0] = 1.0
+    assert mask[0, 0, 0, 0].item() == 0.0
+
+    with pytest.raises(ValueError, match="total_seq_len"):
+        extend_dense_mask_for_draft_tokens(mask, -1)
+
+    compiled = torch.compile(extend_dense_mask_for_draft_tokens, fullgraph=True)
+    eager_out = extend_dense_mask_for_draft_tokens(mask, 6)
+    compiled_out = compiled(mask, 6)
+    assert torch.equal(eager_out, compiled_out)
