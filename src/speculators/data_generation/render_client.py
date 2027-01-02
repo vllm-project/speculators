@@ -55,6 +55,10 @@ class RenderRouteError(InvalidResponseError):
     """The configured server does not expose a usable render route."""
 
 
+class RenderAuthError(InvalidResponseError):
+    """The render endpoint rejected authentication or proxy credentials."""
+
+
 @with_retries
 def render_conversation(
     endpoint: str,
@@ -90,7 +94,11 @@ def render_conversation(
 
     resp = _post(url, json=body, timeout=timeout)
 
-    if resp.status_code in {HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED}:
+    if resp.status_code in {
+        HTTPStatus.NOT_FOUND,
+        HTTPStatus.METHOD_NOT_ALLOWED,
+        HTTPStatus.NOT_IMPLEMENTED,
+    }:
         raise RenderRouteError(
             f"Render endpoint {url} returned {resp.status_code}: {resp.text}"
         )
@@ -105,6 +113,14 @@ def render_conversation(
             f"--seq-length ({truncate_prompt_tokens}), then rerun prepare-data."
         )
 
+    if resp.status_code in {
+        HTTPStatus.UNAUTHORIZED,
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.PROXY_AUTHENTICATION_REQUIRED,
+    }:
+        raise RenderAuthError(
+            f"Render endpoint returned {resp.status_code}: {resp.text}"
+        )
     if (
         HTTPStatus.BAD_REQUEST <= resp.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
         and resp.status_code not in TRANSIENT_STATUSES
@@ -118,7 +134,24 @@ def render_conversation(
     if resp.status_code != HTTPStatus.OK:
         raise RenderError(f"Render endpoint returned {resp.status_code}: {resp.text}")
 
-    data = resp.json()
-    if "token_ids" not in data:
-        raise RenderError(f"Render endpoint response missing 'token_ids': {data}")
-    return data["token_ids"]
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise RenderError(
+            f"Render endpoint returned {resp.status_code} with an unparseable body: {e}"
+        ) from e
+    if not isinstance(data, dict) or "token_ids" not in data:
+        raise RenderError(
+            f"Render endpoint returned {resp.status_code} with an unexpected body: "
+            f"{data!r}"
+        )
+    token_ids = data["token_ids"]
+    if not isinstance(token_ids, list) or not all(
+        isinstance(token_id, int) and not isinstance(token_id, bool)
+        for token_id in token_ids
+    ):
+        raise RenderError(
+            f"Render endpoint returned {resp.status_code} with invalid 'token_ids': "
+            f"{token_ids!r}"
+        )
+    return token_ids

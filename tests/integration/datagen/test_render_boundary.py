@@ -232,6 +232,26 @@ def test_render_conversation_missing_token_ids_raises(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        123,
+        True,
+        None,
+        3.5,
+        {"token_ids": "1,2,3"},
+        {"token_ids": [1, "2"]},
+        {"token_ids": [True]},
+    ],
+)
+def test_render_conversation_invalid_success_body_raises(monkeypatch, payload):
+    monkeypatch.setattr(render_client, "_post", lambda *a, **k: _Resp(200, payload))
+    with pytest.raises(render_client.RenderError):
+        render_client.render_conversation(
+            "http://x", [], add_generation_prompt=False, max_retries=0
+        )
+
+
 def test_render_conversation_client_error_not_retried(monkeypatch):
     calls = []
 
@@ -348,7 +368,7 @@ def test_loss_mask_stays_boolean_after_save_load_and_collation(tmp_path, mask):
     assert batch["loss_mask"].tolist() == [[False, False, True, True, False, False]]
 
 
-@pytest.mark.parametrize("status", [404, 405])
+@pytest.mark.parametrize("status", [404, 405, 501])
 def test_preprocess_aborts_when_render_route_disappears(monkeypatch, status):
     requests = []
 
@@ -372,6 +392,86 @@ def test_preprocess_aborts_when_render_route_disappears(monkeypatch, status):
                 {"conversations": conversations}, False, "http://render.test", 2048
             )
     assert len(requests) == 3  # two valid renders, then one permanent route failure
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "connection",
+        "decoding",
+        "bad_json",
+        "scalar_json",
+        "bad_token_ids",
+        429,
+        500,
+    ],
+)
+def test_preprocess_aborts_on_systemic_render_failure(monkeypatch, failure):
+    def handle(request):
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == "bad":
+            if failure == "connection":
+                raise httpx.ConnectError("connection refused", request=request)
+            if failure == "decoding":
+                raise httpx.DecodingError("bad content encoding", request=request)
+            if failure == "bad_json":
+                return httpx.Response(200, text="not json")
+            if failure == "scalar_json":
+                return httpx.Response(200, json=123)
+            if failure == "bad_token_ids":
+                return httpx.Response(200, json={"token_ids": "1,2,3"})
+            return httpx.Response(failure, text="render unavailable")
+        ids = [1, 2] if body["add_generation_prompt"] else [1, 2, 3]
+        return httpx.Response(200, json={"token_ids": ids})
+
+    conversations = [
+        [{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}]
+        for text in ["good", "bad"]
+    ]
+    expected = {
+        "connection": httpx.ConnectError,
+        "decoding": httpx.DecodingError,
+        "bad_json": render_client.RenderError,
+        "scalar_json": render_client.RenderError,
+        "bad_token_ids": render_client.RenderError,
+        429: render_client.RenderError,
+        500: render_client.RenderError,
+    }[failure]
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(render_client, "_client", client)
+        monkeypatch.setattr(render_client, "_client_pid", os.getpid())
+        with pytest.raises(expected):
+            preprocessing._preprocess_batch(
+                {"conversations": conversations}, False, "http://render.test", 2048
+            )
+
+
+@pytest.mark.parametrize("status", [401, 403, 407])
+def test_preprocess_aborts_on_render_auth_failure(monkeypatch, status):
+    requests = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if body["messages"][0]["content"] == "missing":
+            return httpx.Response(status, text="auth failed")
+        ids = [1, 2] if body["add_generation_prompt"] else [1, 2, 3]
+        return httpx.Response(200, json={"token_ids": ids})
+
+    conversations = [
+        [{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}]
+        for text in ["good", "missing"]
+    ]
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(render_client, "_client", client)
+        monkeypatch.setattr(render_client, "_client_pid", os.getpid())
+        with pytest.raises(render_client.RenderAuthError, match=str(status)):
+            preprocessing._preprocess_batch(
+                {"conversations": conversations}, False, "http://render.test", 2048
+            )
+    assert len(requests) == 3  # two valid renders, then one permanent auth failure
 
 
 @pytest.mark.parametrize("status", [200, 400, 422])
